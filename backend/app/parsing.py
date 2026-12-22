@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 from . import providers
+from .config import settings
 
 # Limits for hostile files (decompression bombs, bogus sheet dimensions, giant pages). Exceeding one fails the job, it never retries.
 MAX_UNZIPPED = 400 * 1024 * 1024
@@ -124,11 +125,135 @@ def render_pdf_page(data: bytes, page: int, scale: float = 1.6) -> bytes:
         pdf.close()
 
 
+MAX_TABLE_PAGES = 300  # per document, like MAX_OCR: table detection costs about 50 ms a page
+
+
+def _same_shape(a: list, b: list) -> bool:
+    """Two rows of one table: wherever both have a value, both are numbers or neither is. A header row (all words)
+    under a row of figures fails this, which is how a new table is told from a continued one."""
+    num = lambda c: bool(re.fullmatch(r"[-+(]?[\d.,\s]*\d[\d.,\s]*[%)]?", c))  # noqa: E731
+    pairs = [(x, y) for x, y in ((str(x or "").strip(), str(y or "").strip()) for x, y in zip(a, b)) if x and y]
+    return bool(pairs) and all(num(x) == num(y) for x, y in pairs)
+
+
+@lru_cache
+def _docling_converter():
+    """Docling with its layout and table-structure models; OCR stays with this module (see ocr)."""
+    from docling.datamodel.accelerator_options import AcceleratorOptions
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import PdfPipelineOptions
+    from docling.document_converter import DocumentConverter, PdfFormatOption
+    opts = PdfPipelineOptions(do_ocr=False, do_table_structure=True, accelerator_options=AcceleratorOptions(num_threads=settings.model_threads or 4))
+    return DocumentConverter(format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)})
+
+
+def _caption(pieces: list, n: int) -> str:
+    """What a table that stands under no recognised heading is called: its caption line ("Table 3: ...") just above or
+    below it, else the page's first line when that reads like a title. Without a name a table is a grid of figures: on
+    benchmarks/data/tables, tables named "Table on page 1" ranked first for 72% of the questions about them, named ones 100%."""
+    lines = lambda k: [x.strip() for x in pieces[k][1].split("\n") if x.strip()] if 0 <= k < len(pieces) and pieces[k][0] == "text" else []  # noqa: E731
+    near = (lines(n - 1)[-1:] + lines(n + 1)[:1])
+    cap = next((x for x in near if re.match(r"(?i)(table|tab\.)\s*\d", x) and len(x) <= 200), "")
+    top = next((lines(k) for k in range(n) if lines(k)), [])
+    # a title is a short line of its own; the first line of a paragraph runs to the margin like the line after it
+    title = bool(top) and 3 <= len(top[0]) <= 80 and not top[0].endswith((".", ";", ":", ",")) and (len(top) == 1 or len(top[0]) < 0.7 * len(top[1]))
+    return cap or (top[0] if title else "")
+
+
+class _PdfTables:
+    """Tables drawn with ruling lines, read cell by cell (pdfplumber). Text-only extraction turns a row into
+    "zone 3 5400 Ines Varga": with an empty cell in it, nothing says which column 5400 belongs to, and the rows of a table
+    that continues on the next page have no header at all. Measured on benchmarks/data/tables: every cell of ruled tables
+    recovered, none invented in prose. Tables without vertical rules are not detected this way (the text heuristics for
+    them pulled prose into tables) and stay plain text lines, unless PDF_TABLES=docling: Docling's layout and table models
+    recovered every cell of those too, at about 3 s a page on a CPU instead of 50 ms."""
+
+    def __init__(self, data: bytes, out: Parsed):
+        self.data, self.out, self.doc, self.scanned, self.open = data, out, None, 0, None  # open: the table the next page may continue
+        self.layout = None  # Docling's tables per page, filled on first use
+
+    def _docling(self, i: int) -> list:
+        if self.layout is None:
+            self.layout = {}
+            try:
+                conv = _docling_converter()
+            except ImportError:
+                self.out.warnings.append("PDF_TABLES=docling but the docling package is not installed: only tables drawn with lines were read")
+                return None
+            from docling.datamodel.base_models import DocumentStream
+            doc = conv.convert(DocumentStream(name="document.pdf", stream=io.BytesIO(self.data))).document
+            for t in doc.tables:
+                if not t.prov:
+                    continue
+                df = t.export_to_dataframe(doc=doc)
+                head = [str(c) for c in df.columns]
+                rows = [["" if v is None or v != v else str(v) for v in r] for r in df.values.tolist()]
+                if head != [str(n) for n in range(len(head))]:  # 0, 1, 2...: Docling found no header row (a table continued from the page before)
+                    rows.insert(0, head)
+                if len(rows) < 2:
+                    continue
+                b = t.prov[0].bbox.to_top_left_origin(doc.pages[t.prov[0].page_no].size.height)
+                self.layout.setdefault(t.prov[0].page_no - 1, []).append(((b.l, b.t, b.r, b.b), rows))
+        return self.layout.get(i, [])
+
+    def page(self, i: int):
+        """-> the page's pieces in reading order, ("text", str) and ("table", rows), or None when it has no ruled table."""
+        self.scanned += 1
+        if self.scanned == MAX_TABLE_PAGES + 1:
+            self.out.warnings.append(f"table detection stopped after {MAX_TABLE_PAGES} pages with ruling lines; later tables are plain text")
+        if self.scanned > MAX_TABLE_PAGES:
+            return None
+        import pdfplumber
+        self.doc = self.doc or pdfplumber.open(io.BytesIO(self.data))
+        page = self.doc.pages[i]
+        found = self._docling(i) if settings.pdf_tables == "docling" else None
+        if found is None:  # the default, and the fallback when Docling is not installed
+            found = [(t.bbox, t.extract()) for t in page.find_tables()]
+        found = sorted(((b, r) for b, r in found if len(r) >= 2 and len(r[0]) >= 2), key=lambda t: t[0][1])
+        if not found:
+            return None
+        x0, top, x1, bottom = page.bbox
+        pieces, y = [], top
+        for (_, t0, _, t1), rows in found:
+            t0, t1 = min(max(t0, top), bottom), min(max(t1, top), bottom)
+            if t0 - y > 2:
+                pieces.append(("text", page.crop((x0, y, x1, t0)).extract_text() or ""))
+            pieces.append(("table", rows))
+            y = max(y, t1)
+        if bottom - y > 2:
+            pieces.append(("text", page.crop((x0, y, x1, bottom)).extract_text() or ""))
+        return [p for p in pieces if p[0] == "table" or p[1].strip()]
+
+    def add(self, rows: list[list], page: int, section: str, first_on_page: bool):
+        """Adds a table; one that goes on from the previous page gets that table's header, so its rows keep their columns."""
+        o = self.open
+        continues = bool(o and first_on_page and o["page"] == page - 1 and len(rows[0]) == len(o["header"]))
+        repeated = continues and [str(c or "").split() for c in rows[0]] == [str(c or "").split() for c in o["header"]]
+        if continues and not repeated:  # a first row shaped like the rows above it is data; anything else starts a new table
+            continues = _same_shape(rows[0], o["last"])  # shortcut: a table of words only cannot be told apart and is taken as continued
+        if continues:
+            body = rows[1:] if repeated else rows
+            if body:
+                o["first"].rows += body  # the structured (SQL) copy is one table; each page keeps its own chunk for citations
+                self.out.elements.append(Element(md_table([o["header"]] + body), page, o["first"].section, "table"))
+                o.update(page=page, last=body[-1])
+            return
+        name = section or f"Table on page {page}"
+        el = Element(md_table(rows), page, name, "table", rows, name)
+        self.out.elements.append(el)
+        self.open = {"first": el, "header": rows[0], "last": rows[-1], "page": page}
+
+    def close(self):
+        if self.doc:
+            self.doc.close()
+
+
 def _pdf(data: bytes, out: Parsed):
     import pypdfium2 as pdfium
     import pypdfium2.raw as raw
     pdf = pdfium.PdfDocument(data)
     out.pages, out.parser, section = len(pdf), "pypdfium2", ""
+    tables = _PdfTables(data, out)
     try:
         for i in range(len(pdf)):
             page = pdf[i]
@@ -141,6 +266,15 @@ def _pdf(data: bytes, out: Parsed):
                     out.parser = "pypdfium2+ocr"
                 except Exception as e:
                     out.warnings.append(f"page {i + 1}: OCR failed ({e})")
+            pieces = None
+            # a ruled table needs drawn lines: pages without them (most pages) never reach the slower table reader
+            if settings.pdf_tables == "docling" or settings.pdf_tables == "ruled" and sum(1 for _ in page.get_objects(filter=[raw.FPDF_PAGEOBJ_PATH], max_depth=1)) >= 4:
+                try:
+                    pieces = tables.page(i)
+                except Exception as e:  # the page is then indexed as plain text, as it was before tables were read
+                    out.warnings.append(f"page {i + 1}: table detection failed ({e})")
+            if pieces:
+                out.parser = out.parser if "tables" in out.parser else out.parser + "+tables"
             para: list[str] = []
 
             def flush():
@@ -148,17 +282,27 @@ def _pdf(data: bytes, out: Parsed):
                     out.elements.append(Element("\n".join(para), i + 1, section))
                     para.clear()
 
-            for line in text.split("\n"):
-                line = line.strip()
-                if not line:
+            for n, (kind, piece) in enumerate(pieces or [("text", text)]):
+                if kind == "table":
                     flush()
-                elif _is_heading(line):
-                    flush()
-                    section = line
-                    para.append(line)
-                else:
-                    para.append(line)
+                    before = "".join(p for k, p in (pieces or [])[:n] if k == "text")
+                    tables.add(piece, i + 1, section or _caption(pieces, n), first_on_page=len(before.strip()) < 100 and not any(k == "table" for k, _ in pieces[:n]))
+                    continue
+                if len(piece.strip()) >= 100:
+                    tables.open = None  # prose after a table ends it: the next page's table is a new one
+                for line in piece.split("\n"):
+                    line = line.strip()
+                    if not line:
+                        flush()
+                    elif _is_heading(line):
+                        flush()
+                        section = line
+                        para.append(line)
+                    else:
+                        para.append(line)
             flush()
+            if not pieces and len(text) >= 100:
+                tables.open = None
             if has_image:  # charts / diagrams / screenshots: caption with the VLM so they become retrievable
                 try:
                     cap = providers.describe_image(_png(_render(page, 1.5)), f"(page {i + 1})")
@@ -167,6 +311,7 @@ def _pdf(data: bytes, out: Parsed):
                 except Exception as e:
                     out.warnings.append(f"page {i + 1}: image captioning failed ({e})")
     finally:
+        tables.close()
         pdf.close()
 
 
