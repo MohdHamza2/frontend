@@ -1,31 +1,41 @@
 """Asynchronous ingestion: stored file -> parse -> chunk -> embed -> index.
 
-Jobs live in the database, so progress is observable, failures are retried with backoff, and anything
-queued or half-done when the process dies is picked up again on the next start. Point ids are derived
-from (doc, chunk index), so re-running a job overwrites instead of duplicating.
+Jobs live in the database, which is also the queue: a worker claims a job by writing its name and a lease on the row,
+renews the lease while it works, and a job whose lease ran out (its worker died) is claimed by another. Workers are threads
+of the API process (WORKERS_INLINE, the default) or separate `python -m app.worker` processes, on any number of machines
+that share the database, the vector store and the file directory. Failures are retried with backoff. Point ids are derived
+from (doc, chunk index), so a job that runs twice overwrites instead of duplicating.
 """
 import logging
+import os
+import random
+import socket
 import sqlite3
 import re
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
-from . import providers, vectorstore
+from . import providers, telemetry, vectorstore
 from .chunking import chunk
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, SessionLocal, Trace, Triple, Workspace,
-                 now)
+                 now, only_one)
 from .parsing import parse
 from .security import looks_like_injection
 
 log = logging.getLogger("ingest")
-_pool = ThreadPoolExecutor(max_workers=settings.ingest_workers, thread_name_prefix="ingest")
+WORKER = f"{socket.gethostname()}-{os.getpid()}"  # a restarted container keeps this name, which is how it finds what it left behind
+_wake, _mine, _start_lock, _started = threading.Event(), set(), threading.Lock(), []
+
+
+class Superseded(Exception):
+    """Another worker holds the job now (this one stalled past its lease): stop without touching the job."""
 NS = uuid.UUID("6f1d2c3e-8a4b-4c5d-9e6f-7a8b9c0d1e2f")
 
 
@@ -88,7 +98,7 @@ def _store_tables(doc: Document, elements) -> list[dict]:
         name = _ident(e.name or e.section, "table") + f"_{n}"
         con.execute('CREATE TABLE "%s" (%s)' % (name, ", ".join('"%s"' % c for c in cols)))
         rows = [[_num(v) for v in (list(r) + [None] * len(cols))[:len(cols)]] for r in e.rows[1:]]
-        con.executemany(f'INSERT INTO "{name}" VALUES ({",".join("?" * len(cols))})', rows)
+        con.executemany(f'INSERT INTO "{name}" VALUES ({",".join("?" * len(cols))})', rows)  # nosec B608: name comes from _ident (letters, digits and _ only); values are bound
         schema.append({"name": name, "columns": cols, "rows": len(rows)})
     con.commit()
     con.close()
@@ -152,6 +162,8 @@ def _progress(db: Session, job: Job, stage: str, pct: float):
     if time.monotonic() - getattr(job, "_shown", 0) > 1:  # progress is for the UI; a commit per step was a fifth of a small document's indexing time
         db.commit()
         job._shown = time.monotonic()
+        if job.locked_by and db.scalar(select(Job.locked_by).where(Job.id == job.id)) != job.locked_by:
+            raise Superseded(job.id)
 
 
 def _ingest(db: Session, job: Job, doc: Document):
@@ -205,12 +217,14 @@ def _ingest(db: Session, job: Job, doc: Document):
 
 
 def run_job(job_id: str):
-    db = SessionLocal()
+    db, scope = SessionLocal(), None
     try:
         job = db.get(Job, job_id)
         doc = db.get(Document, job.doc_id) if job else None
         if not job or not doc or job.status == "done":
             return
+        t0, scope = time.monotonic(), telemetry.active_span(f"job.{job.kind}", job.traceparent, job_id=job.id, doc_id=job.doc_id)
+        scope.__enter__()
         while True:
             if job.attempts >= settings.ingest_max_attempts:
                 # attempts is saved before each run, so a file that kills the process is not picked up again for ever
@@ -232,6 +246,10 @@ def run_job(job_id: str):
                 job.status, job.stage, job.progress = "done", "Completed", 1.0
                 db.commit()
                 return
+            except Superseded:
+                db.rollback()
+                log.warning("job %s was taken over by another worker, stopping here", job_id)
+                return
             except Exception as e:
                 db.rollback()
                 log.exception("job %s failed (attempt %s)", job_id, job.attempts)
@@ -248,20 +266,100 @@ def run_job(job_id: str):
                 db.commit()
                 time.sleep(2 ** job.attempts)
     finally:
+        if scope:
+            scope.__exit__(None, None, None)
+            telemetry.JOBS.labels(job.kind, job.status).observe(time.monotonic() - t0)
         db.close()
 
 
-def enqueue(job_id: str):
-    _pool.submit(run_job, job_id)
+def _free(t):
+    return or_(Job.status == "queued", and_(Job.status == "running", or_(Job.locked_until.is_(None), Job.locked_until < t)))
 
 
-def resume_pending():
-    """Called at startup: re-queue everything that was interrupted."""
+def claim(db: Session, worker: str = WORKER) -> str | None:
+    """Take the oldest runnable job: queued, or running under a lease that ran out. The conditional UPDATE decides the owner,
+    on SQLite as on PostgreSQL; SKIP LOCKED only keeps PostgreSQL workers from queueing up behind the same row."""
+    t = now()
+    jid = db.scalar(select(Job.id).where(_free(t)).order_by(Job.created).limit(1).with_for_update(skip_locked=True))
+    won = jid and db.execute(update(Job).where(Job.id == jid, _free(t)).values(
+        status="running", locked_by=worker, locked_until=t + timedelta(seconds=settings.job_lease_seconds))).rowcount
+    db.commit()
+    return jid if won else None
+
+
+def release_mine(graceful: bool = False) -> int:
+    """Hand back the jobs this process holds, so they are taken at once instead of when the lease runs out. At startup these are
+    jobs a previous life of this process left behind. `graceful` (a clean shutdown) also gives the attempt back; a crash does
+    not, so a file that kills the worker is still given up after INGEST_MAX_ATTEMPTS."""
     with SessionLocal() as db:
-        ids = [j.id for j in db.query(Job).filter(Job.status.in_(["queued", "running"]))]
-    for i in ids:
-        enqueue(i)
-    return len(ids)
+        vals = {"status": "queued", "stage": "Queued", "locked_by": "", "locked_until": None}
+        n = db.execute(update(Job).where(Job.status == "running", Job.locked_by == WORKER).values(
+            **vals, **({"attempts": Job.attempts - 1} if graceful else {}))).rowcount
+        db.commit()
+    return n
+
+
+def _work():
+    while True:
+        jid = None
+        try:
+            with SessionLocal() as db:
+                jid = claim(db)
+        except Exception:
+            log.exception("could not claim a job")
+            time.sleep(5)
+        if not jid:
+            _wake.wait(1 + random.random())  # polled: a job queued by another process is seen within two seconds
+            _wake.clear()
+            continue
+        _mine.add(jid)
+        try:
+            run_job(jid)
+        except Exception:
+            log.exception("job %s crashed outside its own error handling", jid)
+        finally:
+            _mine.discard(jid)
+
+
+def _heartbeat():
+    while True:
+        time.sleep(settings.job_lease_seconds / 4)
+        try:
+            if _mine:
+                with SessionLocal() as db:
+                    db.execute(update(Job).where(Job.id.in_(list(_mine)), Job.locked_by == WORKER).values(
+                        locked_until=now() + timedelta(seconds=settings.job_lease_seconds)))
+                    db.commit()
+        except Exception:
+            log.exception("could not renew job leases")
+
+
+def start_workers():
+    with _start_lock:
+        if _started:
+            return
+        _started.append(True)
+        for i in range(settings.ingest_workers):
+            threading.Thread(target=_work, daemon=True, name=f"ingest-{i}").start()
+        threading.Thread(target=_heartbeat, daemon=True, name="lease").start()
+
+
+def enqueue(job_id: str):
+    """The job row is the queue entry; this only wakes the workers of this process, if it has any."""
+    if settings.workers_inline:
+        start_workers()
+    _wake.set()
+
+
+def resume_pending() -> int:
+    """Called at startup: jobs this process left behind are released, and everything runnable is counted and picked up."""
+    release_mine()
+    with SessionLocal() as db:
+        n = db.query(Job).filter(_free(now())).count()
+    start_workers()
+    _wake.set()
+    return n
+
 
 
 def purge_expired():
@@ -281,13 +379,22 @@ def purge_expired():
             db.commit()
 
 
-def start_retention_loop():
+def start_housekeeping():
+    """Every process runs this; the advisory lock keeps two of them from sweeping at the same moment."""
+    from . import evals
+
     def loop():
+        n = 0
         while True:
             try:
-                purge_expired()
+                evals.fail_interrupted(startup=False)
+                if n % 360 == 0:  # every six hours
+                    with only_one(741101) as mine:
+                        if mine:
+                            purge_expired()
             except Exception:
-                log.exception("retention sweep failed")
-            time.sleep(6 * 3600)
+                log.exception("housekeeping failed")
+            n += 1
+            time.sleep(60)
 
-    threading.Thread(target=loop, daemon=True, name="retention").start()
+    threading.Thread(target=loop, daemon=True, name="housekeeping").start()

@@ -11,6 +11,7 @@ from functools import lru_cache
 
 import httpx
 
+from . import telemetry
 from .config import settings
 
 _lock = threading.Lock()  # fastembed sessions are not re-entrant under concurrent ingest + query
@@ -90,10 +91,11 @@ _THINK = re.compile(r"<think>.*?</think>", re.S)
 
 def chat(messages: list[dict], model: str = "", as_json: bool = False, max_tokens: int = 1024, temperature: float = 0.1, usage: dict | None = None) -> str:
     """Blocking completion. Adds token counts into `usage` ({'in','out'}) when given."""
-    r = httpx.post(f"{settings.llm_base_url}/chat/completions", json=_payload(messages, model, as_json, max_tokens, temperature, False),
-                   headers=_headers(), timeout=settings.llm_timeout)
-    r.raise_for_status()
-    data = r.json()
+    with telemetry.timed(telemetry.LLM, "chat"):
+        r = httpx.post(f"{settings.llm_base_url}/chat/completions", json=_payload(messages, model, as_json, max_tokens, temperature, False),
+                       headers=_headers(), timeout=settings.llm_timeout)
+        r.raise_for_status()
+        data = r.json()
     text = _THINK.sub("", data["choices"][0]["message"].get("content") or "").strip()
     _count(usage, data.get("usage"), messages, text)
     return text
@@ -102,20 +104,21 @@ def chat(messages: list[dict], model: str = "", as_json: bool = False, max_token
 def chat_stream(messages: list[dict], model: str = "", max_tokens: int = 1024, temperature: float = 0.1, usage: dict | None = None):
     """Yields content deltas."""
     out, reported = [], None
-    with httpx.stream("POST", f"{settings.llm_base_url}/chat/completions", json=_payload(messages, model, False, max_tokens, temperature, True),
-                      headers=_headers(), timeout=settings.llm_timeout) as r:
-        if r.status_code >= 400:
-            r.read()
-            raise RuntimeError(f"LLM provider error {r.status_code}: {r.text[:300]}")
-        for line in r.iter_lines():
-            if not line.startswith("data:") or line.strip() == "data: [DONE]":
-                continue
-            ev = json.loads(line[5:])
-            reported = ev.get("usage") or reported
-            delta = (ev.get("choices") or [{}])[0].get("delta", {}).get("content")
-            if delta:
-                out.append(delta)
-                yield delta
+    with telemetry.timed(telemetry.LLM, "stream"):
+        with httpx.stream("POST", f"{settings.llm_base_url}/chat/completions", json=_payload(messages, model, False, max_tokens, temperature, True),
+                          headers=_headers(), timeout=settings.llm_timeout) as r:
+            if r.status_code >= 400:
+                r.read()
+                raise RuntimeError(f"LLM provider error {r.status_code}: {r.text[:300]}")
+            for line in r.iter_lines():
+                if not line.startswith("data:") or line.strip() == "data: [DONE]":
+                    continue
+                ev = json.loads(line[5:])
+                reported = ev.get("usage") or reported
+                delta = (ev.get("choices") or [{}])[0].get("delta", {}).get("content")
+                if delta:
+                    out.append(delta)
+                    yield delta
     _count(usage, reported, messages, "".join(out))
 
 
@@ -123,8 +126,10 @@ def _count(usage, reported, messages, text):
     if usage is None:
         return
     reported = reported or {}
-    usage["in"] = usage.get("in", 0) + (reported.get("prompt_tokens") or est_tokens(json.dumps(messages)))
-    usage["out"] = usage.get("out", 0) + (reported.get("completion_tokens") or est_tokens(text))
+    n_in, n_out = reported.get("prompt_tokens") or est_tokens(json.dumps(messages)), reported.get("completion_tokens") or est_tokens(text)
+    usage["in"], usage["out"] = usage.get("in", 0) + n_in, usage.get("out", 0) + n_out
+    telemetry.TOKENS.labels("in").inc(n_in)
+    telemetry.TOKENS.labels("out").inc(n_out)
 
 
 def chat_json(messages: list[dict], model: str = "", max_tokens: int = 800, usage: dict | None = None) -> dict:

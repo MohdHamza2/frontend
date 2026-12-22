@@ -44,6 +44,11 @@ class Settings(BaseSettings):
     trusted_proxy_hops: int = 0
     rate_limit_per_min: int = 300
     ingest_workers: int = 2
+    # False when a separate `python -m app.worker` process runs the jobs (the compose stack); True runs them inside the API process.
+    workers_inline: bool = True
+    job_lease_seconds: int = 120  # a job whose worker has not renewed its lease for this long is taken over by another worker
+    worker_metrics_port: int = 9100
+    redis_url: str = ""  # shared rate limits and concurrency slots for more than one API replica; empty = kept in this process
     ingest_max_attempts: int = 3
 
     @property

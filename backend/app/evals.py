@@ -8,9 +8,12 @@ import math
 import re
 import statistics
 import time
+from datetime import timedelta
+
+from sqlalchemy import or_
 
 from . import providers, rag
-from .db import EvalDataset, EvalRun, SessionLocal, User, Workspace
+from .db import EvalDataset, EvalRun, SessionLocal, User, Workspace, now
 from .security import Ctx
 
 K_VALUES = (1, 3, 5)
@@ -74,10 +77,15 @@ def _mean(xs):
     return round(statistics.fmean(xs), 4) if xs else None
 
 
-def fail_interrupted() -> int:
-    """Called at startup: a run whose thread died with the process would otherwise count as in progress forever."""
+def fail_interrupted(startup: bool = True) -> int:
+    """A run whose thread died with its process would otherwise count as in progress for ever. At startup: the runs this
+    process started in a previous life (other replicas' runs are alive). Every minute after that: any run that has not saved
+    a question for 15 minutes, which covers a replica that never came back."""
+    from .ingest import WORKER
+    dead = EvalRun.worker.in_(["", WORKER]) if startup else or_(EvalRun.updated.is_(None), EvalRun.updated < now() - timedelta(minutes=15))
     with SessionLocal() as db:
-        n = db.query(EvalRun).filter(EvalRun.status.in_(["queued", "running"])).update({"status": "failed", "error": "Interrupted by a restart, start it again"}, synchronize_session=False)
+        n = db.query(EvalRun).filter(EvalRun.status.in_(["queued", "running"]), dead).update(
+            {"status": "failed", "error": "Interrupted by a restart, start it again"}, synchronize_session=False)
         db.commit()
     return n
 
@@ -92,7 +100,8 @@ def run_eval(run_id: int, user_id: int, scopes: set[str], via: str):
         ctx = Ctx(user, scopes, via)  # the run sees exactly what the credential that started it may read
         cfg = {**rag.ws_config(ws, run.config), "rewrite": False}
         gen, use_judge = bool(run.config.get("generate")), bool(run.config.get("judge"))
-        run.status = "running"
+        from .ingest import WORKER
+        run.status, run.worker = "running", WORKER
         db.commit()
         rows, usage = [], {}
         for i, item in enumerate(ds.items):

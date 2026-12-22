@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from . import agent, evals, graph, ingest, parsing, providers, rag, vectorstore
+from . import agent, evals, graph, ingest, parsing, providers, rag, telemetry, vectorstore
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ApiKey, AuditLog, ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, Trace, User, Workspace,
                  get_db, now)
@@ -278,7 +278,7 @@ def _create_document(db: Session, ctx: Ctx, ws: Workspace, filename: str, data: 
     db.add(doc)
     db.flush()
     ingest.store_file(doc, data)
-    job = Job(doc_id=doc.id)
+    job = Job(doc_id=doc.id, traceparent=telemetry.traceparent())
     db.add(job)
     db.commit()
     ingest.enqueue(job.id)
@@ -468,7 +468,7 @@ def _owner_or_admin(ctx: Ctx, docs: list[Document], what: str):
 def _start_job(db: Session, doc: Document, kind: str) -> Job:
     if db.query(Job).filter(Job.doc_id == doc.id, Job.status.in_(["queued", "running"])).first():
         raise HTTPException(409, "A job is already running for this document")
-    job = Job(doc_id=doc.id, kind=kind)
+    job = Job(doc_id=doc.id, kind=kind, traceparent=telemetry.traceparent())
     db.add(job)
     db.commit()
     ingest.enqueue(job.id)

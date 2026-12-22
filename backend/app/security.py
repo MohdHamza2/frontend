@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -18,6 +19,7 @@ from sqlalchemy.orm import Session
 from .config import settings
 from .db import ApiKey, AuditLog, Document, Org, RevokedToken, Trace, User, get_db, now
 
+log = logging.getLogger("security")
 ROLE_SCOPES = {"viewer": {"read", "query"}, "editor": {"read", "query", "write"}, "admin": {"read", "query", "write", "admin"}}
 API_KEY_PREFIX = "rk_"
 
@@ -70,8 +72,49 @@ def new_api_key() -> tuple[str, str, str]:
 _hits: dict[str, deque] = defaultdict(deque)
 
 
+_redis = {"client": None, "down_until": 0.0}
+# One slot of `limit` per caller, as a sorted set of tokens scored by expiry; the clock is Redis's own, so replicas agree.
+_HOLD = """local t = redis.call('TIME')[1]
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', t)
+if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then return 0 end
+redis.call('ZADD', KEYS[1], t + tonumber(ARGV[2]), ARGV[3])
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+return 1"""
+
+
+def shared():
+    """The Redis client when REDIS_URL is set and Redis answered recently, else None: limits are then kept per process,
+    which is still a limit, just not one that replicas share. A failure is retried after 15 seconds."""
+    if not settings.redis_url or time.monotonic() < _redis["down_until"]:
+        return None
+    if _redis["client"] is None:
+        import redis
+        _redis["client"] = redis.Redis.from_url(settings.redis_url, socket_timeout=1, socket_connect_timeout=1, decode_responses=True)
+    return _redis["client"]
+
+
+def _redis_failed(e: Exception):
+    _redis["down_until"] = time.monotonic() + 15
+    log.warning("redis unavailable, rate limits are per process for now: %s", e)
+
+
 def rate_limit(key: str, limit: int | None = None, window: int = 60):
     limit = limit or settings.rate_limit_per_min
+    if (r := shared()) is not None:
+        try:  # sliding window from two fixed buckets: the previous one counts for the part of it still inside the window
+            t = time.time()
+            cur, p = int(t // window), r.pipeline()
+            p.incr(f"rl:{key}:{cur}")
+            p.expire(f"rl:{key}:{cur}", window * 2)
+            p.get(f"rl:{key}:{cur - 1}")
+            n, _, prev = p.execute()
+            if n + int(prev or 0) * (1 - (t % window) / window) > limit:
+                raise HTTPException(429, "Rate limit exceeded, retry shortly")
+            return
+        except HTTPException:
+            raise
+        except Exception as e:
+            _redis_failed(e)
     if len(_hits) > 20000:  # idle keys (one per caller) would otherwise accumulate forever
         for k in [k for k, v in _hits.items() if not v or v[-1] < time.monotonic() - 3600]:
             del _hits[k]
@@ -90,6 +133,23 @@ _held_lock = threading.Lock()
 def hold(key: str, limit: int, ttl: int = 600):
     """Reserve one of `limit` slots for a long-running request and return the function that frees it, so one caller cannot
     occupy every worker thread. A slot that is never freed (a stream nobody read) expires after `ttl` seconds."""
+    if (r := shared()) is not None:
+        try:
+            token = secrets.token_hex(8)
+            if not r.eval(_HOLD, 1, f"hold:{key}", limit, ttl, token):
+                raise HTTPException(429, "Too many requests in progress for this account, wait for one to finish")
+
+            def release_shared():
+                try:
+                    r.zrem(f"hold:{key}", token)
+                except Exception as e:  # the slot then expires by itself after ttl
+                    _redis_failed(e)
+
+            return release_shared
+        except HTTPException:
+            raise
+        except Exception as e:
+            _redis_failed(e)
     t = time.monotonic()
     with _held_lock:
         live = _held[key] = [s for s in _held[key] if s > t - ttl]

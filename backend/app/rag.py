@@ -9,7 +9,7 @@ from contextlib import contextmanager
 
 from sqlalchemy.orm import Session
 
-from . import providers, vectorstore
+from . import providers, telemetry, vectorstore
 from .config import DEFAULT_RETRIEVAL
 from .db import Chunk, Document, Trace, Workspace
 from .security import Ctx
@@ -21,15 +21,18 @@ class Tracer:
     """Collects timed spans + token usage for one request and persists them as a Trace row."""
 
     def __init__(self):
-        self.spans, self.usage, self.t0 = [], {}, time.perf_counter()
+        self.spans, self.usage, self.t0, self.ctx = [], {}, time.perf_counter(), telemetry.context()
 
     @contextmanager
     def span(self, name: str, **detail):
-        t = time.perf_counter()
+        t, sp = time.perf_counter(), telemetry.span(name, self.ctx)
         try:
             yield detail
         finally:
             self.spans.append({"name": name, "ms": round((time.perf_counter() - t) * 1000), **detail})
+            telemetry.STAGE.labels(name).observe(time.perf_counter() - t)
+            if sp:
+                sp.end()
 
     def save(self, db: Session, ctx: Ctx, kind: str, ws_id: int, query: str, answer: str = "", cfg: dict | None = None, error: str = "",
              abstained: bool = False, confidence: float = 0) -> str:
@@ -39,6 +42,7 @@ class Tracer:
                   status="error" if error else "ok", error=error[:2000], abstained=abstained, confidence=confidence)
         db.add(t)
         db.commit()
+        telemetry.QUERIES.labels(kind, "error" if error else "refused" if abstained else "ok").inc()
         return t.id
 
 
