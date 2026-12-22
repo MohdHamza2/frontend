@@ -68,7 +68,7 @@ The judging model (`qwen3:8b`) scores a supported answer 1.0 and a contradicted 
 | Single sign-on against Keycloak 26 | `deploy/test/sso_check.py` passed after the review fixes |
 | Benchmarks | Tables, multi-hop, sparse comparison and judge check, each run on this branch; files named in the phase B table |
 
-Not re-run on this branch: the Linux host check, TLS, proxy, backup and load checks of phase A (the code they exercise is unchanged apart from the container's start command), and CI on GitHub until the branch is pushed.
+Not re-run on this branch: the Linux host check, TLS, proxy, backup and load checks of phase A (the code they exercise is unchanged apart from the container's start command). CI on GitHub passed all six jobs on commit `e5f08f0` of this branch, including the compose stack deployed from nothing on Ubuntu.
 
 ## Verification performed on the phase A branch
 
