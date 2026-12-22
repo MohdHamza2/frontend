@@ -55,6 +55,7 @@ class User(Base):
     department: Mapped[str] = mapped_column(String(100), default="general")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # bumped on password change: older sessions stop working
+    sso_subject: Mapped[str] = mapped_column(String(400), default="", server_default="")  # "issuer subject" of the identity this account signs in with (app/sso.py)
     created: Mapped[datetime] = ts()
 
 

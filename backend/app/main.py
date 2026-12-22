@@ -13,7 +13,7 @@ from qdrant_client.http.exceptions import ResponseHandlingException
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
-from . import evals, ingest, providers, security, telemetry, vectorstore
+from . import evals, ingest, providers, security, sso, telemetry, vectorstore
 from .api import create_org, r as api_router
 from .config import settings
 from .db import SessionLocal, User, init_db
@@ -160,6 +160,7 @@ def dependency_down(request: Request, exc: Exception):
 
 
 app.include_router(api_router, prefix="/api/v1")
+app.include_router(sso.router, prefix="/api/v1")
 telemetry.setup_tracing("rag-api", app)
 
 

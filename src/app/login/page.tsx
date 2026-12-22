@@ -1,8 +1,23 @@
 "use client";
 import { Lock } from "lucide-react";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { Button, ErrorNote, Field, Input } from "@/components/ui";
 import { api, J, useLoad } from "@/lib/api";
+
+const SSO_ERRORS: Record<string, string> = {
+  expired: "The sign-in was not started in this browser, or took too long. Try again.",
+  incomplete: "The identity provider did not complete the sign-in. Try again.",
+  provider: "The identity provider could not be reached. Try again in a moment.",
+  unverified: "The identity provider's answer could not be verified.",
+  no_email: "The identity provider did not give a usable email address.",
+  email_unverified: "The identity provider has not verified your email address.",
+  domain: "This email domain may not sign in here.",
+  deactivated: "This account is deactivated.",
+  no_account: "There is no account for this email address. Ask an administrator to add you.",
+  other_org: "This email address belongs to an account that single sign-on cannot open. Ask an administrator.",
+  identity: "This email address is linked to a different identity at the provider. Ask an administrator.",
+  busy: "Too many sign-in attempts. Wait a minute and try again.",
+};
 
 export default function Login() {
   const [mode, setMode] = useState<"login" | "register">("login");
@@ -10,6 +25,11 @@ export default function Login() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const signup = useLoad<J>("/auth/config").data?.registration_open === true;  // closed once the first organization exists, unless the operator opens it
+  const sso = useLoad<J>("/auth/sso/config").data;
+  // a failed single sign-on comes back as /login?sso_error=...; read after hydration, so server and client render the same first
+  const ssoCode = new URLSearchParams(useSyncExternalStore(() => () => {}, () => window.location.search, () => "")).get("sso_error");
+  // only our own wording is shown, whatever the link says
+  const ssoError = ssoCode === null ? "" : (SSO_ERRORS[ssoCode] ?? "Single sign-on did not work. Try again.");
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value });
 
   const submit = async (e: React.FormEvent) => {
@@ -49,8 +69,13 @@ export default function Login() {
           <Field label="Password" hint={mode === "register" ? "At least 8 characters." : undefined}>
             <Input type="password" aria-label="Password" value={f.password} onChange={set("password")} required minLength={mode === "register" ? 8 : 1} autoComplete={mode === "login" ? "current-password" : "new-password"} />
           </Field>
-          <ErrorNote error={error} />
+          <ErrorNote error={error || ssoError} />
           <Button type="submit" busy={busy} className="w-full py-2.5">{mode === "login" ? "Sign in" : "Create organization"}</Button>
+          {sso?.enabled && mode === "login" && (
+            <a href="/api/v1/auth/sso/login" className="block w-full text-center rounded-lg border border-neutral-700 py-2.5 text-sm text-neutral-200 hover:border-indigo-500 hover:text-indigo-300">
+              {sso.label}
+            </a>
+          )}
           {(signup || mode === "register") && (
             <button type="button" onClick={() => { setMode(mode === "login" ? "register" : "login"); setError(""); }} className="w-full text-xs text-neutral-500 hover:text-indigo-400">
               {mode === "login" ? "New here? Create an organization" : "Already have an account? Sign in"}
