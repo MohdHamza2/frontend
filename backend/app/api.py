@@ -1,0 +1,892 @@
+"""HTTP API (mounted at /api/v1). The original frontend contract (auth/login form, documents/list,
+documents/upload-doc, documents/task/{id}, chat/ask NDJSON, chat/sessions) is kept and extended."""
+import hashlib
+import ipaddress
+import json
+import re
+import socket
+import threading
+from datetime import timedelta
+from pathlib import PurePath
+from urllib.parse import urlparse
+
+import httpx
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from qdrant_client import models as qm
+from sqlalchemy import func, or_
+from sqlalchemy.orm import Session
+
+from . import agent, evals, graph, ingest, parsing, providers, rag, vectorstore
+from .config import DEFAULT_RETRIEVAL, settings
+from .db import (ApiKey, AuditLog, ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, Trace, User, Workspace,
+                 get_db, now)
+from .security import (ROLE_SCOPES, Ctx, audit, check_query_quota, check_upload_quota, current, hash_pw, make_token, new_api_key, rate_limit,
+                       require, verify_pw)
+
+r = APIRouter()
+EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+NDJSON = "application/x-ndjson"
+
+
+def ndjson(gen):
+    return StreamingResponse((json.dumps(e, default=str) + "\n" for e in gen), media_type=NDJSON, headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
+
+
+def get_ws(db: Session, ctx: Ctx, ws_id: int | None) -> Workspace:
+    q = db.query(Workspace).filter_by(org_id=ctx.user.org_id)
+    ws = q.filter_by(id=ws_id).first() if ws_id else q.order_by(Workspace.id).first()
+    if not ws:
+        raise HTTPException(404, "Workspace not found")
+    return ws
+
+
+def get_doc(db: Session, ctx: Ctx, doc_id: int) -> Document:
+    doc = db.get(Document, doc_id)
+    if not doc or not rag.can_read(ctx, doc):  # same answer for "missing" and "forbidden": no existence oracle
+        raise HTTPException(404, "Document not found")
+    return doc
+
+
+def _ip(request: Request) -> str:
+    return request.client.host if request.client else "?"
+
+
+def _session_cookie(resp: Response, user: User) -> str:
+    token = make_token(user)
+    resp.set_cookie("access_token", token, httponly=True, samesite="lax", secure=settings.cookie_secure, max_age=settings.jwt_ttl_minutes * 60, path="/")
+    return token
+
+
+def _check_password(pw: str):
+    if len(pw) < 8:
+        raise HTTPException(422, "Password must be at least 8 characters")
+
+
+# ------------------------------------------------------------------ auth
+class RegisterIn(BaseModel):
+    org_name: str = Field(min_length=2, max_length=200)
+    email: str
+    name: str = ""
+    password: str
+
+
+def create_org(db: Session, org_name: str, email: str, name: str, password: str) -> User:
+    org = Org(name=org_name)
+    db.add(org)
+    db.flush()
+    user = User(org_id=org.id, email=email.lower(), name=name or email.split("@")[0], pw_hash=hash_pw(password), role="admin")
+    db.add_all([user, Workspace(org_id=org.id, name="Default")])
+    db.commit()
+    return user
+
+
+@r.post("/auth/register")
+def register(body: RegisterIn, request: Request, response: Response, db: Session = Depends(get_db)):
+    rate_limit(f"reg:{_ip(request)}", 10)
+    if not EMAIL.match(body.email):
+        raise HTTPException(422, "Enter a valid email address")
+    _check_password(body.password)
+    if db.query(User).filter_by(email=body.email.lower()).first():
+        raise HTTPException(409, "An account with this email already exists")
+    user = create_org(db, body.org_name, body.email, body.name, body.password)
+    audit(db, None, "org.create", user.email, request, org_id=user.org_id)
+    return {"access_token": _session_cookie(response, user), "token_type": "bearer"}
+
+
+@r.post("/auth/login")
+def login(request: Request, response: Response, username: str = Form(...), password: str = Form(...), db: Session = Depends(get_db)):
+    rate_limit(f"login:{_ip(request)}:{username.lower()}", 10)  # brute-force guard
+    user = db.query(User).filter_by(email=username.lower().strip()).first()
+    if not user or not user.active or not verify_pw(password, user.pw_hash):
+        if user:
+            audit(db, None, "auth.login_failed", user.email, request, org_id=user.org_id)
+        raise HTTPException(401, "Invalid email or password")
+    audit(db, None, "auth.login", user.email, request, org_id=user.org_id)
+    return {"access_token": _session_cookie(response, user), "token_type": "bearer"}
+
+
+@r.post("/auth/logout")
+def logout(response: Response):
+    response.delete_cookie("access_token", path="/")
+    return {"ok": True}
+
+
+@r.get("/auth/me")
+def me(ctx: Ctx = Depends(current), db: Session = Depends(get_db)):
+    u, org = ctx.user, db.get(Org, ctx.user.org_id)
+    return {"id": u.id, "username": u.name or u.email, "email": u.email, "role": u.role, "department": u.department,
+            "org": {"id": org.id, "name": org.name}, "scopes": sorted(ctx.scopes)}
+
+
+# ------------------------------------------------------------------ workspaces
+class WorkspaceIn(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=200)
+    settings: dict | None = None
+
+
+def _clean_settings(s: dict) -> dict:
+    out = {}
+    for k, v in s.items():
+        if k not in DEFAULT_RETRIEVAL:
+            raise HTTPException(422, f"Unknown setting: {k}")
+        want = type(DEFAULT_RETRIEVAL[k])
+        if want is float and isinstance(v, int) and not isinstance(v, bool):
+            v = float(v)
+        if type(v) is not want:
+            raise HTTPException(422, f"Setting {k} must be {want.__name__}")
+        out[k] = v
+    if out.get("mode", "hybrid") not in ("hybrid", "dense", "sparse") or out.get("chunk_strategy", "auto") not in ("auto", "recursive", "fixed", "semantic", "section", "page"):
+        raise HTTPException(422, "Invalid mode or chunk_strategy")
+    if not 100 <= out.get("chunk_size", 800) <= 8000:
+        raise HTTPException(422, "chunk_size must be between 100 and 8000")
+    return out
+
+
+@r.get("/workspaces")
+def workspaces(ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    counts = dict(db.query(Document.workspace_id, func.count(Document.id)).filter(Document.org_id == ctx.user.org_id, Document.status != "superseded").group_by(Document.workspace_id))
+    return [{**w.dict(), "settings": {**DEFAULT_RETRIEVAL, **(w.settings or {})}, "documents": counts.get(w.id, 0)}
+            for w in db.query(Workspace).filter_by(org_id=ctx.user.org_id).order_by(Workspace.id)]
+
+
+@r.post("/workspaces")
+def create_workspace(body: WorkspaceIn, request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+    if not body.name:
+        raise HTTPException(422, "name is required")
+    ws = Workspace(org_id=ctx.user.org_id, name=body.name, settings=_clean_settings(body.settings or {}))
+    db.add(ws)
+    db.commit()
+    audit(db, ctx, "workspace.create", ws.name, request)
+    return ws.dict()
+
+
+@r.patch("/workspaces/{ws_id}")
+def update_workspace(ws_id: int, body: WorkspaceIn, request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+    ws = get_ws(db, ctx, ws_id)
+    if body.name:
+        ws.name = body.name
+    if body.settings is not None:
+        ws.settings = {**(ws.settings or {}), **_clean_settings(body.settings)}
+    db.commit()
+    audit(db, ctx, "workspace.update", ws.name, request, settings=body.settings)
+    return {**ws.dict(), "settings": {**DEFAULT_RETRIEVAL, **ws.settings}}
+
+
+@r.delete("/workspaces/{ws_id}")
+def delete_workspace(ws_id: int, request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+    ws = get_ws(db, ctx, ws_id)
+    if db.query(Workspace).filter_by(org_id=ctx.user.org_id).count() <= 1:
+        raise HTTPException(409, "An organization needs at least one workspace")
+    for doc in db.query(Document).filter_by(workspace_id=ws.id).all():
+        ingest.purge_document(db, doc)
+    db.delete(ws)
+    db.commit()
+    audit(db, ctx, "workspace.delete", ws.name, request)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ documents
+def _acl(ctx: Ctx, visibility: str, department: str) -> list[str]:
+    me_ = f"user:{ctx.user.id}"
+    if visibility == "private":
+        return [me_]
+    if visibility == "department":
+        return [f"dept:{(department or ctx.user.department).strip().lower()}", me_]
+    if visibility == "org":
+        return ["org"]
+    raise HTTPException(422, "visibility must be org, department or private")
+
+
+def _create_document(db: Session, ctx: Ctx, ws: Workspace, filename: str, data: bytes, acl: list[str], chunking: dict, request: Request) -> dict:
+    filename = re.sub(r"[\x00-\x1f]", "", PurePath(filename.replace("\\", "/")).name)[:200] or "upload"
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    if ext not in parsing.SUPPORTED:
+        raise HTTPException(415, f"Unsupported file type .{ext}. Supported: {', '.join(sorted(parsing.SUPPORTED))}")
+    if not data:
+        raise HTTPException(422, "The file is empty")
+    if ext in parsing.MAGIC and not data.startswith(parsing.MAGIC[ext]):
+        raise HTTPException(415, f"File content does not match its .{ext} extension")
+    check_upload_quota(db, db.get(Org, ctx.user.org_id), len(data))
+    sha = hashlib.sha256(data).hexdigest()
+    same = db.query(Document).filter(Document.workspace_id == ws.id, Document.sha256 == sha, Document.filename == filename,
+                                     Document.status.in_(["ready", "queued", "processing"])).first()
+    if same:  # idempotent upload: identical bytes under the same name are not indexed twice
+        job = db.query(Job).filter_by(doc_id=same.id).order_by(Job.created.desc()).first()
+        return {"status": "exists", "document_id": same.id, "task_id": job.id if job and job.status != "done" else None,
+                "message": f"{filename} is already in this workspace (identical content)"}
+    version = (db.query(func.max(Document.version)).filter_by(workspace_id=ws.id, filename=filename).scalar() or 0) + 1
+    doc = Document(org_id=ctx.user.org_id, workspace_id=ws.id, filename=filename, ext=ext, sha256=sha, size=len(data), version=version, acl=acl,
+                   meta={"chunking": chunking} if chunking else {}, uploaded_by=ctx.user.id)
+    db.add(doc)
+    db.flush()
+    ingest.store_file(doc, data)
+    job = Job(doc_id=doc.id)
+    db.add(job)
+    db.commit()
+    ingest.enqueue(job.id)
+    audit(db, ctx, "document.upload", filename, request, doc_id=doc.id, version=version, size=len(data))
+    return {"status": "processing", "task_id": job.id, "document_id": doc.id, "message": f"Processing {filename}" + (f" (version {version})" if version > 1 else "")}
+
+
+@r.post("/documents/upload-doc")
+async def upload(request: Request, file: UploadFile = File(...), workspace_id: int | None = Form(None), visibility: str = Form("org"), department: str = Form(""),
+                 chunk_strategy: str | None = Form(None), chunk_size: int | None = Form(None), chunk_overlap: int | None = Form(None),
+                 ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
+    limit = settings.max_upload_mb * 1024 * 1024
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(413, f"File is larger than {settings.max_upload_mb} MB")
+    chunking = _clean_settings({k: v for k, v in {"chunk_strategy": chunk_strategy, "chunk_size": chunk_size, "chunk_overlap": chunk_overlap}.items() if v is not None})
+    return _create_document(db, ctx, get_ws(db, ctx, workspace_id), file.filename or "upload", data, _acl(ctx, visibility, department), chunking, request)
+
+
+class UrlIn(BaseModel):
+    url: str
+    workspace_id: int | None = None
+    visibility: str = "org"
+
+
+def _assert_public(url: str) -> str:
+    """SSRF guard for the URL connector: http(s) only, and the host must not resolve to a private address."""
+    u = urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise HTTPException(422, "Only http(s) URLs are supported")
+    try:
+        addrs = {a[4][0] for a in socket.getaddrinfo(u.hostname, u.port or (443 if u.scheme == "https" else 80))}
+    except socket.gaierror:
+        raise HTTPException(422, "Could not resolve that host")
+    for a in addrs:
+        ip = ipaddress.ip_address(a)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            raise HTTPException(422, "That URL points to a private or internal address")
+    return u.hostname
+
+
+@r.post("/documents/import-url")
+def import_url(body: UrlIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
+    host = _assert_public(body.url)
+    try:  # redirects are not followed, so a public URL cannot bounce us to an internal one
+        with httpx.stream("GET", body.url, timeout=20, follow_redirects=False, headers={"User-Agent": "rag-platform-importer"}) as resp:
+            if resp.status_code != 200:
+                raise HTTPException(422, f"The URL returned HTTP {resp.status_code}")
+            data = b""
+            for part in resp.iter_bytes():
+                data += part
+                if len(data) > settings.max_upload_mb * 1024 * 1024:
+                    raise HTTPException(413, "Page is too large")
+            ctype = resp.headers.get("content-type", "")
+    except httpx.HTTPError as e:
+        raise HTTPException(422, f"Could not fetch the URL: {e}")
+    ext = "pdf" if "pdf" in ctype else "html"
+    name = re.sub(r"[^\w.\-]+", "_", (host + urlparse(body.url).path).strip("/"))[:150]
+    return _create_document(db, ctx, get_ws(db, ctx, body.workspace_id), name if name.endswith("." + ext) else f"{name}.{ext}", data,
+                            _acl(ctx, body.visibility, ""), {}, request)
+
+
+@r.get("/documents/task/{task_id}")
+def task_status(task_id: str, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    job = db.get(Job, task_id)
+    if not job:
+        raise HTTPException(404, "Task not found")
+    doc = get_doc(db, ctx, job.doc_id)
+    status = {"done": "SUCCESS", "failed": "FAILURE"}.get(job.status, "PROGRESS")
+    done = f"Extracted {(doc.meta.get('graph') or {}).get('triples', 0)} relations from {doc.filename}" if job.kind == "graph" \
+        else f"Indexed {doc.filename}: {doc.n_chunks} chunks"
+    return {"status": status, "error": job.error, "result": {"message": done} if status == "SUCCESS" else None,
+            "details": {"status": job.stage, "progress": round(job.progress, 3), "attempts": job.attempts}, "document_id": doc.id}
+
+
+def _doc_out(d: Document, job: Job | None = None) -> dict:
+    out = d.dict("path", "sha256")
+    if job:
+        out["job"] = {"id": job.id, "kind": job.kind, "status": job.status, "stage": job.stage, "progress": round(job.progress, 3), "error": job.error, "attempts": job.attempts}
+    return out
+
+
+@r.get("/documents")
+def documents(workspace_id: int | None = None, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    ws = get_ws(db, ctx, workspace_id)
+    docs = [d for d in db.query(Document).filter(Document.workspace_id == ws.id, Document.status != "superseded").order_by(Document.created.desc()) if rag.can_read(ctx, d)]
+    jobs = {}
+    for j in db.query(Job).filter(Job.doc_id.in_([d.id for d in docs])).order_by(Job.created):
+        jobs[j.doc_id] = j
+    return [_doc_out(d, jobs.get(d.id)) for d in docs]
+
+
+@r.get("/documents/list")
+def documents_legacy(ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    return {"documents": [d.filename for d in rag.readable_docs(db, ctx, get_ws(db, ctx, None).id)]}
+
+
+@r.get("/documents/{doc_id}")
+def document(doc_id: int, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    d = get_doc(db, ctx, doc_id)
+    job = db.query(Job).filter_by(doc_id=d.id).order_by(Job.created.desc()).first()
+    versions = db.query(Document).filter_by(workspace_id=d.workspace_id, filename=d.filename).order_by(Document.version.desc()).all()
+    return {**_doc_out(d, job), "indexed_vectors": vectorstore.count(d.org_id, d.id),
+            "versions": [{"id": v.id, "version": v.version, "status": v.status, "created": v.created, "size": v.size} for v in versions if rag.can_read(ctx, v)]}
+
+
+@r.get("/documents/{doc_id}/chunks")
+def chunks(doc_id: int, page: int | None = None, kind: str | None = None, offset: int = 0, limit: int = 50,
+           ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    d = get_doc(db, ctx, doc_id)
+    q = db.query(Chunk).filter(Chunk.doc_id == d.id, Chunk.kind != "parent")
+    if page is not None:
+        q = q.filter_by(page=page)
+    if kind:
+        q = q.filter_by(kind=kind)
+    return {"total": q.count(), "chunks": [c.dict() for c in q.order_by(Chunk.idx).offset(offset).limit(min(limit, 200))]}
+
+
+@r.get("/documents/{doc_id}/pages/{page}")
+def page_image(doc_id: int, page: int, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    d = get_doc(db, ctx, doc_id)
+    data = ingest.load_file(d)
+    if d.ext == "pdf" and 1 <= page <= max(d.pages, 1):
+        return Response(parsing.render_pdf_page(data, page), media_type="image/png", headers={"Cache-Control": "private, max-age=300"})
+    if d.ext in parsing.IMAGE_EXT and page == 1:
+        return Response(data, media_type=f"image/{'jpeg' if d.ext in ('jpg', 'jpeg') else d.ext}", headers={"Cache-Control": "private, max-age=300"})
+    raise HTTPException(404, "No page image for this document type")
+
+
+@r.get("/documents/{doc_id}/file")
+def download(doc_id: int, request: Request, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    d = get_doc(db, ctx, doc_id)
+    audit(db, ctx, "document.download", d.filename, request, doc_id=d.id)
+    safe = re.sub(r'[^\w.\- ]', "_", d.filename)
+    return Response(ingest.load_file(d), media_type="application/octet-stream",
+                    headers={"Content-Disposition": f'attachment; filename="{safe}"', "X-Content-Type-Options": "nosniff"})
+
+
+class ReindexIn(BaseModel):
+    chunk_strategy: str | None = None
+    chunk_size: int | None = None
+    chunk_overlap: int | None = None
+    parent_child: bool | None = None
+
+
+def _start_job(db: Session, doc: Document, kind: str) -> Job:
+    if db.query(Job).filter(Job.doc_id == doc.id, Job.status.in_(["queued", "running"])).first():
+        raise HTTPException(409, "A job is already running for this document")
+    job = Job(doc_id=doc.id, kind=kind)
+    db.add(job)
+    db.commit()
+    ingest.enqueue(job.id)
+    return job
+
+
+@r.post("/documents/{doc_id}/reindex")
+def reindex(doc_id: int, body: ReindexIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
+    d = get_doc(db, ctx, doc_id)
+    if d.status == "superseded":
+        raise HTTPException(409, "This version was superseded by a newer upload")
+    d.meta = {**d.meta, "chunking": {**(d.meta.get("chunking") or {}), **_clean_settings(body.model_dump(exclude_none=True))}}
+    job = _start_job(db, d, "ingest")
+    audit(db, ctx, "document.reindex", d.filename, request, doc_id=d.id, chunking=d.meta["chunking"])
+    return {"task_id": job.id}
+
+
+@r.post("/documents/{doc_id}/graph")
+def build_graph(doc_id: int, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
+    d = get_doc(db, ctx, doc_id)
+    if d.status != "ready":
+        raise HTTPException(409, "Document is not indexed yet")
+    job = _start_job(db, d, "graph")
+    audit(db, ctx, "document.graph", d.filename, request, doc_id=d.id)
+    return {"task_id": job.id}
+
+
+class AclIn(BaseModel):
+    visibility: str
+    department: str = ""
+
+
+@r.patch("/documents/{doc_id}")
+def set_permissions(doc_id: int, body: AclIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
+    d = get_doc(db, ctx, doc_id)
+    if ctx.user.role != "admin" and d.uploaded_by != ctx.user.id:
+        raise HTTPException(403, "Only the uploader or an admin can change permissions")
+    d.acl = _acl(ctx, body.visibility, body.department)
+    db.commit()
+    with vectorstore._lock:  # keep the retrieval-time filter in sync with the database
+        vectorstore.client().set_payload(vectorstore.COLLECTION, payload={"acl": d.acl},
+                                         points=qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=d.id))]))
+    audit(db, ctx, "document.permissions", d.filename, request, doc_id=d.id, acl=d.acl)
+    return _doc_out(d)
+
+
+@r.delete("/documents/{ref}")
+def delete_document(ref: str, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
+    if ref.isdigit():
+        d = get_doc(db, ctx, int(ref))
+        docs = db.query(Document).filter_by(workspace_id=d.workspace_id, filename=d.filename).all()  # every version
+    else:  # legacy: delete by filename in the default workspace
+        docs = db.query(Document).filter_by(workspace_id=get_ws(db, ctx, None).id, filename=ref).all()
+    docs = [d for d in docs if rag.can_read(ctx, d)]
+    if not docs:
+        raise HTTPException(404, "Document not found")
+    if ctx.user.role != "admin" and any(d.uploaded_by != ctx.user.id for d in docs):
+        raise HTTPException(403, "Only the uploader or an admin can delete this document")
+    name = docs[0].filename
+    for d in docs:
+        ingest.purge_document(db, d)
+    audit(db, ctx, "document.delete", name, request, versions=len(docs))
+    return {"ok": True, "message": f"Deleted {name}"}
+
+
+# ------------------------------------------------------------------ chat / search / compare
+class AskIn(BaseModel):
+    query: str = Field(min_length=1, max_length=4000)
+    session_id: str | None = None
+    workspace_id: int | None = None
+    mode: str = "chat"  # chat | research | agent
+    doc_ids: list[int] | None = None
+    config: dict | None = None
+
+
+def _readable_ids(db, ctx, ws, doc_ids):
+    if not doc_ids:
+        return None
+    ok = {d.id for d in rag.readable_docs(db, ctx, ws.id)}
+    return [i for i in doc_ids if i in ok] or [-1]
+
+
+@r.post("/chat/ask")
+def ask(body: AskIn, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
+    ws = get_ws(db, ctx, body.workspace_id)
+    check_query_quota(db, db.get(Org, ctx.user.org_id))
+    if body.mode not in ("chat", "research", "agent"):
+        raise HTTPException(422, "mode must be chat, research or agent")
+    return ndjson(agent.answer_stream(ctx, ws.id, body.query.strip(), body.session_id, body.mode, body.config or {}, _readable_ids(db, ctx, ws, body.doc_ids)))
+
+
+@r.get("/chat/sessions")
+def sessions(ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
+    return [{"id": s.id, "title": s.title, "mode": s.mode, "updated_at": s.updated_at, "workspace_id": s.workspace_id}
+            for s in db.query(ChatSession).filter_by(user_id=ctx.user.id, org_id=ctx.user.org_id).order_by(ChatSession.updated_at.desc()).limit(100)]
+
+
+def _own_session(db, ctx, sid) -> ChatSession:
+    s = db.get(ChatSession, sid)
+    if not s or s.user_id != ctx.user.id:
+        raise HTTPException(404, "Session not found")
+    return s
+
+
+@r.get("/chat/sessions/{sid}")
+def session(sid: str, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
+    s = _own_session(db, ctx, sid)
+    return {"session_id": s.id, "title": s.title, "mode": s.mode, "workspace_id": s.workspace_id,
+            "messages": [{"role": m.role, "content": m.content, "meta": m.meta} for m in db.query(Message).filter_by(session_id=s.id).order_by(Message.id)]}
+
+
+@r.get("/chat/export/{sid}")
+def export_session(sid: str, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
+    """Conversation as a Word report (kept from the original backend), with the sources each answer cited."""
+    import io
+
+    from docx import Document as Docx
+    s = _own_session(db, ctx, sid)
+    doc = Docx()
+    doc.add_heading(f"Report: {s.title or 'Conversation'}", 0)
+    doc.add_paragraph(f"Generated by {ctx.user.email} on {now():%Y-%m-%d %H:%M} UTC")
+    for m in db.query(Message).filter_by(session_id=s.id).order_by(Message.id):
+        doc.add_paragraph().add_run("Question" if m.role == "user" else "Answer").bold = True
+        doc.add_paragraph(m.content)
+        for src in (m.meta or {}).get("sources") or []:
+            page = f", p. {src['page']}" if src.get("page") else ""
+            doc.add_paragraph(f"[{src.get('n')}] {src.get('filename')}{page}", style="List Bullet")
+    buf = io.BytesIO()
+    doc.save(buf)
+    return Response(buf.getvalue(), media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={"Content-Disposition": f'attachment; filename="report_{s.id[:8]}.docx"'})
+
+
+@r.delete("/chat/sessions/{sid}")
+def delete_session(sid: str, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
+    s = _own_session(db, ctx, sid)
+    db.query(Message).filter_by(session_id=s.id).delete()
+    db.delete(s)
+    db.commit()
+    return {"ok": True}
+
+
+class FeedbackIn(BaseModel):
+    trace_id: str
+    rating: int = Field(ge=-1, le=1)
+    comment: str = Field("", max_length=2000)
+
+
+@r.post("/chat/feedback")
+def feedback(body: FeedbackIn, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
+    t = db.get(Trace, body.trace_id)
+    if not t or t.org_id != ctx.user.org_id:
+        raise HTTPException(404, "Trace not found")
+    fb = db.query(Feedback).filter_by(trace_id=t.id, user_id=ctx.user.id).first() or Feedback(trace_id=t.id, org_id=t.org_id, user_id=ctx.user.id, rating=0)
+    fb.rating, fb.comment = body.rating, body.comment
+    db.add(fb)
+    db.commit()
+    return {"ok": True}
+
+
+class ExploreIn(BaseModel):
+    query: str = Field(min_length=1, max_length=2000)
+    workspace_id: int | None = None
+    doc_ids: list[int] | None = None
+    config: dict | None = None
+
+
+@r.post("/search/explore")
+def explore(body: ExploreIn, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
+    ws, tr = get_ws(db, ctx, body.workspace_id), rag.Tracer()
+    cfg = rag.ws_config(ws, body.config)
+    out = rag.retrieve(db, ctx, ws, body.query, cfg, tr, _readable_ids(db, ctx, ws, body.doc_ids), explore=True)
+    trim = lambda xs: [{k: v for k, v in x.items() if k not in ("context", "parent_id")} for x in xs]  # noqa: E731
+    trace_id = tr.save(db, ctx, "search", ws.id, body.query, cfg=cfg, abstained=not out["results"])
+    return {"query": out["query"], "class": out["class"], "queries": out["queries"], "facts": out["facts"], "config": cfg, "spans": tr.spans, "trace_id": trace_id,
+            "stages": {k: trim(v) for k, v in out["stages"].items()}, "final": trim(out["results"])}
+
+
+class CompareIn(BaseModel):
+    doc_a: int
+    doc_b: int
+    question: str = Field("", max_length=2000)
+    workspace_id: int | None = None
+
+
+@r.post("/compare")
+def compare(body: CompareIn, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
+    ws = get_ws(db, ctx, body.workspace_id)
+    check_query_quota(db, db.get(Org, ctx.user.org_id))
+    return ndjson(agent.compare_stream(ctx, ws.id, body.doc_a, body.doc_b, body.question))
+
+
+@r.get("/graph")
+def graph_view(workspace_id: int | None = None, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    ws = get_ws(db, ctx, workspace_id)
+    return graph.graph_view(db, ws.id, {d.id for d in rag.readable_docs(db, ctx, ws.id)})
+
+
+# ------------------------------------------------------------------ evaluation
+class DatasetIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    workspace_id: int | None = None
+    items: list[dict] = []
+
+
+def _clean_items(items: list[dict]) -> list[dict]:
+    out = []
+    for it in items:
+        if not isinstance(it.get("question"), str) or not it["question"].strip():
+            raise HTTPException(422, "Every item needs a question")
+        gold = it.get("gold") or []
+        if not isinstance(gold, list) or not all(isinstance(g, dict) and ("filename" in g or "contains" in g) for g in gold):
+            raise HTTPException(422, 'gold must be a list of {"filename", "page"?} or {"contains"} objects')
+        out.append({"question": it["question"].strip(), "expected": str(it.get("expected") or ""), "qtype": str(it.get("qtype") or "standard"), "gold": gold})
+    return out
+
+
+def _own(db, ctx, model, oid):
+    o = db.get(model, oid)
+    if not o or o.org_id != ctx.user.org_id:
+        raise HTTPException(404, "Not found")
+    return o
+
+
+@r.get("/evals/datasets")
+def datasets(ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    return [{"id": d.id, "name": d.name, "workspace_id": d.workspace_id, "n": len(d.items), "created": d.created,
+             "types": sorted({i.get("qtype", "standard") for i in d.items})} for d in db.query(EvalDataset).filter_by(org_id=ctx.user.org_id).order_by(EvalDataset.id.desc())]
+
+
+@r.post("/evals/datasets")
+def create_dataset(body: DatasetIn, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
+    d = EvalDataset(org_id=ctx.user.org_id, workspace_id=get_ws(db, ctx, body.workspace_id).id, name=body.name, items=_clean_items(body.items))
+    db.add(d)
+    db.commit()
+    return d.dict()
+
+
+@r.get("/evals/datasets/{did}")
+def dataset(did: int, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    return _own(db, ctx, EvalDataset, did).dict()
+
+
+@r.put("/evals/datasets/{did}")
+def update_dataset(did: int, body: DatasetIn, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
+    d = _own(db, ctx, EvalDataset, did)
+    d.name, d.items = body.name, _clean_items(body.items)
+    db.commit()
+    return d.dict()
+
+
+@r.delete("/evals/datasets/{did}")
+def delete_dataset(did: int, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
+    d = _own(db, ctx, EvalDataset, did)
+    db.query(EvalRun).filter_by(dataset_id=d.id).delete()
+    db.delete(d)
+    db.commit()
+    return {"ok": True}
+
+
+class RunIn(BaseModel):
+    dataset_id: int
+    name: str = Field(min_length=1, max_length=200)
+    config: dict = {}
+
+
+@r.post("/evals/runs")
+def start_run(body: RunIn, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
+    d = _own(db, ctx, EvalDataset, body.dataset_id)
+    if not d.items:
+        raise HTTPException(422, "The dataset has no questions")
+    cfg = {k: v for k, v in body.config.items() if k in DEFAULT_RETRIEVAL or k in ("generate", "judge")}
+    run = EvalRun(org_id=ctx.user.org_id, dataset_id=d.id, name=body.name, config=cfg)
+    db.add(run)
+    db.commit()
+    threading.Thread(target=evals.run_eval, args=(run.id, ctx.user.id), daemon=True, name=f"eval-{run.id}").start()
+    return run.dict("results")
+
+
+@r.get("/evals/runs")
+def runs(dataset_id: int | None = None, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    q = db.query(EvalRun).filter_by(org_id=ctx.user.org_id)
+    if dataset_id:
+        q = q.filter_by(dataset_id=dataset_id)
+    return [x.dict("results") for x in q.order_by(EvalRun.id.desc()).limit(100)]
+
+
+@r.get("/evals/runs/{rid}")
+def run_detail(rid: int, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    return _own(db, ctx, EvalRun, rid).dict()
+
+
+@r.delete("/evals/runs/{rid}")
+def delete_run(rid: int, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
+    db.delete(_own(db, ctx, EvalRun, rid))
+    db.commit()
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ observability
+def _trace_scope(db: Session, ctx: Ctx):
+    q = db.query(Trace).filter(Trace.org_id == ctx.user.org_id)
+    return q if "admin" in ctx.scopes else q.filter(Trace.user_id == ctx.user.id)  # non-admins only see their own activity
+
+
+def _pct(xs: list, p: float):
+    return sorted(xs)[min(len(xs) - 1, int(len(xs) * p))] if xs else 0
+
+
+@r.get("/analytics/summary")
+def analytics(days: int = 14, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    days = max(1, min(days, 90))
+    # shortcut: aggregates in Python over one window; move to SQL GROUP BY / a rollup table past ~100k traces
+    rows = _trace_scope(db, ctx).filter(Trace.created >= now() - timedelta(days=days), Trace.kind != "eval").all()
+    by_day: dict[str, dict] = {}
+    for t in rows:
+        d = by_day.setdefault(t.created.strftime("%Y-%m-%d"), {"requests": 0, "tokens": 0, "cost": 0.0, "errors": 0, "lat": []})
+        d["requests"] += 1
+        d["tokens"] += t.tokens_in + t.tokens_out
+        d["cost"] += t.cost
+        d["errors"] += t.status == "error"
+        d["lat"].append(t.latency_ms)
+    fb = db.query(Feedback.rating, func.count(Feedback.id)).filter(Feedback.org_id == ctx.user.org_id).group_by(Feedback.rating).all()
+    answered = [t for t in rows if t.kind in ("chat", "research", "agent", "compare") and t.status == "ok"]
+    ok = [t for t in answered if not t.abstained]
+    stage: dict[str, list] = {}
+    for t in rows:
+        for s in t.spans:
+            stage.setdefault(s["name"], []).append(s["ms"])
+    lat, cost = [t.latency_ms for t in rows], sum(t.cost for t in rows)
+    return {"days": days, "requests": len(rows), "errors": sum(t.status == "error" for t in rows), "tokens_in": sum(t.tokens_in for t in rows),
+            "tokens_out": sum(t.tokens_out for t in rows), "cost": round(cost, 6), "cost_per_successful_answer": round(cost / len(ok), 6) if ok else 0,
+            "latency_p50": _pct(lat, 0.5), "latency_p95": _pct(lat, 0.95), "abstain_rate": round(1 - len(ok) / len(answered), 3) if answered else 0,
+            "avg_confidence": round(sum(t.confidence for t in ok) / len(ok), 3) if ok else 0,
+            "by_kind": {k: sum(t.kind == k for t in rows) for k in sorted({t.kind for t in rows})},
+            "feedback": {"up": sum(n for r_, n in fb if r_ > 0), "down": sum(n for r_, n in fb if r_ < 0)},
+            "stages": [{"name": k, "calls": len(v), "avg_ms": round(sum(v) / len(v)), "p95_ms": _pct(v, 0.95)} for k, v in sorted(stage.items(), key=lambda x: -sum(x[1]))],
+            "series": [{"day": k, "requests": v["requests"], "tokens": v["tokens"], "cost": round(v["cost"], 6), "errors": v["errors"],
+                        "p50": _pct(v["lat"], 0.5)} for k, v in sorted(by_day.items())]}
+
+
+@r.get("/traces")
+def traces(q: str = "", kind: str = "", status: str = "", limit: int = 50, offset: int = 0, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    qs = _trace_scope(db, ctx)
+    if q:
+        like = f"%{q}%"
+        qs = qs.filter(or_(Trace.query.ilike(like), Trace.answer.ilike(like), Trace.error.ilike(like)))
+    if kind:
+        qs = qs.filter(Trace.kind == kind)
+    if status:
+        qs = qs.filter(Trace.status == status)
+    return {"total": qs.count(), "traces": [t.dict("spans", "config", "answer") for t in qs.order_by(Trace.created.desc()).offset(offset).limit(min(limit, 200))]}
+
+
+@r.get("/traces/{tid}")
+def trace(tid: str, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    t = _trace_scope(db, ctx).filter(Trace.id == tid).first()
+    if not t:
+        raise HTTPException(404, "Trace not found")
+    fb = db.query(Feedback).filter_by(trace_id=t.id).all()
+    return {**t.dict(), "feedback": [{"rating": f.rating, "comment": f.comment} for f in fb]}
+
+
+@r.get("/dashboard")
+def dashboard(workspace_id: int | None = None, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    ws, org = get_ws(db, ctx, workspace_id), db.get(Org, ctx.user.org_id)
+    docs = [d for d in db.query(Document).filter(Document.workspace_id == ws.id, Document.status != "superseded") if rag.can_read(ctx, d)]
+    used = db.query(func.count(Document.id), func.coalesce(func.sum(Document.size), 0)).filter(Document.org_id == org.id, Document.status != "superseded").one()
+    today = db.query(func.count(Trace.id)).filter(Trace.org_id == org.id, Trace.created >= now() - timedelta(days=1), Trace.kind != "eval").scalar()
+    return {"workspace": ws.name, "documents": len(docs), "by_status": {s: sum(d.status == s for d in docs) for s in ("ready", "processing", "queued", "failed")},
+            "chunks": sum(d.n_chunks for d in docs if d.status == "ready"), "pages": sum(d.pages for d in docs),
+            "by_type": {e: sum(d.ext == e for d in docs) for e in sorted({d.ext for d in docs})},
+            "sessions": db.query(ChatSession).filter_by(user_id=ctx.user.id).count(),
+            "quota": {"docs": [used[0], org.quotas.get("max_docs")], "storage_mb": [round(used[1] / 1e6, 2), org.quotas.get("max_storage_mb")],
+                      "queries_today": [today, org.quotas.get("daily_queries")]},
+            "recent_documents": [_doc_out(d) for d in sorted(docs, key=lambda d: d.created, reverse=True)[:5]],
+            "recent_queries": [t.dict("spans", "config", "answer") for t in _trace_scope(db, ctx).filter(Trace.kind != "eval").order_by(Trace.created.desc()).limit(6)]}
+
+
+@r.get("/settings/models")
+def model_settings(ctx: Ctx = Depends(require("read"))):
+    return {"llm": {"endpoint": urlparse(settings.llm_base_url).netloc, "model": settings.llm_model, **providers.health()},
+            "embedding": settings.embed_model, "sparse": settings.sparse_model, "reranker": settings.rerank_model,
+            "vision": settings.vision_model or None, "vector_store": settings.qdrant_url or "embedded Qdrant (on disk)",
+            "database": settings.db_url.split(":")[0], "encryption_at_rest": bool(settings.storage_encryption_key),
+            "defaults": DEFAULT_RETRIEVAL, "supported_types": sorted(parsing.SUPPORTED)}
+
+
+# ------------------------------------------------------------------ admin
+class UserIn(BaseModel):
+    email: str
+    name: str = ""
+    password: str
+    role: str = "viewer"
+    department: str = "general"
+
+
+class UserPatch(BaseModel):
+    role: str | None = None
+    department: str | None = None
+    active: bool | None = None
+    name: str | None = None
+
+
+def _user_out(u: User) -> dict:
+    return u.dict("pw_hash")
+
+
+@r.get("/admin/users")
+def users(ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+    return [_user_out(u) for u in db.query(User).filter_by(org_id=ctx.user.org_id).order_by(User.id)]
+
+
+@r.post("/admin/users")
+def create_user(body: UserIn, request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+    if not EMAIL.match(body.email) or body.role not in ROLE_SCOPES:
+        raise HTTPException(422, "Invalid email or role")
+    _check_password(body.password)
+    if db.query(User).filter_by(email=body.email.lower()).first():
+        raise HTTPException(409, "An account with this email already exists")
+    u = User(org_id=ctx.user.org_id, email=body.email.lower(), name=body.name or body.email.split("@")[0], pw_hash=hash_pw(body.password),
+             role=body.role, department=body.department.strip().lower() or "general")
+    db.add(u)
+    db.commit()
+    audit(db, ctx, "user.create", u.email, request, role=u.role, department=u.department)
+    return _user_out(u)
+
+
+@r.patch("/admin/users/{uid}")
+def update_user(uid: int, body: UserPatch, request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+    u = db.get(User, uid)
+    if not u or u.org_id != ctx.user.org_id:
+        raise HTTPException(404, "User not found")
+    if body.role is not None and body.role not in ROLE_SCOPES:
+        raise HTTPException(422, "Invalid role")
+    demoting = (body.role not in (None, "admin") or body.active is False) and u.role == "admin"
+    if demoting and db.query(User).filter_by(org_id=u.org_id, role="admin", active=True).count() <= 1:
+        raise HTTPException(409, "The organization must keep at least one active admin")
+    for k, v in body.model_dump(exclude_none=True).items():
+        setattr(u, k, v.strip().lower() if k == "department" else v)
+    db.commit()
+    audit(db, ctx, "user.update", u.email, request, **body.model_dump(exclude_none=True))
+    return _user_out(u)
+
+
+@r.get("/admin/audit")
+def audit_log(limit: int = 100, action: str = "", ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+    q = db.query(AuditLog).filter_by(org_id=ctx.user.org_id)
+    if action:
+        q = q.filter(AuditLog.action.like(f"{action}%"))
+    names = {u.id: u.email for u in db.query(User).filter_by(org_id=ctx.user.org_id)}
+    return [{**a.dict(), "user": names.get(a.user_id, "-")} for a in q.order_by(AuditLog.id.desc()).limit(min(limit, 500))]
+
+
+class OrgPatch(BaseModel):
+    name: str | None = Field(None, min_length=2, max_length=200)
+    retention_days: int | None = Field(None, ge=0, le=3650)
+    quotas: dict[str, int] | None = None
+
+
+@r.get("/admin/org")
+def org(ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+    return db.get(Org, ctx.user.org_id).dict()
+
+
+@r.patch("/admin/org")
+def update_org(body: OrgPatch, request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+    o = db.get(Org, ctx.user.org_id)
+    if body.name:
+        o.name = body.name
+    if body.retention_days is not None:
+        o.retention_days = body.retention_days
+    if body.quotas:
+        if set(body.quotas) - {"max_docs", "max_storage_mb", "daily_queries"} or any(v < 0 for v in body.quotas.values()):
+            raise HTTPException(422, "Invalid quota")
+        o.quotas = {**o.quotas, **body.quotas}
+    db.commit()
+    audit(db, ctx, "org.update", o.name, request, **body.model_dump(exclude_none=True))
+    return o.dict()
+
+
+class KeyIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    scopes: list[str] = ["read", "query"]
+
+
+@r.get("/apikeys")
+def api_keys(ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    q = db.query(ApiKey).filter_by(org_id=ctx.user.org_id, revoked=False)
+    if "admin" not in ctx.scopes:
+        q = q.filter_by(user_id=ctx.user.id)
+    return [k.dict("key_hash") for k in q.order_by(ApiKey.id.desc())]
+
+
+@r.post("/apikeys")
+def create_api_key(body: KeyIn, request: Request, ctx: Ctx = Depends(current), db: Session = Depends(get_db)):
+    if ctx.via != "session":
+        raise HTTPException(403, "API keys can only be created from a signed-in session")
+    scopes = set(body.scopes)
+    if not scopes or scopes - ctx.scopes:  # a key can never carry more than its creator holds
+        raise HTTPException(403, f"You can only grant: {', '.join(sorted(ctx.scopes))}")
+    raw, prefix, digest = new_api_key()
+    k = ApiKey(org_id=ctx.user.org_id, user_id=ctx.user.id, name=body.name, prefix=prefix, key_hash=digest, scopes=sorted(scopes))
+    db.add(k)
+    db.commit()
+    audit(db, ctx, "apikey.create", body.name, request, scopes=sorted(scopes))
+    return {**k.dict("key_hash"), "key": raw}  # shown once; only the SHA-256 is stored
+
+
+@r.delete("/apikeys/{kid}")
+def revoke_api_key(kid: int, request: Request, ctx: Ctx = Depends(current), db: Session = Depends(get_db)):
+    k = db.get(ApiKey, kid)
+    if not k or k.org_id != ctx.user.org_id or (k.user_id != ctx.user.id and "admin" not in ctx.scopes):
+        raise HTTPException(404, "Key not found")
+    k.revoked = True
+    db.commit()
+    audit(db, ctx, "apikey.revoke", k.name, request)
+    return {"ok": True}

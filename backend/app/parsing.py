@@ -1,0 +1,291 @@
+"""Document parsing: bytes -> ordered Elements with page / section / kind preserved.
+
+PDF (text layer, OCR fallback for scanned pages), DOCX, PPTX, XLSX, CSV, HTML, Markdown/TXT, source code, images.
+"""
+import csv
+import io
+import re
+from dataclasses import dataclass, field
+from functools import lru_cache
+
+from . import providers
+
+CODE_EXT = {"py", "js", "ts", "tsx", "jsx", "java", "go", "rs", "c", "cpp", "h", "cs", "rb", "php", "sql", "sh", "yaml", "yml", "json"}
+IMAGE_EXT = {"png", "jpg", "jpeg", "webp", "bmp", "tiff"}
+SUPPORTED = {"pdf", "docx", "pptx", "xlsx", "csv", "html", "htm", "txt", "md"} | CODE_EXT | IMAGE_EXT
+# magic bytes for the binary formats; a renamed .exe must not pass as a .pdf
+MAGIC = {"pdf": b"%PDF", "docx": b"PK", "pptx": b"PK", "xlsx": b"PK", "png": b"\x89PNG", "jpg": b"\xff\xd8", "jpeg": b"\xff\xd8"}
+
+
+@dataclass
+class Element:
+    text: str
+    page: int = 0  # 1-based page / slide; 0 = format has no pages
+    section: str = ""
+    kind: str = "text"  # text | table | code | image
+    rows: list | None = None  # raw rows for tables that also go to the structured (SQL) store
+    name: str = ""
+
+
+@dataclass
+class Parsed:
+    elements: list[Element] = field(default_factory=list)
+    pages: int = 0
+    warnings: list[str] = field(default_factory=list)
+    parser: str = ""
+
+
+def md_table(rows: list[list]) -> str:
+    rows = [[str(c if c is not None else "").strip().replace("\n", " ") for c in r] for r in rows]
+    rows = [r for r in rows if any(r)]
+    if not rows:
+        return ""
+    w = max(len(r) for r in rows)
+    rows = [r + [""] * (w - len(r)) for r in rows]
+    line = lambda r: "| " + " | ".join(r) + " |"  # noqa: E731
+    return "\n".join([line(rows[0]), "|" + "---|" * w, *map(line, rows[1:])])
+
+
+@lru_cache
+def _ocr_engine():
+    from rapidocr_onnxruntime import RapidOCR
+    return RapidOCR()
+
+
+def ocr(image_bytes: bytes) -> str:
+    result, _ = _ocr_engine()(image_bytes)
+    return "\n".join(r[1] for r in result) if result else ""
+
+
+_HEAD = re.compile(r"^(\d+(\.\d+)*\.?\s+\S.{0,70}|[A-Z][A-Z0-9 &/,\-]{3,60})$")
+
+
+def _is_heading(line: str) -> bool:
+    return bool(_HEAD.match(line)) and not line.endswith((".", ",", ";", ":"))
+
+
+def _png(pil) -> bytes:
+    buf = io.BytesIO()
+    pil.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def render_pdf_page(data: bytes, page: int, scale: float = 1.6) -> bytes:
+    import pypdfium2 as pdfium
+    pdf = pdfium.PdfDocument(data)
+    try:
+        return _png(pdf[page - 1].render(scale=scale).to_pil())
+    finally:
+        pdf.close()
+
+
+def _pdf(data: bytes, out: Parsed):
+    import pypdfium2 as pdfium
+    import pypdfium2.raw as raw
+    pdf = pdfium.PdfDocument(data)
+    out.pages, out.parser, section = len(pdf), "pypdfium2", ""
+    try:
+        for i in range(len(pdf)):
+            page = pdf[i]
+            text = page.get_textpage().get_text_range().replace("\r\n", "\n").strip()
+            has_image = any(True for _ in page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE], max_depth=1))
+            if len(text) < 25:  # scanned page: no usable text layer
+                try:
+                    text = ocr(_png(page.render(scale=2).to_pil()))
+                    out.warnings.append(f"page {i + 1}: no text layer, OCR used" if text else f"page {i + 1}: empty (no text, OCR found nothing)")
+                    out.parser = "pypdfium2+ocr"
+                except Exception as e:
+                    out.warnings.append(f"page {i + 1}: OCR failed ({e})")
+            para: list[str] = []
+
+            def flush():
+                if para:
+                    out.elements.append(Element("\n".join(para), i + 1, section))
+                    para.clear()
+
+            for line in text.split("\n"):
+                line = line.strip()
+                if not line:
+                    flush()
+                elif _is_heading(line):
+                    flush()
+                    section = line
+                    para.append(line)
+                else:
+                    para.append(line)
+            flush()
+            if has_image:  # charts / diagrams / screenshots: caption with the VLM so they become retrievable
+                try:
+                    cap = providers.describe_image(_png(page.render(scale=1.5).to_pil()), f"(page {i + 1})")
+                    if cap:
+                        out.elements.append(Element(f"[Figure on page {i + 1}] {cap}", i + 1, section, "image"))
+                except Exception as e:
+                    out.warnings.append(f"page {i + 1}: image captioning failed ({e})")
+    finally:
+        pdf.close()
+
+
+def _docx(data: bytes, out: Parsed):
+    from docx import Document
+    from docx.table import Table
+    out.parser, section = "python-docx", ""
+    for item in Document(io.BytesIO(data)).iter_inner_content():
+        if isinstance(item, Table):
+            rows = [[c.text for c in r.cells] for r in item.rows]
+            out.elements.append(Element(md_table(rows), 0, section, "table", rows))
+        elif item.text.strip():
+            if item.style is not None and (item.style.name or "").lower().startswith(("heading", "title")):
+                section = item.text.strip()
+            out.elements.append(Element(item.text.strip(), 0, section))
+
+
+def _pptx(data: bytes, out: Parsed):
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+    prs = Presentation(io.BytesIO(data))
+    out.parser, out.pages = "python-pptx", len(prs.slides)
+    for n, slide in enumerate(prs.slides, 1):
+        section = slide.shapes.title.text.strip() if slide.shapes.title is not None and slide.shapes.title.has_text_frame else f"Slide {n}"
+        for shape in slide.shapes:
+            if getattr(shape, "has_table", False) and shape.has_table:
+                rows = [[c.text for c in r.cells] for r in shape.table.rows]
+                out.elements.append(Element(md_table(rows), n, section, "table", rows))
+            elif shape.has_text_frame and shape.text_frame.text.strip():
+                out.elements.append(Element(shape.text_frame.text.strip(), n, section))
+            elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+                _image(shape.image.blob, out, n, section)
+        if slide.has_notes_slide and slide.notes_slide.notes_text_frame.text.strip():
+            out.elements.append(Element("Speaker notes: " + slide.notes_slide.notes_text_frame.text.strip(), n, section))
+
+
+def _table_elements(name: str, rows: list[list], out: Parsed, page: int = 0):
+    rows = [r for r in rows if any(c not in (None, "") for c in r)]
+    if rows:
+        out.elements.append(Element(md_table(rows), page, name, "table", rows, name))
+
+
+def _xlsx(data: bytes, out: Parsed):
+    from openpyxl import load_workbook
+    wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    out.parser, out.pages = "openpyxl", len(wb.worksheets)
+    for n, ws in enumerate(wb.worksheets, 1):
+        _table_elements(ws.title, [list(r) for r in ws.iter_rows(values_only=True)], out, n)
+
+
+def _csv(data: bytes, out: Parsed):
+    text = data.decode("utf-8-sig", errors="replace")
+    try:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
+    except csv.Error:
+        dialect = csv.excel
+    out.parser = "csv"
+    _table_elements("data", list(csv.reader(io.StringIO(text), dialect)), out)
+
+
+def _html(data: bytes, out: Parsed):
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(data, "html.parser")
+    for t in soup(["script", "style", "nav", "footer", "noscript", "iframe", "svg"]):
+        t.decompose()
+    out.parser, section = "beautifulsoup", (soup.title.get_text(strip=True) if soup.title else "")
+    for el in soup.find_all(["h1", "h2", "h3", "h4", "p", "li", "table", "pre"]):
+        if el.name != "table" and el.find_parent("table"):
+            continue
+        if el.name == "table":
+            rows = [[c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])] for tr in el.find_all("tr")]
+            out.elements.append(Element(md_table(rows), 0, section, "table", rows))
+        elif el.name == "pre":
+            out.elements.append(Element(el.get_text(), 0, section, "code"))
+        else:
+            text = el.get_text(" ", strip=True)
+            if text:
+                if el.name[0] == "h":
+                    section = text
+                out.elements.append(Element(text, 0, section))
+
+
+def _markdown(data: bytes, out: Parsed):
+    out.parser, section, buf, kind = "markdown", "", [], "text"
+
+    def flush():
+        nonlocal kind
+        if buf and "\n".join(buf).strip():
+            out.elements.append(Element("\n".join(buf).strip(), 0, section, kind))
+        buf.clear()
+        kind = "text"
+
+    in_code = False
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        if line.lstrip().startswith("```"):
+            if in_code:
+                buf.append(line)
+                flush()
+            else:
+                flush()
+                kind = "code"
+                buf.append(line)
+            in_code = not in_code
+        elif in_code:
+            buf.append(line)
+        elif line.startswith("#"):
+            flush()
+            section = line.lstrip("# ").strip()
+            buf.append(line)
+        elif line.lstrip().startswith("|"):
+            if kind != "table":
+                flush()
+                kind = "table"
+            buf.append(line)
+        else:
+            if kind == "table" or not line.strip():
+                flush()
+            if line.strip():
+                buf.append(line)
+    flush()
+
+
+def _image(data: bytes, out: Parsed, page: int = 1, section: str = ""):
+    parts = []
+    try:
+        text = ocr(data)
+        if text:
+            parts.append("Text in image:\n" + text)
+    except Exception as e:
+        out.warnings.append(f"OCR failed ({e})")
+    try:
+        cap = providers.describe_image(data)
+        if cap:
+            parts.append("Description: " + cap)
+    except Exception as e:
+        out.warnings.append(f"image captioning failed ({e})")
+    if parts:
+        out.elements.append(Element("\n".join(parts), page, section, "image"))
+    else:
+        out.warnings.append("image produced no text (no OCR text and no VISION_MODEL configured)")
+
+
+def parse(data: bytes, ext: str) -> Parsed:
+    out = Parsed()
+    if ext == "pdf":
+        _pdf(data, out)
+    elif ext == "docx":
+        _docx(data, out)
+    elif ext == "pptx":
+        _pptx(data, out)
+    elif ext == "xlsx":
+        _xlsx(data, out)
+    elif ext == "csv":
+        _csv(data, out)
+    elif ext in ("html", "htm"):
+        _html(data, out)
+    elif ext in IMAGE_EXT:
+        out.parser, out.pages = "ocr" + ("+vlm" if providers.settings.vision_model else ""), 1
+        _image(data, out)
+    elif ext in CODE_EXT:
+        out.parser = "code"
+        out.elements.append(Element(data.decode("utf-8", errors="replace"), 0, "", "code"))
+    else:
+        _markdown(data, out)
+    if not out.elements:
+        raise ValueError("No extractable content found in this file" + (": " + "; ".join(out.warnings) if out.warnings else ""))
+    return out

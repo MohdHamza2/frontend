@@ -1,0 +1,86 @@
+"""Environment-based configuration. Every value can be overridden via env var or backend/.env."""
+import secrets
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    data_dir: str = "./data"
+    database_url: str = ""  # default: sqlite file inside data_dir; set a postgresql+psycopg:// URL in production
+    qdrant_url: str = ""  # empty = embedded on-disk Qdrant inside data_dir
+    qdrant_api_key: str = ""
+
+    jwt_secret: str = ""  # empty = generated once and persisted in data_dir/jwt.secret
+    jwt_ttl_minutes: int = 720
+    cookie_secure: bool = False  # set true behind HTTPS
+    storage_encryption_key: str = ""  # Fernet key; when set, stored originals are encrypted at rest
+    cors_origins: str = "http://localhost:3000"
+    bootstrap_admin_email: str = ""  # optional first-run admin (dev convenience, never hardcoded)
+    bootstrap_admin_password: str = ""
+
+    # LLM: any OpenAI-compatible endpoint (Ollama, OpenAI, Groq, vLLM, LiteLLM ...)
+    llm_base_url: str = "http://localhost:11434/v1"
+    llm_api_key: str = "ollama"
+    llm_model: str = "qwen3:8b"
+    llm_reasoning_effort: str = "none"  # sent as reasoning_effort when non-empty (disables qwen3 thinking)
+    llm_timeout: int = 300
+    llm_price_in: float = 0.0  # USD per 1M prompt tokens (0 for local models)
+    llm_price_out: float = 0.0
+    vision_model: str = ""  # optional VLM on the same endpoint, e.g. gemma3:27b
+
+    # Embeddings / reranker (fastembed ONNX, CPU). embed_base_url switches dense to an OpenAI-compatible API.
+    embed_model: str = "BAAI/bge-small-en-v1.5"
+    embed_base_url: str = ""
+    sparse_model: str = "Qdrant/bm25"
+    rerank_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+
+    max_upload_mb: int = 50
+    rate_limit_per_min: int = 300
+    ingest_workers: int = 2
+    ingest_max_attempts: int = 3
+
+    @property
+    def data(self) -> Path:
+        p = Path(self.data_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @property
+    def db_url(self) -> str:
+        return self.database_url or f"sqlite:///{(self.data / 'app.db').as_posix()}"
+
+    @property
+    def secret(self) -> str:
+        if self.jwt_secret:
+            return self.jwt_secret
+        f = self.data / "jwt.secret"
+        if not f.exists():
+            f.write_text(secrets.token_urlsafe(48))
+        return f.read_text().strip()
+
+
+settings = Settings()
+
+# Retrieval defaults; a workspace can override any key (see Workspace.settings).
+DEFAULT_RETRIEVAL = {
+    "mode": "hybrid",  # hybrid | dense | sparse
+    "top_k": 6,
+    "candidate_k": 30,
+    "rerank": True,
+    "rewrite": True,  # rewrite follow-ups into standalone questions using chat history
+    "expand": False,  # multi-query expansion
+    "hyde": False,
+    "decompose": False,
+    "dynamic_k": True,
+    "parent_child": True,
+    "graph": False,
+    "min_score": 0.002,  # rerank probability below which evidence is dropped (calibrated on benchmarks/, see docs)
+    "exclude_suspicious": True,
+    "chunk_strategy": "auto",  # auto | recursive | fixed | semantic | section | page
+    "chunk_size": 800,
+    "chunk_overlap": 120,
+    "llm_model": "",
+}

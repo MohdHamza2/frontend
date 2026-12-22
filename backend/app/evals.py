@@ -1,0 +1,140 @@
+"""RAG evaluation: deterministic retrieval metrics + optional generation metrics with an LLM judge.
+
+Dataset item: {question, expected?, qtype?, gold: [{"filename": "...", "page": 3?} | {"contains": "snippet"}]}
+An item with an empty gold list is *unanswerable*: the correct behaviour is to abstain.
+A retrieved chunk is relevant when it matches any gold entry.
+"""
+import math
+import re
+import statistics
+import time
+
+from . import providers, rag
+from .db import EvalDataset, EvalRun, SessionLocal, User, Workspace
+from .security import ROLE_SCOPES, Ctx
+
+K_VALUES = (1, 3, 5)
+
+
+def _match(res: dict, g: dict) -> bool:
+    if "contains" in g:
+        return g["contains"].lower() in (res.get("context") or res["text"]).lower()
+    return res["filename"].lower() == str(g.get("filename", "")).lower() and (not g.get("page") or res["page"] == g["page"])
+
+
+def retrieval_metrics(results: list[dict], gold: list[dict]) -> dict:
+    """Recall@K, Precision@K, MRR and nDCG@K with binary relevance."""
+    rel = [any(_match(r, g) for g in gold) for r in results]
+    m = {}
+    for k in K_VALUES:
+        top = results[:k]
+        m[f"recall@{k}"] = sum(any(_match(r, g) for r in top) for g in gold) / len(gold)
+        m[f"precision@{k}"] = sum(rel[:k]) / k
+        dcg = sum(1 / math.log2(i + 2) for i, x in enumerate(rel[:k]) if x)
+        idcg = sum(1 / math.log2(i + 2) for i in range(min(k, max(1, sum(rel)))))
+        m[f"ndcg@{k}"] = dcg / idcg if rel[:k] and any(rel[:k]) else 0.0
+    m["mrr"] = next((1 / (i + 1) for i, x in enumerate(rel) if x), 0.0)
+    return m
+
+
+def token_f1(pred: str, ref: str) -> float:
+    p, r = rag._tokens(re.sub(r"\[\d+\]", "", pred)), rag._tokens(ref)
+    if not p or not r:
+        return 0.0
+    tp = len(p & r)
+    return 0.0 if not tp else 2 * (tp / len(p)) * (tp / len(r)) / (tp / len(p) + tp / len(r))
+
+
+JUDGE = """You are grading a RAG answer. Reply as JSON with numbers between 0 and 1:
+{"faithfulness": share of the answer's factual claims that are directly supported by the CONTEXT,
+ "answer_relevance": how directly the answer addresses the QUESTION,
+ "correctness": agreement of the answer with the REFERENCE (use 0.5 if there is no reference)}
+
+QUESTION: %s
+REFERENCE: %s
+CONTEXT:
+%s
+ANSWER: %s"""
+
+
+def judge(question: str, expected: str, results: list[dict], answer: str, usage: dict) -> dict:
+    ctx = "\n---\n".join(r["context"][:1200] for r in results)[:6000]
+    d = providers.chat_json([{"role": "user", "content": JUDGE % (question, expected or "(none)", ctx, answer)}], max_tokens=200, usage=usage)
+    out = {}
+    for k in ("faithfulness", "answer_relevance", "correctness"):
+        try:
+            out[k] = max(0.0, min(1.0, float(d.get(k))))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def _mean(xs):
+    xs = [x for x in xs if x is not None]
+    return round(statistics.fmean(xs), 4) if xs else None
+
+
+def run_eval(run_id: int, user_id: int):
+    """Runs in a background thread. config: retrieval overrides + {generate: bool, judge: bool}."""
+    db = SessionLocal()
+    run = db.get(EvalRun, run_id)
+    try:
+        ds, user = db.get(EvalDataset, run.dataset_id), db.get(User, user_id)
+        ws = db.get(Workspace, ds.workspace_id)
+        ctx = Ctx(user, ROLE_SCOPES[user.role], "session")
+        cfg = {**rag.ws_config(ws, run.config), "rewrite": False}
+        gen, use_judge = bool(run.config.get("generate")), bool(run.config.get("judge"))
+        run.status = "running"
+        db.commit()
+        rows, usage = [], {}
+        for i, item in enumerate(ds.items):
+            tr, gold = rag.Tracer(), item.get("gold") or []
+            t0 = time.perf_counter()
+            r = rag.retrieve(db, ctx, ws, item["question"], cfg, tr)
+            results = r["results"]
+            row = {"question": item["question"], "qtype": item.get("qtype", "standard"), "answerable": bool(gold),
+                   "retrieval_ms": round((time.perf_counter() - t0) * 1000), "abstained": not results,
+                   "retrieved": [{"filename": x["filename"], "page": x["page"], "score": x.get("rerank", x["score"])} for x in results]}
+            if gold:
+                row.update(retrieval_metrics(results, gold))
+            if gen and results:
+                t1 = time.perf_counter()
+                answer = providers.chat(rag.build_messages(r["query"], results), cfg.get("llm_model") or "", usage=tr.usage)
+                ver = rag.verify(answer, results)
+                row.update(answer=answer, generation_ms=round((time.perf_counter() - t1) * 1000), abstained=rag.ABSTAIN[:40] in answer,
+                           citation_correctness=ver["citation_correctness"], answer_f1=token_f1(answer, item.get("expected", "")) if item.get("expected") else None)
+                if gold and ver["sources_used"]:  # did the answer cite the evidence that is actually gold?
+                    row["citation_precision"] = sum(any(_match(results[n - 1], g) for g in gold) for n in ver["sources_used"]) / len(ver["sources_used"])
+                if use_judge and not row["abstained"]:
+                    row.update(judge(item["question"], item.get("expected", ""), results, answer, tr.usage))
+            row["abstain_correct"] = row["abstained"] == (not gold)
+            row["tokens"] = tr.usage.get("in", 0) + tr.usage.get("out", 0)
+            for k in ("in", "out"):
+                usage[k] = usage.get(k, 0) + tr.usage.get(k, 0)
+            rows.append(row)
+            run.progress, run.results = (i + 1) / len(ds.items), list(rows)
+            db.commit()
+        keys = [f"{m}@{k}" for m in ("recall", "precision", "ndcg") for k in K_VALUES] + ["mrr", "citation_correctness", "citation_precision", "answer_f1",
+                                                                                          "faithfulness", "answer_relevance", "correctness"]
+        ans = [x for x in rows if x["answerable"]]
+        metrics = {k: _mean([x.get(k) for x in ans]) for k in keys}
+        lat = sorted(x["retrieval_ms"] for x in rows)
+        cost = providers.cost(usage)
+        ok = sum(1 for x in rows if x["abstain_correct"] and (not x["answerable"] or x.get("recall@5", 0) > 0))
+        metrics.update(n=len(rows), answerable=len(ans), abstention_accuracy=_mean([float(x["abstain_correct"]) for x in rows]),
+                       false_abstain_rate=_mean([float(x["abstained"]) for x in ans]),
+                       unanswerable_abstain_rate=_mean([float(x["abstained"]) for x in rows if not x["answerable"]]),
+                       retrieval_ms_p50=lat[len(lat) // 2] if lat else None, retrieval_ms_p95=lat[min(len(lat) - 1, int(len(lat) * 0.95))] if lat else None,
+                       generation_ms_avg=_mean([x.get("generation_ms") for x in rows]), tokens_in=usage.get("in", 0), tokens_out=usage.get("out", 0),
+                       cost_usd=round(cost, 6), cost_per_successful_answer=round(cost / ok, 6) if ok else None,
+                       by_type={t: {"n": len(g), "recall@5": _mean([x.get("recall@5") for x in g if x["answerable"]]), "mrr": _mean([x.get("mrr") for x in g if x["answerable"]]),
+                                    "abstention_accuracy": _mean([float(x["abstain_correct"]) for x in g])}
+                                for t in sorted({x["qtype"] for x in rows}) for g in [[x for x in rows if x["qtype"] == t]]})
+        run.metrics, run.status, run.progress = {k: v for k, v in metrics.items() if v is not None}, "done", 1.0
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        run.status, run.error = "failed", f"{type(e).__name__}: {e}"[:1000]
+        db.commit()
+    finally:
+        db.close()

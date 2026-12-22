@@ -1,0 +1,29 @@
+# Built and smoke-tested with Docker Desktop (see PROGRESS.md). Set JWT_SECRET; FRONTEND_PORT changes the published port (default 3000).
+# Expects an OpenAI-compatible model endpoint; by default Ollama on the host.
+services:
+  backend:
+    build: ./backend
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+      LLM_MODEL: ${LLM_MODEL:-qwen3:8b}
+      LLM_API_KEY: ${LLM_API_KEY:-ollama}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET to a long random string}
+      STORAGE_ENCRYPTION_KEY: ${STORAGE_ENCRYPTION_KEY:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes: ["backend-data:/data"]
+    depends_on: [qdrant]
+  frontend:
+    build:
+      context: .
+      args: { BACKEND_URL: "http://backend:8000" }
+    ports: ["${FRONTEND_PORT:-3000}:3000"]
+    depends_on: [backend]
+  qdrant:
+    # same minor version as the qdrant-client in the backend image; a mismatch logs a compatibility warning
+    image: qdrant/qdrant:v1.21.0
+    volumes: ["qdrant-data:/qdrant/storage"]
+volumes:
+  backend-data:
+  qdrant-data:

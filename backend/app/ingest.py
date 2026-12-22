@@ -1,0 +1,235 @@
+"""Asynchronous ingestion: stored file -> parse -> chunk -> embed -> index.
+
+Jobs live in the database, so progress is observable, failures are retried with backoff, and anything
+queued or half-done when the process dies is picked up again on the next start. Point ids are derived
+from (doc, chunk index), so re-running a job overwrites instead of duplicating.
+"""
+import logging
+import sqlite3
+import re
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from pathlib import Path
+
+from sqlalchemy.orm import Session
+
+from . import providers, vectorstore
+from .chunking import chunk
+from .config import DEFAULT_RETRIEVAL, settings
+from .db import Chunk, Document, Job, Org, SessionLocal, Triple, Workspace, now
+from .parsing import parse
+from .security import looks_like_injection
+
+log = logging.getLogger("ingest")
+_pool = ThreadPoolExecutor(max_workers=settings.ingest_workers, thread_name_prefix="ingest")
+NS = uuid.UUID("6f1d2c3e-8a4b-4c5d-9e6f-7a8b9c0d1e2f")
+
+
+def _fernet():
+    if not settings.storage_encryption_key:
+        return None
+    from cryptography.fernet import Fernet
+    return Fernet(settings.storage_encryption_key.encode())
+
+
+def store_file(doc: Document, data: bytes):
+    p = settings.data / "files" / str(doc.org_id) / f"{doc.id}.{doc.ext}"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    f = _fernet()
+    p.write_bytes(f.encrypt(data) if f else data)
+    doc.path = str(p)
+
+
+def load_file(doc: Document) -> bytes:
+    data, f = Path(doc.path).read_bytes(), _fernet()
+    return f.decrypt(data) if f else data
+
+
+def tables_path(doc_id: int) -> Path:
+    p = settings.data / "tables"
+    p.mkdir(parents=True, exist_ok=True)
+    return p / f"{doc_id}.db"
+
+
+def _ident(s: str, fallback: str) -> str:
+    s = re.sub(r"\W+", "_", str(s or "")).strip("_").lower()
+    return (("c_" + s) if s[:1].isdigit() else s) or fallback
+
+
+def _num(v):
+    if isinstance(v, (int, float)) or v is None:
+        return v
+    try:
+        return float(str(v).replace(",", ""))
+    except ValueError:
+        return str(v)
+
+
+def _store_tables(doc: Document, elements) -> list[dict]:
+    """Load CSV/XLSX/DOCX/PPTX tables into a per-document SQLite file for the read-only SQL tool."""
+    tabs = [e for e in elements if e.kind == "table" and e.rows and len(e.rows) > 1]
+    path = tables_path(doc.id)
+    path.unlink(missing_ok=True)
+    if not tabs:
+        return []
+    con, schema = sqlite3.connect(path), []
+    for n, e in enumerate(tabs, 1):
+        cols, seen = [], set()
+        for i, h in enumerate(e.rows[0]):
+            c = _ident(h, f"col{i + 1}")
+            while c in seen:
+                c += "_"
+            seen.add(c)
+            cols.append(c)
+        name = _ident(e.name or e.section, "table") + f"_{n}"
+        con.execute('CREATE TABLE "%s" (%s)' % (name, ", ".join('"%s"' % c for c in cols)))
+        rows = [[_num(v) for v in (list(r) + [None] * len(cols))[:len(cols)]] for r in e.rows[1:]]
+        con.executemany(f'INSERT INTO "{name}" VALUES ({",".join("?" * len(cols))})', rows)
+        schema.append({"name": name, "columns": cols, "rows": len(rows)})
+    con.commit()
+    con.close()
+    return schema
+
+
+def drop_index(db: Session, doc_id: int):
+    vectorstore.delete_doc(doc_id)
+    db.query(Chunk).filter_by(doc_id=doc_id).delete()
+    db.query(Triple).filter_by(doc_id=doc_id).delete()
+    tables_path(doc_id).unlink(missing_ok=True)
+
+
+def purge_document(db: Session, doc: Document):
+    """Complete deletion: vectors, chunks, graph triples, structured tables, jobs, stored original, row."""
+    drop_index(db, doc.id)
+    db.query(Job).filter_by(doc_id=doc.id).delete()
+    if doc.path:
+        Path(doc.path).unlink(missing_ok=True)
+    db.delete(doc)
+    db.commit()
+
+
+def _progress(db: Session, job: Job, stage: str, pct: float):
+    job.stage, job.progress = stage, pct
+    db.commit()
+
+
+def _ingest(db: Session, job: Job, doc: Document):
+    ws = db.get(Workspace, doc.workspace_id)
+    cfg = {**DEFAULT_RETRIEVAL, **(ws.settings or {}), **(doc.meta.get("chunking") or {})}
+    _progress(db, job, "Parsing document", 0.05)
+    parsed = parse(load_file(doc), doc.ext)
+    _progress(db, job, "Chunking", 0.25)
+    parents, kids = chunk(parsed.elements, cfg["chunk_strategy"], int(cfg["chunk_size"]), int(cfg["chunk_overlap"]), bool(cfg["parent_child"]))
+    if not kids:
+        raise ValueError("Document produced no chunks")
+    drop_index(db, doc.id)  # idempotent re-run / re-index
+    pids = [str(uuid.uuid5(NS, f"{doc.id}:p{i}")) for i in range(len(parents))]
+    db.add_all(Chunk(id=pids[i], doc_id=doc.id, idx=-1 - i, page=p.page, section=p.section[:300], kind="parent", text=p.text) for i, p in enumerate(parents))
+    rows, flagged = [], 0
+    for i, k in enumerate(kids):
+        bad = looks_like_injection(k.text)
+        flagged += bad
+        rows.append(Chunk(id=str(uuid.uuid5(NS, f"{doc.id}:{i}")), doc_id=doc.id, idx=i, page=k.page, section=k.section[:300], kind=k.kind,
+                          text=k.text, parent_id=pids[k.parent] if k.parent is not None else None, suspicious=bad))
+    db.add_all(rows)
+    db.commit()
+    B = 32
+    for s in range(0, len(rows), B):
+        batch = rows[s:s + B]
+        # contextual header: embedding and BM25 both see which document / section the chunk came from
+        texts = [f"{doc.filename} | {c.section}\n{c.text}" if c.section else f"{doc.filename}\n{c.text}" for c in batch]
+        dense, sparse = providers.embed_dense(texts), providers.embed_sparse(texts)
+        vectorstore.upsert([{"id": c.id, "dense": d, "sparse": sp, "payload": {
+            "chunk_id": c.id, "org_id": str(doc.org_id), "workspace_id": doc.workspace_id, "doc_id": doc.id, "filename": doc.filename,
+            "page": c.page, "kind": c.kind, "acl": doc.acl, "suspicious": c.suspicious}} for c, d, sp in zip(batch, dense, sparse)])
+        _progress(db, job, f"Embedding and indexing ({min(s + B, len(rows))}/{len(rows)} chunks)", 0.3 + 0.65 * min(s + B, len(rows)) / len(rows))
+    kinds: dict[str, int] = {}
+    for k in kids:
+        kinds[k.kind] = kinds.get(k.kind, 0) + 1
+    doc.meta = {**doc.meta, "parser": parsed.parser, "warnings": parsed.warnings, "kinds": kinds, "suspicious_chunks": flagged,
+                "tables": _store_tables(doc, parsed.elements),
+                "chunking": {"chunk_strategy": cfg["chunk_strategy"], "chunk_size": cfg["chunk_size"], "chunk_overlap": cfg["chunk_overlap"], "parent_child": cfg["parent_child"]}}
+    doc.pages, doc.n_chunks, doc.status, doc.error = parsed.pages, len(rows), "ready", ""
+    # a new version replaces older ones only after it indexed successfully
+    for old in db.query(Document).filter(Document.workspace_id == doc.workspace_id, Document.filename == doc.filename,
+                                         Document.id != doc.id, Document.status == "ready"):
+        drop_index(db, old.id)
+        old.status = "superseded"
+    db.commit()
+
+
+def run_job(job_id: str):
+    db = SessionLocal()
+    try:
+        job = db.get(Job, job_id)
+        doc = db.get(Document, job.doc_id) if job else None
+        if not job or not doc or job.status == "done":
+            return
+        while True:
+            job.status, job.attempts, job.error = "running", job.attempts + 1, ""
+            if job.kind == "ingest":
+                doc.status = "processing"
+            db.commit()
+            try:
+                if job.kind == "graph":
+                    from .graph import build_graph
+                    build_graph(db, job, doc)
+                else:
+                    _ingest(db, job, doc)
+                job.status, job.stage, job.progress = "done", "Completed", 1.0
+                db.commit()
+                return
+            except Exception as e:
+                db.rollback()
+                log.exception("job %s failed (attempt %s)", job_id, job.attempts)
+                permanent = isinstance(e, ValueError) or job.attempts >= settings.ingest_max_attempts
+                job.error = f"{type(e).__name__}: {e}"[:1000]
+                if permanent:
+                    job.status, job.stage = "failed", "Failed"
+                    if job.kind == "ingest":
+                        doc.status, doc.error = "failed", job.error
+                    db.commit()
+                    return
+                job.stage = f"Retrying after error (attempt {job.attempts})"
+                db.commit()
+                time.sleep(2 ** job.attempts)
+    finally:
+        db.close()
+
+
+def enqueue(job_id: str):
+    _pool.submit(run_job, job_id)
+
+
+def resume_pending():
+    """Called at startup: re-queue everything that was interrupted."""
+    with SessionLocal() as db:
+        ids = [j.id for j in db.query(Job).filter(Job.status.in_(["queued", "running"]))]
+    for i in ids:
+        enqueue(i)
+    return len(ids)
+
+
+def purge_expired():
+    """Retention policy: delete documents older than the org's retention_days."""
+    with SessionLocal() as db:
+        for org in db.query(Org).filter(Org.retention_days > 0):
+            cutoff = now() - timedelta(days=org.retention_days)
+            for doc in db.query(Document).filter(Document.org_id == org.id, Document.created < cutoff).all():
+                log.info("retention: purging doc %s (%s)", doc.id, doc.filename)
+                purge_document(db, doc)
+
+
+def start_retention_loop():
+    def loop():
+        while True:
+            try:
+                purge_expired()
+            except Exception:
+                log.exception("retention sweep failed")
+            time.sleep(6 * 3600)
+
+    threading.Thread(target=loop, daemon=True, name="retention").start()
