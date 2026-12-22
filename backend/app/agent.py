@@ -9,6 +9,7 @@ import math
 import operator
 import re
 import sqlite3
+import time
 
 from sqlalchemy.orm import Session
 
@@ -44,6 +45,11 @@ def calculator(expr: str) -> float:
     return ev(ast.parse(expr.replace("^", "**").replace(",", "") if "(" not in expr else expr.replace("^", "**"), mode="eval").body)
 
 
+# What analysis needs; nothing that allocates on demand (zeroblob, randomblob, printf, replace, hex ...) or loads code.
+SQL_FUNCS = set("count sum avg min max total abs round length lower upper trim ltrim rtrim substr substring instr coalesce ifnull nullif iif "
+                "cast like glob date time datetime julianday strftime typeof sign".split())
+
+
 def sql_query(doc_id: int, query: str, limit: int = 50) -> dict:
     """Read-only SELECT against one document's extracted tables."""
     path = tables_path(doc_id)
@@ -53,13 +59,18 @@ def sql_query(doc_id: int, query: str, limit: int = 50) -> dict:
         raise ValueError("only a single SELECT statement is allowed")
     con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
     try:
-        allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
-        con.set_authorizer(lambda action, *a: sqlite3.SQLITE_OK if action in allowed else sqlite3.SQLITE_DENY)
-        steps = [0]
+        con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)  # no single value (zeroblob, replace, group_concat ...) above 1 MB
+        allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_RECURSIVE}
+
+        def authorize(action, a1, a2, *_):
+            ok = action in allowed or (action == sqlite3.SQLITE_FUNCTION and str(a2).lower() in SQL_FUNCS)
+            return sqlite3.SQLITE_OK if ok else sqlite3.SQLITE_DENY
+
+        con.set_authorizer(authorize)
+        deadline = time.monotonic() + 5
 
         def tick():  # abort runaway queries
-            steps[0] += 1
-            return steps[0] > 2000
+            return time.monotonic() > deadline
 
         con.set_progress_handler(tick, 10000)
         cur = con.execute(query.strip().rstrip(";"))
@@ -94,6 +105,18 @@ def _finish(db, ctx, ws, tr, kind, query, answer, results, cfg, session: ChatSes
         session.updated_at = now()
         db.commit()
     return _ev(type="final", **{k: v for k, v in meta.items() if k != "sources"})
+
+
+def _failure(db, tr, ctx, kind, ws_id, query, cfg, e: Exception, what: str) -> str:
+    """The full error goes to the trace (admins read it there); the caller gets a reference, not internals such as hosts or paths."""
+    ref = ""
+    try:
+        ref = tr.save(db, ctx, kind, ws_id, query, cfg=cfg, error=f"{type(e).__name__}: {e}")
+    except Exception:
+        db.rollback()
+    if isinstance(e, PermissionError):
+        return f"{what}: {e}"
+    return f"{what}. Reference {ref[:8] or 'unavailable'}: an administrator can find the details under Traces."
 
 
 RESEARCH_SYSTEM = rag.SYSTEM + """
@@ -137,12 +160,7 @@ def answer_stream(user_id_ctx: Ctx, ws_id: int, query: str, session_id: str | No
         yield from gen(db, ctx, ws, tr, query, history, cfg, doc_ids, session)
     except Exception as e:
         db.rollback()
-        msg = f"{type(e).__name__}: {e}"
-        try:
-            tr.save(db, ctx, mode, ws_id, query, cfg=cfg, error=msg)
-        except Exception:
-            db.rollback()
-        yield _ev(type="error", content="The request failed: " + msg[:300])
+        yield _ev(type="error", content=_failure(db, tr, ctx, mode, ws_id, query, cfg, e, "The request failed"))
     finally:
         db.close()
 
@@ -263,7 +281,7 @@ def compare_stream(ctx: Ctx, ws_id: int, doc_a: int, doc_b: int, question: str):
             yield _ev(type="content", content=answer)
         else:
             system = rag.SYSTEM + f"""
-Compare Document A ("{a.filename}", sources 1-{len(ra)}) with Document B ("{b.filename}", sources {len(ra) + 1}-{len(results)}).
+Compare Document A ("{rag.attr(a.filename)}", sources 1-{len(ra)}) with Document B ("{rag.attr(b.filename)}", sources {len(ra) + 1}-{len(results)}).
 Answer in Markdown with the sections: ## Similarities, ## Differences, ## Conflicts, ## Only in A, ## Only in B. Cite [n] for every point."""
             parts = []
             with tr.span("generate"):
@@ -277,10 +295,6 @@ Answer in Markdown with the sections: ## Similarities, ## Differences, ## Confli
                       conf=None if cc is None else round(0.5 + 0.5 * cc, 2))
     except Exception as e:
         db.rollback()
-        try:
-            tr.save(db, ctx, "compare", ws_id, question, cfg=cfg, error=str(e))
-        except Exception:
-            db.rollback()
-        yield _ev(type="error", content=f"Comparison failed: {type(e).__name__}: {str(e)[:300]}")
+        yield _ev(type="error", content=_failure(db, tr, ctx, "compare", ws_id, question, cfg, e, "Comparison failed"))
     finally:
         db.close()

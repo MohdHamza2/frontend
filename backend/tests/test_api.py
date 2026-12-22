@@ -23,7 +23,7 @@ def test_auth_required_and_login(client, admin):
     assert client.post("/api/v1/auth/login", data={"username": "admin@aldermoor.example", "password": "nope"}).status_code == 401
     me = admin.get("/auth/me").json()
     assert me["role"] == "admin" and me["org"]["name"] == "Aldermoor" and "admin" in me["scopes"]
-    assert client.post("/api/v1/auth/register", json={"org_name": "X1", "email": "a@b.co", "password": "short"}).status_code == 422
+    assert client.post("/api/v1/auth/register", json={"org_name": "X1", "email": "a@b.co", "password": "short"}).status_code == 403  # sign-up closes after the first org
     assert Api(client, "garbage").get("/auth/me").status_code == 401
 
 

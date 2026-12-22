@@ -7,7 +7,12 @@ import time
 from pathlib import Path
 
 TMP = tempfile.mkdtemp(prefix="ragtest_")
-os.environ.update(DATA_DIR=TMP, DATABASE_URL="", QDRANT_URL="", RATE_LIMIT_PER_MIN="100000", VISION_MODEL="", STORAGE_ENCRYPTION_KEY="")
+# Default: SQLite + embedded Qdrant in a temp dir. TEST_DATABASE_URL / TEST_QDRANT_URL run the same suite against real servers;
+# both are wiped first, so they must be throwaway instances on this machine.
+PG, QD = os.environ.get("TEST_DATABASE_URL", ""), os.environ.get("TEST_QDRANT_URL", "")
+for _url in (PG, QD):
+    assert not _url or re.search(r"@?(localhost|127\.0\.0\.1)[:/]", _url), "test servers are wiped: refusing a non-local URL"
+os.environ.update(DATA_DIR=TMP, DATABASE_URL=PG, QDRANT_URL=QD, RATE_LIMIT_PER_MIN="100000", VISION_MODEL="", STORAGE_ENCRYPTION_KEY="")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "benchmarks")]
 
@@ -17,6 +22,16 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app import providers  # noqa: E402
 from app.main import app  # noqa: E402
 from make_corpus import build  # noqa: E402
+
+if PG:
+    from sqlalchemy import text
+    from app.db import Base, engine
+    Base.metadata.drop_all(engine)
+    with engine.begin() as _c:
+        _c.execute(text("DROP TABLE IF EXISTS alembic_version"))  # so startup runs every migration against the empty database
+if QD:
+    from qdrant_client import QdrantClient
+    QdrantClient(url=QD).delete_collection("chunks")
 
 CORPUS = build(Path(TMP) / "corpus")
 LLM_CALLS = []
@@ -143,6 +158,11 @@ def people(client, admin):
 
 @pytest.fixture(scope="session")
 def outsider(client):
-    r = client.post("/api/v1/auth/register", json={"org_name": "Rival Corp", "email": "eve@rival.example", "password": "another-long-password"})
+    from app.config import settings
+    settings.allow_registration = True  # a second organization needs open sign-up; closed again right after
+    try:
+        r = client.post("/api/v1/auth/register", json={"org_name": "Rival Corp", "email": "eve@rival.example", "password": "another-long-password"})
+    finally:
+        settings.allow_registration = False
     client.cookies.clear()
     return Api(client, r.json()["access_token"])

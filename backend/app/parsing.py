@@ -10,6 +10,38 @@ from functools import lru_cache
 
 from . import providers
 
+# Limits for hostile files (decompression bombs, bogus sheet dimensions, giant pages). Exceeding one fails the job, it never retries.
+MAX_UNZIPPED = 400 * 1024 * 1024
+MAX_PIXELS = 60_000_000
+MAX_SHEET_CELLS, MAX_SHEET_COLS = 1_000_000, 1024
+
+
+def _check_zip(data: bytes):
+    import zipfile
+    try:
+        infos = zipfile.ZipFile(io.BytesIO(data)).infolist()
+    except zipfile.BadZipFile:
+        raise ValueError("The file is not a valid Office document")
+    if len(infos) > 20000 or sum(i.file_size for i in infos) > MAX_UNZIPPED:
+        raise ValueError(f"The document expands to more than {MAX_UNZIPPED // 2**20} MB and was refused")
+
+
+def _check_image(data: bytes):
+    from PIL import Image
+    try:
+        w, h = Image.open(io.BytesIO(data)).size  # header only, nothing is decoded yet
+    except Image.DecompressionBombError:  # Pillow's own hard limit, far above ours
+        w = h = MAX_PIXELS
+    except Exception:
+        raise ValueError("The image could not be read")
+    if w * h > MAX_PIXELS:
+        raise ValueError(f"The image is above the {MAX_PIXELS // 10**6} megapixel limit")
+
+
+def _render(page, scale: float):
+    w, h = page.get_size()  # points; a huge MediaBox must not become a huge bitmap
+    return page.render(scale=min(scale, (MAX_PIXELS / max(w * h, 1)) ** 0.5)).to_pil()
+
 CODE_EXT = {"py", "js", "ts", "tsx", "jsx", "java", "go", "rs", "c", "cpp", "h", "cs", "rb", "php", "sql", "sh", "yaml", "yml", "json"}
 IMAGE_EXT = {"png", "jpg", "jpeg", "webp", "bmp", "tiff"}
 SUPPORTED = {"pdf", "docx", "pptx", "xlsx", "csv", "html", "htm", "txt", "md"} | CODE_EXT | IMAGE_EXT
@@ -74,7 +106,7 @@ def render_pdf_page(data: bytes, page: int, scale: float = 1.6) -> bytes:
     import pypdfium2 as pdfium
     pdf = pdfium.PdfDocument(data)
     try:
-        return _png(pdf[page - 1].render(scale=scale).to_pil())
+        return _png(_render(pdf[page - 1], scale))
     finally:
         pdf.close()
 
@@ -91,7 +123,7 @@ def _pdf(data: bytes, out: Parsed):
             has_image = any(True for _ in page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE], max_depth=1))
             if len(text) < 25:  # scanned page: no usable text layer
                 try:
-                    text = ocr(_png(page.render(scale=2).to_pil()))
+                    text = ocr(_png(_render(page, 2)))
                     out.warnings.append(f"page {i + 1}: no text layer, OCR used" if text else f"page {i + 1}: empty (no text, OCR found nothing)")
                     out.parser = "pypdfium2+ocr"
                 except Exception as e:
@@ -116,7 +148,7 @@ def _pdf(data: bytes, out: Parsed):
             flush()
             if has_image:  # charts / diagrams / screenshots: caption with the VLM so they become retrievable
                 try:
-                    cap = providers.describe_image(_png(page.render(scale=1.5).to_pil()), f"(page {i + 1})")
+                    cap = providers.describe_image(_png(_render(page, 1.5)), f"(page {i + 1})")
                     if cap:
                         out.elements.append(Element(f"[Figure on page {i + 1}] {cap}", i + 1, section, "image"))
                 except Exception as e:
@@ -169,7 +201,16 @@ def _xlsx(data: bytes, out: Parsed):
     wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     out.parser, out.pages = "openpyxl", len(wb.worksheets)
     for n, ws in enumerate(wb.worksheets, 1):
-        _table_elements(ws.title, [list(r) for r in ws.iter_rows(values_only=True)], out, n)
+        ws.reset_dimensions()  # the declared size is whatever the file claims; read the cells that are really there
+        rows, cells = [], 0
+        for r in ws.iter_rows(values_only=True):
+            if any(c not in (None, "") for c in r):
+                rows.append(list(r[:MAX_SHEET_COLS]))
+                cells += len(rows[-1])
+                if cells > MAX_SHEET_CELLS:
+                    out.warnings.append(f"sheet {ws.title}: truncated after {len(rows)} rows ({MAX_SHEET_CELLS} cell limit)")
+                    break
+        _table_elements(ws.title, rows, out, n)
 
 
 def _csv(data: bytes, out: Parsed):
@@ -266,6 +307,10 @@ def _image(data: bytes, out: Parsed, page: int = 1, section: str = ""):
 
 def parse(data: bytes, ext: str) -> Parsed:
     out = Parsed()
+    if ext in ("docx", "pptx", "xlsx"):
+        _check_zip(data)
+    if ext in IMAGE_EXT:
+        _check_image(data)
     if ext == "pdf":
         _pdf(data, out)
     elif ext == "docx":

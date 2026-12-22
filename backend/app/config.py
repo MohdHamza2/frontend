@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     cookie_secure: bool = False  # set true behind HTTPS
     storage_encryption_key: str = ""  # Fernet key; when set, stored originals are encrypted at rest
     cors_origins: str = "http://localhost:3000"
+    # Sign-up creates a new organization. The first one is always allowed (first run); after that only when this is true.
+    allow_registration: bool = False
     bootstrap_admin_email: str = ""  # optional first-run admin (dev convenience, never hardcoded)
     bootstrap_admin_password: str = ""
 

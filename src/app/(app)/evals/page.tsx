@@ -128,7 +128,9 @@ export default function Evals() {
               <Badge key="o" tone={x.abstain_correct ? "green" : "red"}>{x.abstained ? "abstained" : "answered"}{x.abstain_correct ? "" : " (wrong)"}</Badge>,
               x.retrieved[0] ? `${x.retrieved[0].filename}${x.retrieved[0].page ? ` p.${x.retrieved[0].page}` : ""}` : "-",
               <div key="a" className="max-w-md text-xs text-neutral-400 line-clamp-3">{x.answer || "-"}</div>])}
-            empty={<Empty title="No results recorded yet" />} />
+            empty={detail.results_hidden
+              ? <Empty title="Per-question rows are private">They contain answers retrieved with the permissions of whoever started the run. That person and admins can see them.</Empty>
+              : <Empty title="No results recorded yet" />} />
         </Card>
       )}
     </Page>

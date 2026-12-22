@@ -52,7 +52,15 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(20), default="viewer")  # admin | editor | viewer
     department: Mapped[str] = mapped_column(String(100), default="general")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # bumped on password change: older sessions stop working
     created: Mapped[datetime] = ts()
+
+
+class RevokedToken(Base):
+    """Signed-out sessions. Rows are only needed until the token would have expired anyway."""
+    __tablename__ = "revoked_tokens"
+    jti: Mapped[str] = mapped_column(String(32), primary_key=True)
+    expires: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class Workspace(Base):
@@ -210,6 +218,7 @@ class EvalRun(Base):
     id: Mapped[int] = pk()
     org_id: Mapped[int] = org_fk()
     dataset_id: Mapped[int] = mapped_column(ForeignKey("eval_datasets.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # who started it: per-question results are theirs
     name: Mapped[str] = mapped_column(String(200))
     config: Mapped[dict] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(20), default="queued")
@@ -249,8 +258,24 @@ if _sqlite:
 SessionLocal = sessionmaker(engine, expire_on_commit=False)
 
 
+BASELINE = "e15b7970f052"
+
+
 def init_db():
-    Base.metadata.create_all(engine)
+    """Bring the schema to the newest migration. A database made before migrations ran at startup (tables but no
+    alembic_version) is stamped at the baseline first, so upgrading never tries to recreate existing tables."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import inspect
+    root = Path(__file__).resolve().parents[1]
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "migrations"))
+    tables = set(inspect(engine).get_table_names())
+    if "orgs" in tables and "alembic_version" not in tables:
+        command.stamp(cfg, BASELINE)
+    command.upgrade(cfg, "head")
 
 
 def get_db():

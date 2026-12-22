@@ -11,7 +11,7 @@ import time
 
 from . import providers, rag
 from .db import EvalDataset, EvalRun, SessionLocal, User, Workspace
-from .security import ROLE_SCOPES, Ctx
+from .security import Ctx
 
 K_VALUES = (1, 3, 5)
 
@@ -74,14 +74,14 @@ def _mean(xs):
     return round(statistics.fmean(xs), 4) if xs else None
 
 
-def run_eval(run_id: int, user_id: int):
+def run_eval(run_id: int, user_id: int, scopes: set[str], via: str):
     """Runs in a background thread. config: retrieval overrides + {generate: bool, judge: bool}."""
     db = SessionLocal()
     run = db.get(EvalRun, run_id)
     try:
         ds, user = db.get(EvalDataset, run.dataset_id), db.get(User, user_id)
         ws = db.get(Workspace, ds.workspace_id)
-        ctx = Ctx(user, ROLE_SCOPES[user.role], "session")
+        ctx = Ctx(user, scopes, via)  # the run sees exactly what the credential that started it may read
         cfg = {**rag.ws_config(ws, run.config), "rewrite": False}
         gen, use_judge = bool(run.config.get("generate")), bool(run.config.get("judge"))
         run.status = "running"

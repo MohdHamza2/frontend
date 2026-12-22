@@ -26,8 +26,12 @@ export default function Admin() {
     try { await fn(); setMsg(ok); users.reload(); org.reload(); audit.reload(); } catch (e) { setErr((e as Error).message); }
   };
   const patch = (u: J, body: J) => run(() => api(`/admin/users/${u.id}`, { method: "PATCH", body }), `Updated ${u.email}`);
+  const reset = (u: J) => {
+    const password = window.prompt(`New password for ${u.email} (at least 8 characters). Their open sessions will end.`);
+    if (password) patch(u, { password });
+  };
   const quota = (k: string, label: string) => (
-    <Field label={label}><Input type="number" min={0} value={o?.quotas[k] ?? 0} onChange={(e) => setO({ ...o, quotas: { ...o!.quotas, [k]: Number(e.target.value) } })} /></Field>
+    <Field label={label}><Input type="number" min={0} disabled={o?.quotas_editable === false} value={o?.quotas[k] ?? 0} onChange={(e) => setO({ ...o, quotas: { ...o!.quotas, [k]: Number(e.target.value) } })} /></Field>
   );
   return (
     <Page title="Administration" sub="Users, roles, quotas, retention and the audit log for your organization.">
@@ -35,12 +39,13 @@ export default function Admin() {
       {msg && <div className="text-xs text-emerald-400" role="status">{msg}</div>}
       <Card title="Users">
         {users.loading ? <Spinner /> : (
-          <Table head={["User", "Role", "Department", "Status", "Joined"]} rows={(users.data || []).map((u) => [
+          <Table head={["User", "Role", "Department", "Status", "Joined", ""]} rows={(users.data || []).map((u) => [
             <div key="u"><div className="text-neutral-200">{u.name}{u.id === user.id ? " (you)" : ""}</div><div className="text-xs text-neutral-500">{u.email}</div></div>,
             <Select key="r" aria-label={`Role for ${u.email}`} className="w-28" value={u.role} onChange={(e) => patch(u, { role: e.target.value })}>{ROLES.map((r) => <option key={r}>{r}</option>)}</Select>,
             <Input key={`d${u.department}`} aria-label={`Department for ${u.email}`} className="w-36" defaultValue={u.department} onBlur={(e) => e.target.value.trim() && e.target.value.trim().toLowerCase() !== u.department && patch(u, { department: e.target.value })} />,
             <button key="a" onClick={() => patch(u, { active: !u.active })} title={u.active ? "Deactivate" : "Reactivate"}><Badge tone={u.active ? "green" : "red"}>{u.active ? "active" : "disabled"}</Badge></button>,
-            fmtDate(u.created)])} />
+            fmtDate(u.created),
+            <Button key="p" small variant="ghost" onClick={() => reset(u)}>Reset password</Button>])} />
         )}
         <form className="grid md:grid-cols-6 gap-3 items-end mt-4 pt-4 border-t border-neutral-800" onSubmit={(e) => { e.preventDefault(); run(async () => { await api("/admin/users", { body: nu }); setNu(BLANK); }, "User created"); }}>
           <div className="md:col-span-2"><Field label="Email"><Input required type="email" autoComplete="off" value={nu.email} onChange={(e) => setNu({ ...nu, email: e.target.value })} /></Field></div>
@@ -58,9 +63,10 @@ export default function Admin() {
           <form className="grid md:grid-cols-5 gap-4 items-end" onSubmit={(e) => { e.preventDefault(); run(() => api("/admin/org", { method: "PATCH", body: { name: o.name, retention_days: o.retention_days, quotas: o.quotas } }), "Organization updated").then(() => setO(null)); }}>
             <Field label="Organization name"><Input required minLength={2} value={o.name} onChange={(e) => setO({ ...o, name: e.target.value })} /></Field>
             {quota("max_docs", "Max documents")}{quota("max_storage_mb", "Max storage (MB)")}{quota("daily_queries", "Queries per 24h")}
-            <Field label="Retention (days)" hint="0 keeps documents forever"><Input type="number" min={0} max={3650} value={o.retention_days} onChange={(e) => setO({ ...o, retention_days: Number(e.target.value) })} /></Field>
+            <Field label="Retention (days)" hint="0 keeps everything"><Input type="number" min={0} max={3650} value={o.retention_days} onChange={(e) => setO({ ...o, retention_days: Number(e.target.value) })} /></Field>
             <div className="md:col-span-5"><Button type="submit">Save</Button>
-              {o.retention_days > 0 && <span className="ml-3 text-xs text-amber-400">Documents older than {o.retention_days} days are permanently deleted by a background job.</span>}</div>
+              {o.retention_days > 0 && <span className="ml-3 text-xs text-amber-400">Documents, conversations and traces older than {o.retention_days} days are permanently deleted by a background job.</span>}
+              {o.quotas_editable === false && <span className="ml-3 text-xs text-neutral-500">Quotas are set by the platform operator while open sign-up is enabled.</span>}</div>
           </form>
         )}
       </Card>

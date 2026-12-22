@@ -160,7 +160,8 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
             fused += [{"chunk_id": i, "score": 0.0, "via": "graph"} for i in ids if i not in have]
             s["entities_hit"], s["added"] = len(out["facts"]), len(ids)
 
-    chunks = {c.id: c for c in db.query(Chunk).filter(Chunk.id.in_([h["chunk_id"] for h in fused]))} if fused else {}
+    wanted = {h["chunk_id"] for h in fused} | {h["chunk_id"] for k in ("dense", "sparse") for h in out["stages"].get(k, [])}
+    chunks = {c.id: c for c in db.query(Chunk).filter(Chunk.id.in_(wanted))} if wanted else {}
     docs = {d.id: d for d in db.query(Document).filter(Document.id.in_({c.doc_id for c in chunks.values()}))} if chunks else {}
     cands, seen = [], set()
     for h in fused:  # dedup identical text (same boilerplate in many docs / overlapping chunks)
@@ -175,10 +176,10 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
                       "kind": c.kind, "text": c.text, "parent_id": c.parent_id, "score": round(h["score"], 4), "via": h.get("via", cfg["mode"])})
     if explore:
         out["stages"]["fused"] = [dict(x) for x in cands]
-        for k in ("dense", "sparse"):
+        for k in ("dense", "sparse"):  # same database permission re-check as the final results: the index payload alone is not trusted
             out["stages"][k] = [{"chunk_id": h["chunk_id"], "score": round(h["score"], 4), "filename": h.get("filename"), "page": h.get("page"),
-                                 "text": chunks[h["chunk_id"]].text if h["chunk_id"] in chunks else (db.get(Chunk, h["chunk_id"]) or Chunk(text="")).text}
-                                for h in out["stages"][k]]
+                                 "text": chunks[h["chunk_id"]].text} for h in out["stages"][k]
+                                if h["chunk_id"] in chunks and chunks[h["chunk_id"]].doc_id in docs and can_read(ctx, docs[chunks[h["chunk_id"]].doc_id])]
 
     if cfg["rerank"] and cands:
         with tr.span("rerank", n=len(cands)) as s:
@@ -202,7 +203,9 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
                 continue
             parents_seen.add(c["parent_id"])
             parent = db.get(Chunk, c["parent_id"])
-            c["context"] = parent.text if parent else c["text"]
+            # a quarantined passage must not come back in through the parent section of a clean sibling
+            tainted = cfg["exclude_suspicious"] and db.query(Chunk.id).filter_by(parent_id=c["parent_id"], suspicious=True).first()
+            c["context"] = parent.text if parent and not tainted else c["text"]
         final.append(c)
     out["results"] = final
     return out
@@ -217,11 +220,17 @@ Rules:
 - Be concise and specific. Never invent facts, numbers, names or citations."""
 
 
+def attr(s: str) -> str:
+    """File names and headings come from uploads: they may not close the attribute or the tag they sit in."""
+    return re.sub(r'[<>"\r\n]', " ", str(s))[:200]
+
+
 def format_sources(results: list[dict], facts: list[str] | None = None) -> str:
-    parts = [f'<source id="{i}" file="{r["filename"]}"' + (f' page="{r["page"]}"' if r["page"] else "") + (f' section="{r["section"]}"' if r["section"] else "")
-             + f'>\n{r["context"]}\n</source>' for i, r in enumerate(results, 1)]
+    body = lambda t: re.sub(r"</\s*(source|graph_facts)", "<\u200b/\\1", t, flags=re.I)  # noqa: E731  a passage cannot end its own block
+    parts = [f'<source id="{i}" file="{attr(r["filename"])}"' + (f' page="{r["page"]}"' if r["page"] else "") + (f' section="{attr(r["section"])}"' if r["section"] else "")
+             + f'>\n{body(r["context"])}\n</source>' for i, r in enumerate(results, 1)]
     if facts:
-        parts.append("<graph_facts>\n" + "\n".join(facts[:20]) + "\n</graph_facts>")
+        parts.append("<graph_facts>\n" + body("\n".join(facts[:20])) + "\n</graph_facts>")
     return "\n\n".join(parts)
 
 
