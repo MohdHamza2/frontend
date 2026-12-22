@@ -53,7 +53,7 @@ export default function Evals() {
           {datasets.loading ? <Spinner /> : (
             <Table head={["Name", "Questions", "Types", ""]}
               rows={(datasets.data || []).map((d) => [d.name, d.n, <div key="t" className="flex flex-wrap gap-1">{d.types.map((t: string) => <Badge key={t}>{t}</Badge>)}</div>,
-                write && <div key="a" className="flex gap-1 justify-end"><Button small variant="ghost" onClick={() => editDataset(d.id)}>Edit</Button>
+                write && d.mine && <div key="a" className="flex gap-1 justify-end"><Button small variant="ghost" onClick={() => editDataset(d.id)}>Edit</Button>
                   <Button small variant="danger" aria-label={`Delete ${d.name}`} onClick={() => window.confirm(`Delete dataset ${d.name} and its runs?`) && guard(async () => { await api(`/evals/datasets/${d.id}`, { method: "DELETE" }); datasets.reload(); runs.reload(); })}><Trash2 className="w-3.5 h-3.5" /></Button></div>])}
               empty={<Empty title="No datasets yet">Create one on the right, or import a JSON file such as backend/benchmarks/benchmark.json.</Empty>} />
           )}
@@ -76,7 +76,7 @@ export default function Evals() {
       {write && (
         <Card title="Start an evaluation run">
           <div className="grid md:grid-cols-4 gap-4 items-end">
-            <Field label="Dataset"><Select value={run.dataset_id} onChange={(e) => setRun({ ...run, dataset_id: e.target.value })}><option value="">Choose...</option>{(datasets.data || []).map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</Select></Field>
+            <Field label="Dataset"><Select value={run.dataset_id} onChange={(e) => setRun({ ...run, dataset_id: e.target.value })}><option value="">Choose...</option>{(datasets.data || []).filter((d) => d.mine).map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</Select></Field>
             <Field label="Run name"><Input placeholder="e.g. hybrid + rerank" value={run.name} onChange={(e) => setRun({ ...run, name: e.target.value })} /></Field>
             <Field label="Retrieval mode"><Select value={run.mode} onChange={(e) => setRun({ ...run, mode: e.target.value })}><option>hybrid</option><option>dense</option><option>sparse</option></Select></Field>
             <Button disabled={!run.dataset_id || !run.name.trim()} onClick={startRun}><Play className="w-4 h-4" />Run</Button>

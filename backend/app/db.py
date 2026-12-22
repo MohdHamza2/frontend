@@ -103,7 +103,7 @@ class Chunk(Base):
     section: Mapped[str] = mapped_column(String(300), default="")
     kind: Mapped[str] = mapped_column(String(12), default="text")  # text|table|code|image|parent
     text: Mapped[str] = mapped_column(Text)
-    parent_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    parent_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     suspicious: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
@@ -208,6 +208,7 @@ class EvalDataset(Base):
     id: Mapped[int] = pk()
     org_id: Mapped[int] = org_fk()
     workspace_id: Mapped[int] = mapped_column(Integer)
+    user_id: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # author; 0 = created before ownership existed (admins only)
     name: Mapped[str] = mapped_column(String(200))
     items: Mapped[list] = mapped_column(JSON, default=list)  # [{question, expected, gold:[{filename,page?}|{contains}], qtype}]
     created: Mapped[datetime] = ts()

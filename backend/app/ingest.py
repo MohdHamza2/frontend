@@ -105,6 +105,11 @@ def drop_index(db: Session, doc_id: int):
 GONE = "[source document deleted]"
 
 
+def _section(s: str) -> str:
+    """A heading is shown to the model next to every passage under it, so one that reads like an instruction is dropped."""
+    return "" if looks_like_injection(s) else s[:300]
+
+
 def _redact_quotes(db: Session, doc: Document):
     """Chat history keeps the passages an answer cited. Once the document is deleted those verbatim quotes go too."""
     # shortcut: scans the workspace's assistant messages in Python; index (doc_id -> message) if deletions become frequent
@@ -112,7 +117,8 @@ def _redact_quotes(db: Session, doc: Document):
     for m in q:
         srcs = (m.meta or {}).get("sources") or []
         if any(s.get("doc_id") == doc.id for s in srcs):
-            m.meta = {**m.meta, "sources": [{**s, "text": GONE} if s.get("doc_id") == doc.id else s for s in srcs]}
+            m.meta = {**m.meta, "sources": [{**s, "text": GONE} if s.get("doc_id") == doc.id else s for s in srcs],
+                      "steps": [{**s, "output": GONE} for s in m.meta.get("steps") or []]}  # tool output quotes what was retrieved
 
 
 def purge_document(db: Session, doc: Document):
@@ -159,12 +165,12 @@ def _ingest(db: Session, job: Job, doc: Document):
         raise ValueError("Document produced no chunks")
     drop_index(db, doc.id)  # idempotent re-run / re-index
     pids = [str(uuid.uuid5(NS, f"{doc.id}:p{i}")) for i in range(len(parents))]
-    db.add_all(Chunk(id=pids[i], doc_id=doc.id, idx=-1 - i, page=p.page, section=p.section[:300], kind="parent", text=p.text) for i, p in enumerate(parents))
+    db.add_all(Chunk(id=pids[i], doc_id=doc.id, idx=-1 - i, page=p.page, section=_section(p.section), kind="parent", text=p.text) for i, p in enumerate(parents))
     rows, flagged = [], 0
     for i, k in enumerate(kids):
         bad = looks_like_injection(k.text)
         flagged += bad
-        rows.append(Chunk(id=str(uuid.uuid5(NS, f"{doc.id}:{i}")), doc_id=doc.id, idx=i, page=k.page, section=k.section[:300], kind=k.kind,
+        rows.append(Chunk(id=str(uuid.uuid5(NS, f"{doc.id}:{i}")), doc_id=doc.id, idx=i, page=k.page, section=_section(k.section), kind=k.kind,
                           text=k.text, parent_id=pids[k.parent] if k.parent is not None else None, suspicious=bad))
     db.add_all(rows)
     db.commit()
@@ -230,7 +236,8 @@ def run_job(job_id: str):
                 db.rollback()
                 log.exception("job %s failed (attempt %s)", job_id, job.attempts)
                 permanent = isinstance(e, ValueError) or job.attempts >= settings.ingest_max_attempts
-                job.error = f"{type(e).__name__}: {e}"[:1000]
+                # a ValueError is a message for the uploader (unsupported or damaged file); anything else stays in the server log
+                job.error = str(e)[:1000] if isinstance(e, ValueError) else f"Indexing failed ({type(e).__name__}). The details are in the server log for job {job.id}."
                 if permanent:
                     job.status, job.stage = "failed", "Failed"
                     if job.kind == "ingest":

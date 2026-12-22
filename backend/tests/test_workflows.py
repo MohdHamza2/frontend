@@ -132,3 +132,14 @@ def test_indexing_retries_then_reports_failure_and_reindex_recovers(admin, monke
     assert admin.wait(admin.post(f"/documents/{did}/reindex", json={}).json()["task_id"])["status"] == "SUCCESS"
     assert admin.post("/search/explore", json={"query": "furnace 9 night shift handover"}).json()["final"][0]["filename"] == "wf_flaky.txt"
     admin.delete(f"/documents/{did}")
+
+
+def test_document_list_can_be_searched_and_paged(admin, people):
+    _, viewer = people
+    everything = admin.get("/documents").json()
+    page = admin.get("/documents", params={"limit": 5}).json()
+    assert [d["id"] for d in page] == [d["id"] for d in everything[:5]] and len(everything) > 5
+    assert [d["id"] for d in admin.get("/documents", params={"limit": 5, "offset": 5}).json()] == [d["id"] for d in everything[5:10]]
+    assert {d["filename"] for d in admin.get("/documents", params={"q": "VENDOR_agreement"}).json()} == {"vendor_agreement_v1.txt", "vendor_agreement_v2.txt"}
+    assert admin.get("/documents", params={"q": "%"}).json() == []  # wildcards in the search text are literal
+    assert viewer.get("/documents", params={"q": "salary"}).json() == []  # searching does not reveal what the caller cannot read

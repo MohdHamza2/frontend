@@ -6,6 +6,7 @@ import json
 import re
 import socket
 import threading
+import time
 from datetime import timedelta
 from pathlib import PurePath
 from urllib.parse import urlparse
@@ -21,7 +22,7 @@ from . import agent, evals, graph, ingest, parsing, providers, rag, vectorstore
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ApiKey, AuditLog, ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, Trace, User, Workspace,
                  get_db, now)
-from .security import (DUMMY_HASH, ROLE_SCOPES, Ctx, audit, check_query_quota, check_upload_quota, client_ip, current, hash_pw, make_token, new_api_key,
+from .security import (DUMMY_HASH, ROLE_SCOPES, Ctx, audit, check_query_quota, check_upload_quota, client_ip, current, hash_pw, hold, looks_like_injection, make_token, new_api_key,
                        rate_limit, require, revoke, session_claims, verify_pw)
 
 r = APIRouter()
@@ -29,8 +30,17 @@ EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 NDJSON = "application/x-ndjson"
 
 
-def ndjson(gen):
-    return StreamingResponse((json.dumps(e, default=str) + "\n" for e in gen), media_type=NDJSON, headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
+def ndjson(gen, ctx: Ctx):
+    release = hold(f"stream:{ctx.user.id}", 4)  # refused with 429 here, before the response starts
+
+    def lines():
+        try:
+            for e in gen:
+                yield json.dumps(e, default=str) + "\n"
+        finally:
+            release()
+
+    return StreamingResponse(lines(), media_type=NDJSON, headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
 
 
 def get_ws(db: Session, ctx: Ctx, ws_id: int | None) -> Workspace:
@@ -107,6 +117,9 @@ def register(body: RegisterIn, request: Request, response: Response, db: Session
 @r.post("/auth/login")
 def login(request: Request, response: Response, username: str = Form(...), password: str = Form(...), db: Session = Depends(get_db)):
     username = username.lower().strip()
+    if len(username) > 320:  # also keeps the limiter's keys small
+        raise HTTPException(401, "Invalid email or password")
+    rate_limit(f"login-ip:{_ip(request)}", 60)  # every account together: one address cannot spray passwords or flood the limiter with keys
     rate_limit(f"login:{_ip(request)}:{username}", 10)  # brute-force guard, keyed on the same normalised email the lookup uses
     user = db.query(User).filter_by(email=username).first()
     if not verify_pw(password, user.pw_hash if user else DUMMY_HASH) or not user or not user.active:
@@ -119,11 +132,18 @@ def login(request: Request, response: Response, username: str = Form(...), passw
 
 @r.post("/auth/logout")
 def logout(request: Request, response: Response, db: Session = Depends(get_db)):
-    claims = session_claims(request)
-    if claims:
-        revoke(db, claims)  # the token is dead on the server, not just forgotten by this browser
+    for claims in (session_claims(request), session_claims(request, cookie_only=True)):  # a junk Authorization header must not shield the cookie
+        if claims:
+            revoke(db, claims)  # the token is dead on the server, not just forgotten by this browser
     response.delete_cookie("access_token", path="/")
     return {"ok": True}
+
+
+def _set_password(db: Session, user: User, password: str):
+    """A new password ends everything issued under the old one: sessions (token_version) and API keys."""
+    _check_password(password)
+    user.pw_hash, user.token_version = hash_pw(password), user.token_version + 1
+    db.query(ApiKey).filter_by(user_id=user.id, revoked=False).update({"revoked": True})
 
 
 class PasswordIn(BaseModel):
@@ -138,8 +158,7 @@ def change_password(body: PasswordIn, request: Request, response: Response, ctx:
     rate_limit(f"pw:{ctx.user.id}", 5)
     if not verify_pw(body.current_password, ctx.user.pw_hash):
         raise HTTPException(403, "The current password is wrong")
-    _check_password(body.new_password)
-    ctx.user.pw_hash, ctx.user.token_version = hash_pw(body.new_password), ctx.user.token_version + 1  # every other session ends
+    _set_password(db, ctx.user, body.new_password)
     db.commit()
     audit(db, ctx, "auth.password_change", ctx.user.email, request)
     return {"access_token": _session_cookie(response, ctx.user), "token_type": "bearer"}
@@ -238,6 +257,8 @@ def _create_document(db: Session, ctx: Ctx, ws: Workspace, filename: str, data: 
         raise HTTPException(415, f"Unsupported file type .{ext}. Supported: {', '.join(sorted(parsing.SUPPORTED))}")
     if not data:
         raise HTTPException(422, "The file is empty")
+    if looks_like_injection(filename):  # the name is shown to the model next to every passage of the document
+        raise HTTPException(422, "That file name is not allowed, rename the file")
     if ext in parsing.MAGIC and not data.startswith(parsing.MAGIC[ext]):
         raise HTTPException(415, f"File content does not match its .{ext} extension")
     check_upload_quota(db, db.get(Org, ctx.user.org_id), len(data))
@@ -284,6 +305,10 @@ class UrlIn(BaseModel):
     department: str = ""
 
 
+# NAT64, 6to4 and Teredo addresses are "global" but carry an IPv4 address the gateway forwards to, private ones included
+_TUNNELS = [ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32")]
+
+
 def _public_addr(url: str) -> str:
     """SSRF guard for the URL connector: http(s) only, and every address the host resolves to must be public.
     Returns the address to connect to, so the fetch cannot be re-resolved to somewhere else (DNS rebinding)."""
@@ -295,7 +320,8 @@ def _public_addr(url: str) -> str:
     except (socket.gaierror, UnicodeError, ValueError):
         raise HTTPException(422, "Could not resolve that host")
     # is_global is False for private, loopback, link-local, CGNAT (100.64/10), reserved, multicast and IPv4-mapped addresses
-    if not addrs or not all(ipaddress.ip_address(a).is_global for a in addrs):
+    ips = [ipaddress.ip_address(a) for a in addrs]
+    if not ips or not all(ip.is_global and not any(ip in n for n in _TUNNELS) for ip in ips):
         raise HTTPException(422, "That URL points to a private or internal address")
     return sorted(addrs, key=lambda a: ":" in a)[0]  # prefer IPv4
 
@@ -303,6 +329,7 @@ def _public_addr(url: str) -> str:
 def fetch_public(url: str, limit: int) -> tuple[bytes, str, str]:
     """GET a public URL -> (body, content-type, final URL). The connection goes to the address that passed the guard;
     the hostname is only sent as Host header and TLS server name. Redirects are followed by hand so each hop is checked."""
+    deadline = time.monotonic() + 30  # the timeout below is per read: a server dripping bytes would otherwise hold a worker for hours
     try:
         with httpx.Client(timeout=20, follow_redirects=False, trust_env=False) as http:
             for _ in range(4):
@@ -319,6 +346,8 @@ def fetch_public(url: str, limit: int) -> tuple[bytes, str, str]:
                         data += part
                         if len(data) > limit:
                             raise HTTPException(413, "Page is too large")
+                        if time.monotonic() > deadline:
+                            raise HTTPException(422, "The URL took too long to download")
                     return data, resp.headers.get("content-type", ""), url
         raise HTTPException(422, "Too many redirects")
     except (httpx.HTTPError, httpx.InvalidURL) as e:
@@ -328,7 +357,11 @@ def fetch_public(url: str, limit: int) -> tuple[bytes, str, str]:
 @r.post("/documents/import-url")
 def import_url(body: UrlIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     ws, acl = get_ws(db, ctx, body.workspace_id), _acl(ctx, body.visibility, body.department)  # validate before any network call
-    data, ctype, final = fetch_public(body.url, settings.max_upload_mb * 1024 * 1024)
+    release = hold(f"fetch:{ctx.user.id}", 2)
+    try:
+        data, ctype, final = fetch_public(body.url, settings.max_upload_mb * 1024 * 1024)
+    finally:
+        release()
     u = urlparse(final)
     ext = "pdf" if "pdf" in ctype else "html"
     name = re.sub(r"[^\w.\-]+", "_", (u.hostname + u.path).strip("/"))[:150]
@@ -356,9 +389,17 @@ def _doc_out(d: Document, job: Job | None = None) -> dict:
 
 
 @r.get("/documents")
-def documents(workspace_id: int | None = None, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+def documents(workspace_id: int | None = None, q: str = "", limit: int = 0, offset: int = 0, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    """Readable documents of a workspace, newest first. `q` filters by name; `limit` pages the result (0 = everything)."""
     ws = get_ws(db, ctx, workspace_id)
-    docs = [d for d in db.query(Document).filter(Document.workspace_id == ws.id, Document.status != "superseded").order_by(Document.created.desc()) if rag.can_read(ctx, d)]
+    qs = db.query(Document).filter(Document.workspace_id == ws.id, Document.status != "superseded")
+    if q.strip():
+        like = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        qs = qs.filter(Document.filename.ilike(f"%{like}%", escape="\\"))
+    # shortcut: the ACL is checked in Python, so every row of the workspace is read; move it into SQL past ~50k documents
+    docs = [d for d in qs.order_by(Document.created.desc(), Document.id.desc()) if rag.can_read(ctx, d)]
+    if limit > 0:
+        docs = docs[max(offset, 0):max(offset, 0) + min(limit, 1000)]
     jobs = {}
     for j in db.query(Job).filter(Job.doc_id.in_([d.id for d in docs])).order_by(Job.created):
         jobs[j.doc_id] = j
@@ -450,7 +491,8 @@ def reindex(doc_id: int, body: ReindexIn, request: Request, ctx: Ctx = Depends(r
 def build_graph(doc_id: int, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     d = get_doc(db, ctx, doc_id)
     _owner_or_admin(ctx, [d], "build a graph for")
-    check_query_quota(db, db.get(Org, ctx.user.org_id))  # one LLM call per chunk
+    check_query_quota(db, db.get(Org, ctx.user.org_id))
+    rate_limit(f"graph:{ctx.user.org_id}", 20, 3600)  # one LLM call per chunk, and it does not use up the query quota
     if d.status != "ready":
         raise HTTPException(409, "Document is not indexed yet")
     job = _start_job(db, d, "graph")
@@ -524,7 +566,7 @@ def ask(body: AskIn, ctx: Ctx = Depends(require("query")), db: Session = Depends
     check_query_quota(db, db.get(Org, ctx.user.org_id))
     if body.mode not in ("chat", "research", "agent"):
         raise HTTPException(422, "mode must be chat, research or agent")
-    return ndjson(agent.answer_stream(ctx, ws.id, body.query.strip(), body.session_id, body.mode, _overrides(ctx, ws, body.config), _readable_ids(db, ctx, ws, body.doc_ids)))
+    return ndjson(agent.answer_stream(ctx, ws.id, body.query.strip(), body.session_id, body.mode, _overrides(ctx, ws, body.config), _readable_ids(db, ctx, ws, body.doc_ids)), ctx)
 
 
 @r.get("/chat/sessions")
@@ -626,7 +668,7 @@ class CompareIn(BaseModel):
 def compare(body: CompareIn, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
     ws = get_ws(db, ctx, body.workspace_id)
     check_query_quota(db, db.get(Org, ctx.user.org_id))
-    return ndjson(agent.compare_stream(ctx, ws.id, body.doc_a, body.doc_b, body.question))
+    return ndjson(agent.compare_stream(ctx, ws.id, body.doc_a, body.doc_b, body.question), ctx)
 
 
 @r.get("/graph")
@@ -663,15 +705,27 @@ def _own(db, ctx, model, oid):
     return o
 
 
+def _mine(ctx: Ctx, o) -> bool:
+    return o.user_id == ctx.user.id or "admin" in ctx.scopes
+
+
+def _own_eval(db, ctx, model, oid):
+    """Questions, expected answers and per-question results can quote restricted documents: they belong to their author."""
+    o = _own(db, ctx, model, oid)
+    if not _mine(ctx, o):
+        raise HTTPException(403, "Only its author or an admin can do that")
+    return o
+
+
 @r.get("/evals/datasets")
 def datasets(ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
-    return [{"id": d.id, "name": d.name, "workspace_id": d.workspace_id, "n": len(d.items), "created": d.created,
+    return [{"id": d.id, "name": d.name, "workspace_id": d.workspace_id, "n": len(d.items), "created": d.created, "mine": _mine(ctx, d),
              "types": sorted({i.get("qtype", "standard") for i in d.items})} for d in db.query(EvalDataset).filter_by(org_id=ctx.user.org_id).order_by(EvalDataset.id.desc())]
 
 
 @r.post("/evals/datasets")
 def create_dataset(body: DatasetIn, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    d = EvalDataset(org_id=ctx.user.org_id, workspace_id=get_ws(db, ctx, body.workspace_id).id, name=body.name, items=_clean_items(body.items))
+    d = EvalDataset(org_id=ctx.user.org_id, user_id=ctx.user.id, workspace_id=get_ws(db, ctx, body.workspace_id).id, name=body.name, items=_clean_items(body.items))
     db.add(d)
     db.commit()
     return d.dict()
@@ -679,12 +733,13 @@ def create_dataset(body: DatasetIn, ctx: Ctx = Depends(require("write")), db: Se
 
 @r.get("/evals/datasets/{did}")
 def dataset(did: int, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
-    return _own(db, ctx, EvalDataset, did).dict()
+    d = _own(db, ctx, EvalDataset, did)
+    return d.dict() if _mine(ctx, d) else {**d.dict("items"), "items": [], "items_hidden": True}
 
 
 @r.put("/evals/datasets/{did}")
 def update_dataset(did: int, body: DatasetIn, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    d = _own(db, ctx, EvalDataset, did)
+    d = _own_eval(db, ctx, EvalDataset, did)
     d.name, d.items = body.name, _clean_items(body.items)
     db.commit()
     return d.dict()
@@ -692,7 +747,7 @@ def update_dataset(did: int, body: DatasetIn, ctx: Ctx = Depends(require("write"
 
 @r.delete("/evals/datasets/{did}")
 def delete_dataset(did: int, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    d = _own(db, ctx, EvalDataset, did)
+    d = _own_eval(db, ctx, EvalDataset, did)
     db.query(EvalRun).filter_by(dataset_id=d.id).delete()
     db.delete(d)
     db.commit()
@@ -707,10 +762,10 @@ class RunIn(BaseModel):
 
 @r.post("/evals/runs")
 def start_run(body: RunIn, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    d = _own(db, ctx, EvalDataset, body.dataset_id)
+    d = _own_eval(db, ctx, EvalDataset, body.dataset_id)
     if not d.items:
         raise HTTPException(422, "The dataset has no questions")
-    check_query_quota(db, db.get(Org, ctx.user.org_id))
+    check_query_quota(db, db.get(Org, ctx.user.org_id), len(d.items))  # every question is a query and is recorded as one
     if db.query(EvalRun).filter(EvalRun.org_id == ctx.user.org_id, EvalRun.status.in_(["queued", "running"])).count() >= 2:
         raise HTTPException(409, "Two evaluation runs are already in progress. Wait for one to finish.")
     cfg = {k: v for k, v in _overrides(ctx, get_ws(db, ctx, d.workspace_id), body.config).items() if k in DEFAULT_RETRIEVAL or k in ("generate", "judge")}
@@ -739,7 +794,7 @@ def run_detail(rid: int, ctx: Ctx = Depends(require("read")), db: Session = Depe
 
 @r.delete("/evals/runs/{rid}")
 def delete_run(rid: int, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    db.delete(_own(db, ctx, EvalRun, rid))
+    db.delete(_own_eval(db, ctx, EvalRun, rid))
     db.commit()
     return {"ok": True}
 
@@ -813,7 +868,7 @@ def dashboard(workspace_id: int | None = None, ctx: Ctx = Depends(require("read"
     ws, org = get_ws(db, ctx, workspace_id), db.get(Org, ctx.user.org_id)
     docs = [d for d in db.query(Document).filter(Document.workspace_id == ws.id, Document.status != "superseded") if rag.can_read(ctx, d)]
     used = db.query(func.count(Document.id), func.coalesce(func.sum(Document.size), 0)).filter(Document.org_id == org.id, Document.status != "superseded").one()
-    today = db.query(func.count(Trace.id)).filter(Trace.org_id == org.id, Trace.created >= now() - timedelta(days=1), Trace.kind != "eval").scalar()
+    today = db.query(func.count(Trace.id)).filter(Trace.org_id == org.id, Trace.created >= now() - timedelta(days=1)).scalar()  # as the quota counts it
     return {"workspace": ws.name, "documents": len(docs), "by_status": {s: sum(d.status == s for d in docs) for s in ("ready", "processing", "queued", "failed")},
             "chunks": sum(d.n_chunks for d in docs if d.status == "ready"), "pages": sum(d.pages for d in docs),
             "by_type": {e: sum(d.ext == e for d in docs) for e in sorted({d.ext for d in docs})},
@@ -886,8 +941,7 @@ def update_user(uid: int, body: UserPatch, request: Request, ctx: Ctx = Depends(
         raise HTTPException(409, "The organization must keep at least one active admin")
     changes = body.model_dump(exclude_none=True)
     if "password" in changes:
-        _check_password(changes["password"])
-        u.pw_hash, u.token_version = hash_pw(changes.pop("password")), u.token_version + 1
+        _set_password(db, u, changes.pop("password"))
         changes["password_reset"] = True
     for k, v in changes.items():
         if k != "password_reset":

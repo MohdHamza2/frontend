@@ -31,7 +31,7 @@ if PG:
         _c.execute(text("DROP TABLE IF EXISTS alembic_version"))  # so startup runs every migration against the empty database
 if QD:
     from qdrant_client import QdrantClient
-    QdrantClient(url=QD).delete_collection("chunks")
+    QdrantClient(url=QD, timeout=120).delete_collection("chunks")  # a loaded machine can take longer than the 5 s default
 
 CORPUS = build(Path(TMP) / "corpus")
 LLM_CALLS = []

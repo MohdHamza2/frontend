@@ -4,6 +4,15 @@
 # the API's rate limits and audit log rely on (TRUSTED_PROXY_HOPS=1).
 {$SITE_ADDRESS::80} {
 	encode zstd gzip
+	# The API refuses large bodies from their Content-Length; this also stops one sent without that header.
+	@upload path /api/v1/documents/upload-doc
+	@rest not path /api/v1/documents/upload-doc
+	request_body @upload {
+		max_size {$MAX_UPLOAD_BODY:60MB}
+	}
+	request_body @rest {
+		max_size 2MB
+	}
 	@api path /api/v1/* /health
 	handle @api {
 		reverse_proxy backend:8000 {

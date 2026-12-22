@@ -65,6 +65,17 @@ class Parsed:
     pages: int = 0
     warnings: list[str] = field(default_factory=list)
     parser: str = ""
+    ocr_runs: int = 0
+
+
+MAX_OCR = 300  # per document: a scanned book is fine, a file built to keep an indexing worker busy for hours is not
+
+
+def _ocr_left(out: Parsed) -> bool:
+    out.ocr_runs += 1
+    if out.ocr_runs == MAX_OCR + 1:
+        out.warnings.append(f"OCR stopped after {MAX_OCR} pages or images; the remaining ones were not read")
+    return out.ocr_runs <= MAX_OCR
 
 
 def md_table(rows: list[list]) -> str:
@@ -121,7 +132,7 @@ def _pdf(data: bytes, out: Parsed):
             page = pdf[i]
             text = page.get_textpage().get_text_range().replace("\r\n", "\n").strip()
             has_image = any(True for _ in page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE], max_depth=1))
-            if len(text) < 25:  # scanned page: no usable text layer
+            if len(text) < 25 and _ocr_left(out):  # scanned page: no usable text layer
                 try:
                     text = ocr(_png(_render(page, 2)))
                     out.warnings.append(f"page {i + 1}: no text layer, OCR used" if text else f"page {i + 1}: empty (no text, OCR found nothing)")
@@ -286,9 +297,14 @@ def _markdown(data: bytes, out: Parsed):
 
 
 def _image(data: bytes, out: Parsed, page: int = 1, section: str = ""):
+    try:
+        _check_image(data)  # pictures inside slides and documents get the same limit as an uploaded image
+    except ValueError as e:
+        out.warnings.append(f"page {page}: image skipped ({e})")
+        return
     parts = []
     try:
-        text = ocr(data)
+        text = ocr(data) if _ocr_left(out) else ""
         if text:
             parts.append("Text in image:\n" + text)
     except Exception as e:

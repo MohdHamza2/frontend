@@ -74,6 +74,14 @@ def _mean(xs):
     return round(statistics.fmean(xs), 4) if xs else None
 
 
+def fail_interrupted() -> int:
+    """Called at startup: a run whose thread died with the process would otherwise count as in progress forever."""
+    with SessionLocal() as db:
+        n = db.query(EvalRun).filter(EvalRun.status.in_(["queued", "running"])).update({"status": "failed", "error": "Interrupted by a restart, start it again"}, synchronize_session=False)
+        db.commit()
+    return n
+
+
 def run_eval(run_id: int, user_id: int, scopes: set[str], via: str):
     """Runs in a background thread. config: retrieval overrides + {generate: bool, judge: bool}."""
     db = SessionLocal()
@@ -113,7 +121,7 @@ def run_eval(run_id: int, user_id: int, scopes: set[str], via: str):
                 usage[k] = usage.get(k, 0) + tr.usage.get(k, 0)
             rows.append(row)
             run.progress, run.results = (i + 1) / len(ds.items), list(rows)
-            db.commit()
+            tr.save(db, ctx, "eval", ws.id, item["question"], abstained=row["abstained"])  # commits; counts towards the daily query quota
         keys = [f"{m}@{k}" for m in ("recall", "precision", "ndcg") for k in K_VALUES] + ["mrr", "citation_correctness", "citation_precision", "answer_f1",
                                                                                           "faithfulness", "answer_relevance", "correctness"]
         ans = [x for x in rows if x["answerable"]]

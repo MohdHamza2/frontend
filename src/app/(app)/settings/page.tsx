@@ -26,7 +26,7 @@ function Password() {
     try {
       await api("/auth/password", { body: f });
       setF({ current_password: "", new_password: "" });
-      setNote({ ok: true, text: "Password changed. Your other sessions were signed out." });
+      setNote({ ok: true, text: "Password changed. Your other sessions were signed out and your API keys were revoked." });
     } catch (e) { setNote({ ok: false, text: (e as Error).message }); }
   };
   return (

@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from . import providers, rag
 from .db import ChatSession, Document, Message, SessionLocal, Workspace, now
 from .ingest import tables_path
-from .security import Ctx
+from .security import Ctx, looks_like_injection
 
 # ---------------------------------------------------------------- tools (allowlisted, side-effect free)
 _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
@@ -246,6 +246,8 @@ def _agent(db, ctx, ws, tr, query, history, cfg, doc_ids, session):
                 if did not in docs:  # permission check: the model cannot reach documents the caller cannot read
                     raise PermissionError("unknown or inaccessible doc_id")
                 obs = json.dumps(sql_query(did, str(act.get("query", ""))), default=str)[:3000]
+                if looks_like_injection(obs):  # table cells are document text too
+                    obs = "result withheld: it contains text that reads like instructions"
             elif tool == "calculator":
                 obs = str(calculator(str(act.get("expression", ""))))
             else:

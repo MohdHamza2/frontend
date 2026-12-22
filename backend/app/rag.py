@@ -195,6 +195,11 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
         if cfg["dynamic_k"]:  # keep only evidence that clears the absolute floor and is not far below the best hit
             floor = max(cfg["min_score"], cands[0]["rerank"] * 0.05)
             cands = [c for c in cands if c["rerank"] >= floor]
+    # parents and their quarantine state in two queries, not two per result
+    pids = {c["parent_id"] for c in cands if c["parent_id"]} if cfg["parent_child"] else set()
+    parents = {p.id: p for p in db.query(Chunk).filter(Chunk.id.in_(pids))} if pids else {}
+    # a quarantined passage must not come back in through the parent section of a clean sibling
+    tainted = {r[0] for r in db.query(Chunk.parent_id).filter(Chunk.parent_id.in_(pids), Chunk.suspicious.is_(True))} if pids and cfg["exclude_suspicious"] else set()
     final, parents_seen = [], set()
     for c in cands:
         if len(final) >= cfg["top_k"]:
@@ -204,10 +209,8 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
             if c["parent_id"] in parents_seen:
                 continue
             parents_seen.add(c["parent_id"])
-            parent = db.get(Chunk, c["parent_id"])
-            # a quarantined passage must not come back in through the parent section of a clean sibling
-            tainted = cfg["exclude_suspicious"] and db.query(Chunk.id).filter_by(parent_id=c["parent_id"], suspicious=True).first()
-            c["context"] = parent.text if parent and not tainted else c["text"]
+            parent = parents.get(c["parent_id"])
+            c["context"] = parent.text if parent and c["parent_id"] not in tainted else c["text"]
         final.append(c)
     out["results"] = final
     return out
