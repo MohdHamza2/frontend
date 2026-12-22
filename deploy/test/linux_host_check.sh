@@ -33,7 +33,7 @@ $COMPOSE up -d --build --wait --wait-timeout 2400 > /tmp/up.log 2>&1 || { tail -
 echo "ok: built and healthy from nothing in $(( $(date +%s) - T0 )) s"
 $COMPOSE ps --format '    {{.Service}}: {{.Status}}'
 echo "ok: migrations at $($COMPOSE exec -T db psql -U rag -d rag -At -c 'SELECT version_num FROM alembic_version')"
-KEEP_DOC=1 sh deploy/test/smoke.sh | tee /tmp/smoke.log
+KEEP_DOC=1 sh deploy/test/smoke.sh | tee /srv/smoke.log
 
 echo "--- the API process is killed (not stopped): the restart policy must bring it back"
 kill -9 "$(docker inspect -f '{{.State.Pid}}' "$($COMPOSE ps -q backend)")"
@@ -48,7 +48,8 @@ docker restart "$H" >/dev/null
 engine
 docker exec -i "$H" sh -eu <<'INNER'
 cd /srv/rag; . /srv/env.sh
-EXPECT_DOC="$(sed -n 's/^kept: //p' /tmp/smoke.log)" sh deploy/test/smoke.sh
+DOC="$(sed -n 's/^kept: //p' /srv/smoke.log)"; [ -n "$DOC" ] || { echo "CHECK FAILED: the name of the document uploaded before the reboot was lost"; exit 1; }
+EXPECT_DOC="$DOC" sh deploy/test/smoke.sh
 $COMPOSE ps --format '    {{.Service}}: {{.Status}}'
 echo "--- a worker is killed while indexing"
 i=0; until [ "$($COMPOSE ps worker --format '{{.Health}}' | grep -c '^healthy$')" -eq 2 ]; do i=$((i + 1)); [ "$i" -gt 90 ] && { echo "CHECK FAILED: two healthy workers expected"; $COMPOSE ps; exit 1; }; sleep 2; done

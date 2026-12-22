@@ -95,15 +95,21 @@ async def admission(request: Request, call_next):
         done()
         raise
 
-    async def body(chunks):  # an answer is streamed after the handler returns: the place is held until the stream ends
-        try:
-            async for chunk in chunks:
-                yield chunk
-        finally:
-            done()
+    return _Held(response, done)
 
-    response.body_iterator = body(response.body_iterator)
-    return response
+
+class _Held:
+    """The response of an admitted request. An answer is streamed after the handler returns, so the place is held until
+    sending ends, and given back however it ends: finished, failed before the first byte, or cancelled."""
+
+    def __init__(self, response, done):
+        self.response, self.done = response, done
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await self.response(scope, receive, send)
+        finally:
+            self.done()
 
 
 @app.middleware("http")

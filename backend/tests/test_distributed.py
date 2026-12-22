@@ -389,3 +389,40 @@ def test_the_method_label_of_request_metrics_is_a_fixed_set(client):
     client.request("PROPFIND", "/health")
     text = telemetry.generate_latest().decode()
     assert 'method="OTHER"' in text and "PROPFIND" not in text
+
+
+def test_a_place_is_given_back_when_the_response_cannot_be_sent(monkeypatch):
+    """Found by review of the pull request: the place was released when the response body finished streaming, so a
+    response whose headers could not be sent (or whose task was cancelled first) kept its place until a restart."""
+    import asyncio
+
+    from starlette.responses import StreamingResponse
+
+    from app import main
+    monkeypatch.setattr(main, "_busy", 0)
+
+    class Search:
+        method = "POST"
+
+        class url:
+            path = "/api/v1/search/explore"
+
+        async def body(self):
+            return b"{}"
+
+    async def handler(_):
+        async def chunks():
+            yield b"x"
+        return StreamingResponse(chunks())
+
+    async def gone(message):
+        raise RuntimeError("the client went away")
+
+    async def run():
+        response = await main.admission(Search(), handler)
+        assert main._busy == 1  # held while the response is being sent
+        with pytest.raises(RuntimeError):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, None, gone)
+
+    asyncio.run(run())
+    assert main._busy == 0
