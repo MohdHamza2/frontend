@@ -287,7 +287,8 @@ def test_versioning_reindex_and_complete_deletion(admin):
 
 def test_graph_build_and_graph_retrieval(admin):
     doc = next(d for d in admin.get("/documents").json() if d["filename"] == "product_spec_AR7.docx")
-    assert admin.wait(admin.post(f"/documents/{doc['id']}/graph").json()["task_id"])["status"] == "SUCCESS"
+    done = admin.wait(admin.post(f"/documents/{doc['id']}/graph").json()["task_id"])
+    assert done["status"] == "SUCCESS" and "relations from" in done["result"]["message"]
     g = admin.get("/graph").json()
     assert {"AR-7", "Helix C2"} <= {n["id"] for n in g["nodes"]} and g["edges"][0]["relation"] == "is driven by"
     out = top(admin, "Tell me about Helix C2", graph=True)

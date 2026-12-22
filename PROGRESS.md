@@ -12,7 +12,7 @@ Last updated 2026-12-22. Branch `feat/knowledge-platform` (local only, not pushe
 | 4 | Hybrid retrieval and reranking | Done |
 | 5 | Security and tenancy | Done, with the gaps listed below |
 | 6 | Evaluation and observability | Done without Ragas and OpenTelemetry (see below) |
-| 7 | Multimodal and GraphRAG | OCR and page evidence done and measured; vision captions and graph written, graph tested with a stubbed model only |
+| 7 | Multimodal and GraphRAG | OCR and page evidence done and measured; vision captions written but never run; graph extraction run once with a real model, not benchmarked |
 | 8 | Agentic workflows | Done; run live against `qwen3:8b` |
 | 9 | UI and hardening | 13 pages done; container stack built and smoke-tested |
 
@@ -32,7 +32,7 @@ A second pass exercised the remaining actions in the browser: create an API key 
 
 That pass found one defect, now fixed with a test: document comparison with no focus text reported "Confidence 0%" on a correct answer, because confidence was scaled by how well the documents matched a generic placeholder query. Comparison confidence now reflects citation support only.
 
-Still not exercised in the browser: URL import, building a knowledge graph, changing a document's permissions, deactivating a user, revoking a key. Their endpoints are covered by API tests.
+A third pass, against the Docker stack, exercised the rest in the browser: URL import, knowledge-graph extraction, changing a document's permissions (stored ACL changed to the owner only), deactivating a user (their sign-in then returns 401) and revoking an API key (the key went from 200 to 401).
 
 The Docker run found two defects, both fixed with tests: a startup race in which two first callers both tried to create the Qdrant collection (a 409 from a server), and a Qdrant server image nine minor versions behind the client. It also showed that the original backend's Word export of a conversation had no equivalent; `GET /chat/export/{id}` and an export link in the chat sidebar restore it.
 
@@ -81,7 +81,7 @@ Changes made on benchmark evidence:
 - PostgreSQL: supported by configuration, never run. The Docker stack still uses SQLite in a volume.
 - A Qdrant server has only been run with the 28-chunk sample corpus, so tenant-index performance is unmeasured.
 - Vision-model captions (`VISION_MODEL`): code path exists, never run.
-- GraphRAG: tested with a stubbed model, not with a real one, and not benchmarked. Extraction is capped at 80 chunks per document.
+- GraphRAG: run once with `qwen3:8b` (19 relations from the 4-chunk product specification) and otherwise tested with a stubbed model; not benchmarked. Extraction is capped at 80 chunks per document.
 - Behaviour at scale: nothing larger than a few dozen chunks has been indexed. Analytics aggregates in Python and will need SQL roll-ups past roughly 100k traces.
 
 **By design, for now**

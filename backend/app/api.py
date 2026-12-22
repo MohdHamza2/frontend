@@ -292,7 +292,9 @@ def task_status(task_id: str, ctx: Ctx = Depends(require("read")), db: Session =
         raise HTTPException(404, "Task not found")
     doc = get_doc(db, ctx, job.doc_id)
     status = {"done": "SUCCESS", "failed": "FAILURE"}.get(job.status, "PROGRESS")
-    return {"status": status, "error": job.error, "result": {"message": f"Indexed {doc.filename}: {doc.n_chunks} chunks"} if status == "SUCCESS" else None,
+    done = f"Extracted {(doc.meta.get('graph') or {}).get('triples', 0)} relations from {doc.filename}" if job.kind == "graph" \
+        else f"Indexed {doc.filename}: {doc.n_chunks} chunks"
+    return {"status": status, "error": job.error, "result": {"message": done} if status == "SUCCESS" else None,
             "details": {"status": job.stage, "progress": round(job.progress, 3), "attempts": job.attempts}, "document_id": doc.id}
 
 
