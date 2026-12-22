@@ -1,0 +1,157 @@
+"use client";
+import { AlertTriangle, CheckCircle2, ExternalLink, FileText, ShieldQuestion, ThumbsDown, ThumbsUp, Wrench } from "lucide-react";
+import Link from "next/link";
+import React, { useCallback, useRef, useState } from "react";
+import { api, J, stream } from "@/lib/api";
+import { Badge, cx } from "./ui";
+
+export type Turn = { role: "user" | "assistant"; content: string; meta?: J; status?: string; plan?: string[]; tools?: J[]; error?: string };
+
+/** Drives one streamed request (chat / research / agent / compare) and folds its NDJSON events into a Turn. */
+export function useStream() {
+  const [busy, setBusy] = useState(false);
+  const abort = useRef<AbortController | null>(null);
+  const run = useCallback(async (path: string, body: J, update: (fn: (t: Turn) => Turn) => void, onSession?: (id: string) => void) => {
+    setBusy(true);
+    abort.current = new AbortController();
+    try {
+      await stream(path, body, (e) => {
+        if (e.type === "session") onSession?.(e.session_id);
+        else if (e.type === "status") update((t) => ({ ...t, status: e.stage }));
+        else if (e.type === "plan") update((t) => ({ ...t, plan: e.questions }));
+        else if (e.type === "tool") update((t) => ({ ...t, tools: [...(t.tools || []), e] }));
+        else if (e.type === "sources") update((t) => ({ ...t, meta: { ...t.meta, sources: e.sources, query: e.query, query_class: e.query_class } }));
+        else if (e.type === "content") update((t) => ({ ...t, content: t.content + e.content }));
+        else if (e.type === "final") update((t) => ({ ...t, status: undefined, meta: { ...t.meta, ...e } }));
+        else if (e.type === "error") update((t) => ({ ...t, status: undefined, error: e.content }));
+      }, abort.current.signal);
+    } catch (err) {
+      if ((err as Error).name !== "AbortError") update((t) => ({ ...t, status: undefined, error: (err as Error).message }));
+    } finally {
+      update((t) => ({ ...t, status: undefined }));
+      setBusy(false);
+    }
+  }, []);
+  return { busy, run, stop: () => abort.current?.abort() };
+}
+
+/** Minimal Markdown (headings, bullets, bold, code) with [n] citations rendered as buttons. */
+function Rich({ text, onCite, max }: { text: string; onCite: (n: number) => void; max: number }) {
+  const inline = (s: string, key: number) =>
+    s.split(/(\[\d+\]|\*\*[^*]+\*\*|`[^`]+`)/g).map((part, i) => {
+      const c = part.match(/^\[(\d+)\]$/);
+      if (c && Number(c[1]) >= 1 && Number(c[1]) <= max)
+        return <button key={`${key}-${i}`} onClick={() => onCite(Number(c[1]))} title={`Show source ${c[1]}`}
+          className="inline-flex items-center justify-center min-w-5 h-5 px-1 mx-0.5 rounded bg-indigo-500/15 text-indigo-300 text-[11px] font-semibold align-baseline hover:bg-indigo-500/30">{c[1]}</button>;
+      if (part.startsWith("**")) return <strong key={`${key}-${i}`} className="text-neutral-100">{part.slice(2, -2)}</strong>;
+      if (part.startsWith("`")) return <code key={`${key}-${i}`} className="px-1 rounded bg-neutral-800 text-[13px]">{part.slice(1, -1)}</code>;
+      return <React.Fragment key={`${key}-${i}`}>{part}</React.Fragment>;
+    });
+  return (
+    <div className="space-y-2 leading-relaxed">
+      {text.split("\n").map((line, i) => {
+        const h = line.match(/^(#{1,4})\s+(.*)/);
+        if (h) return <h3 key={i} className="text-sm font-semibold text-neutral-100 pt-2">{inline(h[2], i)}</h3>;
+        const b = line.match(/^\s*[-*]\s+(.*)/);
+        if (b) return <div key={i} className="flex gap-2 pl-1"><span className="text-neutral-600">•</span><span>{inline(b[1], i)}</span></div>;
+        return line.trim() ? <p key={i}>{inline(line, i)}</p> : null;
+      })}
+    </div>
+  );
+}
+
+function SourceCard({ s, open, onToggle }: { s: J; open: boolean; onToggle: () => void }) {
+  const hasImage = /\.(pdf|png|jpe?g|webp)$/i.test(s.filename) && s.page > 0;
+  return (
+    <div id={`src-${s.n}`} className={cx("rounded-lg border text-xs transition-colors", open ? "border-indigo-500/50 bg-indigo-500/5" : "border-neutral-800 bg-neutral-950/50")}>
+      <button onClick={onToggle} className="w-full flex items-center gap-2 px-3 py-2 text-left" aria-expanded={open}>
+        <span className="w-5 h-5 rounded bg-indigo-500/15 text-indigo-300 font-semibold grid place-items-center shrink-0">{s.n}</span>
+        <FileText className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+        <span className="truncate text-neutral-200">{s.filename}</span>
+        {s.page > 0 && <span className="text-neutral-500 shrink-0">p.{s.page}</span>}
+        {s.kind !== "text" && <Badge>{s.kind}</Badge>}
+        {typeof s.score === "number" && <span className="ml-auto tabular-nums text-neutral-500 shrink-0">{s.score.toFixed(3)}</span>}
+      </button>
+      {open && (
+        <div className="px-3 pb-3 space-y-2">
+          {s.section && <div className="text-neutral-500">Section: {s.section}</div>}
+          <pre className="whitespace-pre-wrap font-sans text-neutral-300 bg-neutral-950 border border-neutral-800 rounded p-2 max-h-56 overflow-y-auto custom-scrollbar">{s.text}</pre>
+          {hasImage && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={`/api/v1/documents/${s.doc_id}/pages/${s.page}`} alt={`${s.filename} page ${s.page}`} loading="lazy" className="w-full rounded border border-neutral-800 bg-white" />
+          )}
+          <Link href={`/documents/${s.doc_id}${s.page ? `?page=${s.page}` : ""}`} className="inline-flex items-center gap-1 text-indigo-400 hover:underline">
+            Open in document inspector <ExternalLink className="w-3 h-3" />
+          </Link>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function Answer({ turn }: { turn: Turn }) {
+  const [open, setOpen] = useState<number | null>(null);
+  const [rating, setRating] = useState(0);
+  const m = turn.meta || {};
+  const sources: J[] = m.sources || [];
+  const ver = m.verification;
+  const cite = (n: number) => {
+    setOpen(n);
+    setTimeout(() => document.getElementById(`src-${n}`)?.scrollIntoView({ behavior: "smooth", block: "nearest" }), 30);
+  };
+  const rate = async (r: number) => {
+    setRating(r);
+    await api("/chat/feedback", { body: { trace_id: m.trace_id, rating: r } }).catch(() => setRating(0));
+  };
+  return (
+    <div className="space-y-3 text-[14.5px] text-neutral-300">
+      {turn.plan && (
+        <div className="text-xs bg-neutral-950/60 border border-neutral-800 rounded-lg p-3">
+          <div className="text-neutral-500 mb-1">Research plan</div>
+          <ol className="list-decimal pl-4 space-y-0.5 text-neutral-300">{turn.plan.map((q) => <li key={q}>{q}</li>)}</ol>
+        </div>
+      )}
+      {turn.tools?.map((t, i) => (
+        <div key={i} className="text-xs bg-neutral-950/60 border border-neutral-800 rounded-lg p-3 font-mono">
+          <div className="flex items-center gap-2 text-amber-400 font-sans"><Wrench className="w-3.5 h-3.5" />Tool: {t.tool}</div>
+          <div className="text-neutral-400 mt-1 break-all">{JSON.stringify(t.input)}</div>
+          <div className="text-neutral-500 mt-1 whitespace-pre-wrap break-all max-h-32 overflow-y-auto custom-scrollbar">{t.output}</div>
+        </div>
+      ))}
+      {turn.content && <Rich text={turn.content} onCite={cite} max={sources.length} />}
+      {turn.status && <div className="flex items-center gap-2 text-xs text-neutral-500"><span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse" />{turn.status}...</div>}
+      {turn.error && <div role="alert" className="text-sm text-red-300 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">{turn.error}</div>}
+
+      {m.trace_id && (
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          {m.abstained ? <Badge tone="amber"><ShieldQuestion className="w-3 h-3" />Abstained: insufficient evidence</Badge>
+            : <Badge tone={m.confidence >= 0.6 ? "green" : m.confidence >= 0.3 ? "amber" : "red"}>Confidence {(m.confidence * 100).toFixed(0)}%</Badge>}
+          {ver?.citation_correctness != null && (
+            <Badge tone={ver.citation_correctness === 1 ? "green" : "amber"}>
+              {ver.citation_correctness === 1 ? <CheckCircle2 className="w-3 h-3" /> : <AlertTriangle className="w-3 h-3" />}
+              {Math.round(ver.citation_correctness * ver.cited_sentences)}/{ver.cited_sentences} cited claims verified
+            </Badge>
+          )}
+          {!m.abstained && ver?.uncited?.length > 0 && <Badge tone="amber">{ver.uncited.length} uncited claim{ver.uncited.length > 1 ? "s" : ""}</Badge>}
+          <Link href={`/traces?id=${m.trace_id}`} className="text-[11px] text-neutral-500 hover:text-indigo-400">trace</Link>
+          <span className="ml-auto flex gap-1">
+            <button aria-label="Helpful" onClick={() => rate(1)} className={cx("p-1.5 rounded hover:bg-neutral-800", rating === 1 ? "text-emerald-400" : "text-neutral-500")}><ThumbsUp className="w-3.5 h-3.5" /></button>
+            <button aria-label="Not helpful" onClick={() => rate(-1)} className={cx("p-1.5 rounded hover:bg-neutral-800", rating === -1 ? "text-red-400" : "text-neutral-500")}><ThumbsDown className="w-3.5 h-3.5" /></button>
+          </span>
+        </div>
+      )}
+      {ver?.unsupported?.length > 0 && (
+        <div className="text-xs bg-amber-500/5 border border-amber-500/20 rounded-lg p-3 text-amber-200/90">
+          <div className="font-medium mb-1">Claims not found in their cited source:</div>
+          <ul className="list-disc pl-4 space-y-0.5">{ver.unsupported.map((u: string) => <li key={u}>{u}</li>)}</ul>
+        </div>
+      )}
+      {sources.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="text-[11px] uppercase tracking-wider text-neutral-500">Sources ({sources.length})</div>
+          {sources.map((s) => <SourceCard key={s.n} s={s} open={open === s.n} onToggle={() => setOpen(open === s.n ? null : s.n)} />)}
+        </div>
+      )}
+    </div>
+  );
+}
