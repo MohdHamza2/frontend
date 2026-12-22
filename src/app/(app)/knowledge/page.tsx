@@ -68,7 +68,7 @@ export default function Knowledge() {
               <Button busy={busy} onClick={() => fileRef.current?.click()} className="w-full"><Upload className="w-4 h-4" />Upload files</Button>
             </div>
           </div>
-          <form className="flex gap-2 mt-4" onSubmit={(e) => { e.preventDefault(); act(() => api("/documents/import-url", { body: { url, workspace_id: ws.id, visibility: opts.visibility === "department" ? "org" : opts.visibility } }), "Importing"); setUrl(""); }}>
+          <form className="flex gap-2 mt-4" onSubmit={(e) => { e.preventDefault(); act(() => api("/documents/import-url", { body: { url, workspace_id: ws.id, visibility: opts.visibility, department: opts.department } }), "Importing"); setUrl(""); }}>
             <Input type="url" required placeholder="Or import a public web page or PDF by URL: https://..." value={url} onChange={(e) => setUrl(e.target.value)} />
             <Button variant="ghost" type="submit"><Globe className="w-4 h-4" />Import</Button>
           </form>

@@ -123,8 +123,8 @@ def answer_stream(user_id_ctx: Ctx, ws_id: int, query: str, session_id: str | No
         ws = db.get(Workspace, ws_id)
         cfg = rag.ws_config(ws, overrides)
         session = db.get(ChatSession, session_id) if session_id else None
-        if session and (session.user_id != ctx.user.id or session.org_id != ctx.user.org_id):
-            session = None
+        if session and (session.user_id != ctx.user.id or session.org_id != ctx.user.org_id or session.workspace_id != ws.id):
+            session = None  # not this user's, or from another workspace: start a new conversation, never mix histories
         history = _history(db, session.id) if session else []
         if not session:
             session = ChatSession(org_id=ctx.user.org_id, user_id=ctx.user.id, workspace_id=ws.id, title=query[:70], mode=mode)
@@ -205,7 +205,7 @@ def _research(db, ctx, ws, tr, query, history, cfg, doc_ids, session):
 
 def _agent(db, ctx, ws, tr, query, history, cfg, doc_ids, session):
     model, sources, steps = cfg.get("llm_model") or "", [], []
-    docs = {d.id: d for d in rag.readable_docs(db, ctx, ws.id)}
+    docs = {d.id: d for d in rag.readable_docs(db, ctx, ws.id) if not doc_ids or d.id in doc_ids}
     msgs = [{"role": "system", "content": AGENT_SYSTEM}, *history[-4:], {"role": "user", "content": query}]
     answer = ""
     for step in range(6):

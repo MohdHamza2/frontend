@@ -70,7 +70,8 @@ class Ctx:
         u = self.user
         if u.role == "admin" and self.via != "api_key":
             return None
-        return ["org", f"dept:{u.department}", f"user:{u.id}", f"role:{u.role}"]
+        dept = (u.department or "").strip().lower()  # a blank department is no principal at all, not a shared "dept:"
+        return ["org", f"user:{u.id}", f"role:{u.role}"] + ([f"dept:{dept}"] if dept else [])
 
 
 def current(request: Request, db: Session = Depends(get_db)) -> Ctx:

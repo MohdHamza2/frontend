@@ -193,7 +193,10 @@ def _acl(ctx: Ctx, visibility: str, department: str) -> list[str]:
     if visibility == "private":
         return [me_]
     if visibility == "department":
-        return [f"dept:{(department or ctx.user.department).strip().lower()}", me_]
+        dept = (department or ctx.user.department or "").strip().lower()
+        if not dept:  # "dept:" would match every user who has no department
+            raise HTTPException(422, "Choose a department for department-only documents")
+        return [f"dept:{dept}", me_]
     if visibility == "org":
         return ["org"]
     raise HTTPException(422, "visibility must be org, department or private")
@@ -243,46 +246,61 @@ async def upload(request: Request, file: UploadFile = File(...), workspace_id: i
 
 
 class UrlIn(BaseModel):
-    url: str
+    url: str = Field(max_length=2000)
     workspace_id: int | None = None
     visibility: str = "org"
+    department: str = ""
 
 
-def _assert_public(url: str) -> str:
-    """SSRF guard for the URL connector: http(s) only, and the host must not resolve to a private address."""
+def _public_addr(url: str) -> str:
+    """SSRF guard for the URL connector: http(s) only, and every address the host resolves to must be public.
+    Returns the address to connect to, so the fetch cannot be re-resolved to somewhere else (DNS rebinding)."""
     u = urlparse(url)
     if u.scheme not in ("http", "https") or not u.hostname:
         raise HTTPException(422, "Only http(s) URLs are supported")
     try:
-        addrs = {a[4][0] for a in socket.getaddrinfo(u.hostname, u.port or (443 if u.scheme == "https" else 80))}
-    except socket.gaierror:
+        addrs = {a[4][0].split("%")[0] for a in socket.getaddrinfo(u.hostname, u.port or (443 if u.scheme == "https" else 80), type=socket.SOCK_STREAM)}
+    except (socket.gaierror, UnicodeError, ValueError):
         raise HTTPException(422, "Could not resolve that host")
-    for a in addrs:
-        ip = ipaddress.ip_address(a)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-            raise HTTPException(422, "That URL points to a private or internal address")
-    return u.hostname
+    # is_global is False for private, loopback, link-local, CGNAT (100.64/10), reserved, multicast and IPv4-mapped addresses
+    if not addrs or not all(ipaddress.ip_address(a).is_global for a in addrs):
+        raise HTTPException(422, "That URL points to a private or internal address")
+    return sorted(addrs, key=lambda a: ":" in a)[0]  # prefer IPv4
+
+
+def fetch_public(url: str, limit: int) -> tuple[bytes, str, str]:
+    """GET a public URL -> (body, content-type, final URL). The connection goes to the address that passed the guard;
+    the hostname is only sent as Host header and TLS server name. Redirects are followed by hand so each hop is checked."""
+    try:
+        with httpx.Client(timeout=20, follow_redirects=False, trust_env=False) as http:
+            for _ in range(4):
+                u = httpx.URL(url)
+                pinned = u.copy_with(host=_public_addr(url))
+                with http.stream("GET", pinned, extensions={"sni_hostname": u.host}, headers={"Host": u.netloc.decode(), "User-Agent": "rag-platform-importer"}) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                        url = str(u.join(resp.headers["location"]))
+                        continue
+                    if resp.status_code != 200:
+                        raise HTTPException(422, f"The URL returned HTTP {resp.status_code}")
+                    data = b""
+                    for part in resp.iter_bytes():
+                        data += part
+                        if len(data) > limit:
+                            raise HTTPException(413, "Page is too large")
+                    return data, resp.headers.get("content-type", ""), url
+        raise HTTPException(422, "Too many redirects")
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        raise HTTPException(422, f"Could not fetch the URL: {type(e).__name__}")
 
 
 @r.post("/documents/import-url")
 def import_url(body: UrlIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    host = _assert_public(body.url)
-    try:  # redirects are not followed, so a public URL cannot bounce us to an internal one
-        with httpx.stream("GET", body.url, timeout=20, follow_redirects=False, headers={"User-Agent": "rag-platform-importer"}) as resp:
-            if resp.status_code != 200:
-                raise HTTPException(422, f"The URL returned HTTP {resp.status_code}")
-            data = b""
-            for part in resp.iter_bytes():
-                data += part
-                if len(data) > settings.max_upload_mb * 1024 * 1024:
-                    raise HTTPException(413, "Page is too large")
-            ctype = resp.headers.get("content-type", "")
-    except httpx.HTTPError as e:
-        raise HTTPException(422, f"Could not fetch the URL: {e}")
+    ws, acl = get_ws(db, ctx, body.workspace_id), _acl(ctx, body.visibility, body.department)  # validate before any network call
+    data, ctype, final = fetch_public(body.url, settings.max_upload_mb * 1024 * 1024)
+    u = urlparse(final)
     ext = "pdf" if "pdf" in ctype else "html"
-    name = re.sub(r"[^\w.\-]+", "_", (host + urlparse(body.url).path).strip("/"))[:150]
-    return _create_document(db, ctx, get_ws(db, ctx, body.workspace_id), name if name.endswith("." + ext) else f"{name}.{ext}", data,
-                            _acl(ctx, body.visibility, ""), {}, request)
+    name = re.sub(r"[^\w.\-]+", "_", (u.hostname + u.path).strip("/"))[:150]
+    return _create_document(db, ctx, ws, name if name.endswith("." + ext) else f"{name}.{ext}", data, acl, {}, request)
 
 
 @r.get("/documents/task/{task_id}")
@@ -368,6 +386,12 @@ class ReindexIn(BaseModel):
     parent_child: bool | None = None
 
 
+def _owner_or_admin(ctx: Ctx, docs: list[Document], what: str):
+    """Editors may change only what they uploaded. Uses the credential's scopes, so an admin's write-only API key is not an admin."""
+    if "admin" not in ctx.scopes and any(d.uploaded_by != ctx.user.id for d in docs):
+        raise HTTPException(403, f"Only the uploader or an admin can {what} this document")
+
+
 def _start_job(db: Session, doc: Document, kind: str) -> Job:
     if db.query(Job).filter(Job.doc_id == doc.id, Job.status.in_(["queued", "running"])).first():
         raise HTTPException(409, "A job is already running for this document")
@@ -381,6 +405,7 @@ def _start_job(db: Session, doc: Document, kind: str) -> Job:
 @r.post("/documents/{doc_id}/reindex")
 def reindex(doc_id: int, body: ReindexIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     d = get_doc(db, ctx, doc_id)
+    _owner_or_admin(ctx, [d], "re-index")
     if d.status == "superseded":
         raise HTTPException(409, "This version was superseded by a newer upload")
     d.meta = {**d.meta, "chunking": {**(d.meta.get("chunking") or {}), **_clean_settings(body.model_dump(exclude_none=True))}}
@@ -392,6 +417,7 @@ def reindex(doc_id: int, body: ReindexIn, request: Request, ctx: Ctx = Depends(r
 @r.post("/documents/{doc_id}/graph")
 def build_graph(doc_id: int, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     d = get_doc(db, ctx, doc_id)
+    _owner_or_admin(ctx, [d], "build a graph for")
     if d.status != "ready":
         raise HTTPException(409, "Document is not indexed yet")
     job = _start_job(db, d, "graph")
@@ -407,8 +433,7 @@ class AclIn(BaseModel):
 @r.patch("/documents/{doc_id}")
 def set_permissions(doc_id: int, body: AclIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     d = get_doc(db, ctx, doc_id)
-    if ctx.user.role != "admin" and d.uploaded_by != ctx.user.id:
-        raise HTTPException(403, "Only the uploader or an admin can change permissions")
+    _owner_or_admin(ctx, [d], "change permissions on")
     d.acl = _acl(ctx, body.visibility, body.department)
     db.commit()
     with vectorstore._lock:  # keep the retrieval-time filter in sync with the database
@@ -428,8 +453,7 @@ def delete_document(ref: str, request: Request, ctx: Ctx = Depends(require("writ
     docs = [d for d in docs if rag.can_read(ctx, d)]
     if not docs:
         raise HTTPException(404, "Document not found")
-    if ctx.user.role != "admin" and any(d.uploaded_by != ctx.user.id for d in docs):
-        raise HTTPException(403, "Only the uploader or an admin can delete this document")
+    _owner_or_admin(ctx, docs, "delete")
     name = docs[0].filename
     for d in docs:
         ingest.purge_document(db, d)
@@ -542,6 +566,7 @@ class ExploreIn(BaseModel):
 @r.post("/search/explore")
 def explore(body: ExploreIn, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
     ws, tr = get_ws(db, ctx, body.workspace_id), rag.Tracer()
+    check_query_quota(db, db.get(Org, ctx.user.org_id))
     cfg = rag.ws_config(ws, body.config)
     out = rag.retrieve(db, ctx, ws, body.query, cfg, tr, _readable_ids(db, ctx, ws, body.doc_ids), explore=True)
     trim = lambda xs: [{k: v for k, v in x.items() if k not in ("context", "parent_id")} for x in xs]  # noqa: E731

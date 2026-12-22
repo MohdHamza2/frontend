@@ -65,7 +65,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
           </button>
         </div>
       </aside>
-      <main className="flex-1 overflow-y-auto custom-scrollbar">{children}</main>
+      {/* keyed by workspace: switching it remounts the page, so no selection or conversation carries across */}
+      <main key={ws.id} className="flex-1 overflow-y-auto custom-scrollbar">{children}</main>
     </div>
   );
 }
