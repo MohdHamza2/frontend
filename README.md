@@ -41,6 +41,7 @@ npm run dev
 ```
 
 **3.** Open http://localhost:3000, choose *Create an organization*, upload a file in *Knowledge base*, then ask about it in *Chat*.
+The first sign-up creates the organization and its admin. After that sign-up is closed and the admin adds people in *Administration* (set `ALLOW_REGISTRATION=true` to let anyone create further organizations).
 
 Sample documents for a first try are in `backend/benchmarks/corpus/`.
 
@@ -58,6 +59,9 @@ All settings are environment variables (or `backend/.env`); `backend/.env.exampl
 | `JWT_SECRET` | generated | Set explicitly when running more than one instance |
 | `STORAGE_ENCRYPTION_KEY` | off | Encrypt stored originals |
 | `COOKIE_SECURE` | `false` | Set `true` behind HTTPS |
+| `ALLOW_REGISTRATION` | `false` | Let anyone create further organizations. While on, organization admins cannot change their own quotas |
+| `TRUSTED_PROXY_HOPS` | `0` | Reverse proxies in front of the API that overwrite `X-Forwarded-For` (compose sets 1). Leave 0 for direct connections |
+| `INGEST_WORKERS` | `2` | Parallel indexing jobs |
 
 Retrieval behaviour (mode, top-K, reranking, chunking, query transforms) is set per workspace in *Models & retrieval*.
 
@@ -72,40 +76,54 @@ curl -N http://localhost:8000/api/v1/chat/ask -H "X-API-Key: rk_..." -H "Content
 
 `/chat/ask` and `/compare` stream newline-delimited JSON events: `session`, `status`, `plan`, `tool`, `sources`, `content`, `final`, `error`.
 
-## Tests and benchmark
+## Tests and benchmarks
 
 ```bash
 cd backend
-.venv/Scripts/python -m pytest tests                       # 44 tests; real parsing, embeddings and vector store, model calls stubbed
-.venv/Scripts/python benchmarks/run_benchmark.py           # retrieval benchmark against a running backend
-.venv/Scripts/python benchmarks/run_benchmark.py --generate  # plus answers from the configured model
+.venv/Scripts/python -m pytest tests     # real parsing, embeddings and vector store; only the language model is stubbed
 ```
+
+The same suite runs against PostgreSQL and a Qdrant server. Both are wiped first, so the suite refuses anything that is not on localhost:
+
+```bash
+TEST_DATABASE_URL=postgresql+psycopg://user:pass@127.0.0.1:5432/ragtest TEST_QDRANT_URL=http://127.0.0.1:6333 .venv/Scripts/python -m pytest tests
+```
+
+Frontend checks, and browser tests against a running instance (an admin account is needed; everything the tests create is removed again):
 
 ```bash
 npm run lint && npm run build
+E2E_BASE_URL=http://localhost:3000 E2E_EMAIL=admin@example.com E2E_PASSWORD=... npm run e2e   # E2E_CHANNEL=msedge uses an installed browser
 ```
 
-Results of the last benchmark run are in `backend/benchmarks/RESULTS.md`. The same question set can be imported in *Evaluation studio* (`backend/benchmarks/benchmark.json`).
+Retrieval benchmarks run against a fresh instance, because sign-up is closed once an organization exists:
+
+```bash
+DATA_DIR=/tmp/bench RATE_LIMIT_PER_MIN=100000 .venv/Scripts/python -m uvicorn app.main:app --port 8010 &
+.venv/Scripts/python benchmarks/run_benchmark.py --api http://localhost:8010               # bundled 12-document corpus
+.venv/Scripts/python benchmarks/run_benchmark.py --api http://localhost:8010 --generate    # plus answers from the configured model
+.venv/Scripts/python benchmarks/make_scifact.py                                            # downloads the public BEIR SciFact set (5,183 documents)
+```
+
+Results of the last runs are in `backend/benchmarks/RESULTS.md` and `RESULTS_SCIFACT.md`. The bundled question set can be imported in *Evaluation studio* (`backend/benchmarks/benchmark.json`).
 
 ## Database migrations
 
-Development creates tables automatically. For a managed database:
+The backend applies pending Alembic migrations when it starts. A database created before migrations existed is marked as the baseline first, then upgraded. After changing a model:
 
 ```bash
 cd backend
-DATABASE_URL=... .venv/Scripts/alembic upgrade head
+.venv/Scripts/alembic revision --autogenerate -m "..."
 ```
-
-After changing a model: `alembic revision --autogenerate -m "..."`.
 
 ## Deployment
 
-`docker-compose.yml` runs frontend, backend and a Qdrant server:
+`docker-compose.yml` runs a Caddy entry proxy, the web UI, the API, PostgreSQL and Qdrant, with health checks and startup ordering:
 
 ```bash
-JWT_SECRET=$(openssl rand -hex 32) docker compose up --build
+JWT_SECRET=$(openssl rand -hex 32) POSTGRES_PASSWORD=$(openssl rand -hex 16) docker compose up --build -d
 ```
 
-The app is then on http://localhost:3000; set `FRONTEND_PORT` to publish another port. The backend expects an OpenAI-compatible model endpoint and defaults to Ollama on the host (`LLM_BASE_URL`, `LLM_MODEL`). The first start downloads the retrieval models (about 150 MB) into the data volume.
+The app is then on http://localhost:3000 (`FRONTEND_PORT` changes the port). The first account to sign up becomes the admin of the only organization; after that sign-up is closed.
 
-This stack was built and smoke-tested once on Docker Desktop (results in `PROGRESS.md`); it has not been load-tested. Before production use: serve over HTTPS with `COOKIE_SECURE=true`, set `JWT_SECRET` and `STORAGE_ENCRYPTION_KEY`, back up `DATA_DIR`, and read the limitations in `PROGRESS.md`.
+[DEPLOYMENT.md](DEPLOYMENT.md) covers TLS, secrets, backup and restore, monitoring, sizing and what has and has not been verified.

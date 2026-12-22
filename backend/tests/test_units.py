@@ -123,3 +123,22 @@ def test_vector_client_is_created_once_under_concurrency(monkeypatch):
     [t.start() for t in threads]
     [t.join() for t in threads]
     assert not errors and len(made) == 1
+
+
+def test_table_is_offered_to_the_reranker_as_its_matching_row():
+    from app import rag
+    table = "| Parameter | Value |\n|---|---|\n| Payload | 12 kg |\n| Repeatability | +/- 0.03 mm |\n| Axes | 6 |"
+    c = {"kind": "table", "section": "Technical data", "filename": "product_spec_AR7.docx", "text": table}
+    texts = rag._rerank_texts("What is the repeatability of the AR-7?", c)
+    assert texts[0].endswith(table) and texts[1:] == ["product spec AR7 | Technical data | Parameter: Repeatability | Value: +/- 0.03 mm"]
+    assert rag._rerank_texts("What is the warranty period?", c) == texts[:1]  # no row shares a word: nothing extra to score
+    assert rag._rerank_texts("repeatability", {**c, "kind": "text"}) == [f"Technical data\n{table}"]
+
+
+@pytest.mark.parametrize("hops,xff,expected", [(0, "203.0.113.7", "10.0.0.9"), (1, "198.51.100.1, 203.0.113.7", "203.0.113.7"),
+                                               (2, "198.51.100.1, 203.0.113.7", "198.51.100.1"), (2, "203.0.113.7", "10.0.0.9"), (1, "", "10.0.0.9")])
+def test_client_address_only_trusts_the_configured_proxies(monkeypatch, hops, xff, expected):
+    from types import SimpleNamespace
+    monkeypatch.setattr(security.settings, "trusted_proxy_hops", hops)
+    request = SimpleNamespace(headers={"x-forwarded-for": xff} if xff else {}, client=SimpleNamespace(host="10.0.0.9"))
+    assert security.client_ip(request) == expected

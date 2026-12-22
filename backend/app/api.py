@@ -6,6 +6,7 @@ import json
 import re
 import socket
 import threading
+import time
 from datetime import timedelta
 from pathlib import PurePath
 from urllib.parse import urlparse
@@ -14,7 +15,6 @@ import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from qdrant_client import models as qm
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
@@ -22,16 +22,25 @@ from . import agent, evals, graph, ingest, parsing, providers, rag, vectorstore
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ApiKey, AuditLog, ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, Trace, User, Workspace,
                  get_db, now)
-from .security import (ROLE_SCOPES, Ctx, audit, check_query_quota, check_upload_quota, current, hash_pw, make_token, new_api_key, rate_limit,
-                       require, verify_pw)
+from .security import (DUMMY_HASH, ROLE_SCOPES, Ctx, audit, check_query_quota, check_upload_quota, client_ip, current, hash_pw, hold, looks_like_injection, make_token, new_api_key,
+                       rate_limit, require, revoke, session_claims, verify_pw)
 
 r = APIRouter()
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 NDJSON = "application/x-ndjson"
 
 
-def ndjson(gen):
-    return StreamingResponse((json.dumps(e, default=str) + "\n" for e in gen), media_type=NDJSON, headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
+def ndjson(gen, ctx: Ctx):
+    release = hold(f"stream:{ctx.user.id}", 4)  # refused with 429 here, before the response starts
+
+    def lines():
+        try:
+            for e in gen:
+                yield json.dumps(e, default=str) + "\n"
+        finally:
+            release()
+
+    return StreamingResponse(lines(), media_type=NDJSON, headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
 
 
 def get_ws(db: Session, ctx: Ctx, ws_id: int | None) -> Workspace:
@@ -49,8 +58,7 @@ def get_doc(db: Session, ctx: Ctx, doc_id: int) -> Document:
     return doc
 
 
-def _ip(request: Request) -> str:
-    return request.client.host if request.client else "?"
+_ip = client_ip
 
 
 def _session_cookie(resp: Response, user: User) -> str:
@@ -82,9 +90,20 @@ def create_org(db: Session, org_name: str, email: str, name: str, password: str)
     return user
 
 
+def _registration_open(db: Session) -> bool:
+    return settings.allow_registration or not db.query(Org.id).first()  # first run: someone has to create the first organization
+
+
+@r.get("/auth/config")
+def auth_config(db: Session = Depends(get_db)):
+    return {"registration_open": _registration_open(db)}
+
+
 @r.post("/auth/register")
 def register(body: RegisterIn, request: Request, response: Response, db: Session = Depends(get_db)):
     rate_limit(f"reg:{_ip(request)}", 10)
+    if not _registration_open(db):
+        raise HTTPException(403, "Sign-up is closed on this server. Ask an administrator for an account.")
     if not EMAIL.match(body.email):
         raise HTTPException(422, "Enter a valid email address")
     _check_password(body.password)
@@ -97,9 +116,13 @@ def register(body: RegisterIn, request: Request, response: Response, db: Session
 
 @r.post("/auth/login")
 def login(request: Request, response: Response, username: str = Form(...), password: str = Form(...), db: Session = Depends(get_db)):
-    rate_limit(f"login:{_ip(request)}:{username.lower()}", 10)  # brute-force guard
-    user = db.query(User).filter_by(email=username.lower().strip()).first()
-    if not user or not user.active or not verify_pw(password, user.pw_hash):
+    username = username.lower().strip()
+    if len(username) > 320:  # also keeps the limiter's keys small
+        raise HTTPException(401, "Invalid email or password")
+    rate_limit(f"login-ip:{_ip(request)}", 60)  # every account together: one address cannot spray passwords or flood the limiter with keys
+    rate_limit(f"login:{_ip(request)}:{username}", 10)  # brute-force guard, keyed on the same normalised email the lookup uses
+    user = db.query(User).filter_by(email=username).first()
+    if not verify_pw(password, user.pw_hash if user else DUMMY_HASH) or not user or not user.active:
         if user:
             audit(db, None, "auth.login_failed", user.email, request, org_id=user.org_id)
         raise HTTPException(401, "Invalid email or password")
@@ -108,9 +131,37 @@ def login(request: Request, response: Response, username: str = Form(...), passw
 
 
 @r.post("/auth/logout")
-def logout(response: Response):
+def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    for claims in (session_claims(request), session_claims(request, cookie_only=True)):  # a junk Authorization header must not shield the cookie
+        if claims:
+            revoke(db, claims)  # the token is dead on the server, not just forgotten by this browser
     response.delete_cookie("access_token", path="/")
     return {"ok": True}
+
+
+def _set_password(db: Session, user: User, password: str):
+    """A new password ends everything issued under the old one: sessions (token_version) and API keys."""
+    _check_password(password)
+    user.pw_hash, user.token_version = hash_pw(password), user.token_version + 1
+    db.query(ApiKey).filter_by(user_id=user.id, revoked=False).update({"revoked": True})
+
+
+class PasswordIn(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@r.post("/auth/password")
+def change_password(body: PasswordIn, request: Request, response: Response, ctx: Ctx = Depends(current), db: Session = Depends(get_db)):
+    if ctx.via != "session":
+        raise HTTPException(403, "Passwords can only be changed from a signed-in session")
+    rate_limit(f"pw:{ctx.user.id}", 5)
+    if not verify_pw(body.current_password, ctx.user.pw_hash):
+        raise HTTPException(403, "The current password is wrong")
+    _set_password(db, ctx.user, body.new_password)
+    db.commit()
+    audit(db, ctx, "auth.password_change", ctx.user.email, request)
+    return {"access_token": _session_cookie(response, ctx.user), "token_type": "bearer"}
 
 
 @r.get("/auth/me")
@@ -179,21 +230,21 @@ def delete_workspace(ws_id: int, request: Request, ctx: Ctx = Depends(require("a
     ws = get_ws(db, ctx, ws_id)
     if db.query(Workspace).filter_by(org_id=ctx.user.org_id).count() <= 1:
         raise HTTPException(409, "An organization needs at least one workspace")
-    for doc in db.query(Document).filter_by(workspace_id=ws.id).all():
-        ingest.purge_document(db, doc)
-    db.delete(ws)
-    db.commit()
+    ingest.purge_workspace(db, ws)
     audit(db, ctx, "workspace.delete", ws.name, request)
     return {"ok": True}
 
 
 # ------------------------------------------------------------------ documents
-def _acl(ctx: Ctx, visibility: str, department: str) -> list[str]:
-    me_ = f"user:{ctx.user.id}"
+def _acl(ctx: Ctx, visibility: str, department: str, owner: int | None = None) -> list[str]:
+    me_ = f"user:{owner or ctx.user.id}"  # the uploader keeps access even when an admin changes the visibility
     if visibility == "private":
         return [me_]
     if visibility == "department":
-        return [f"dept:{(department or ctx.user.department).strip().lower()}", me_]
+        dept = (department or ctx.user.department or "").strip().lower()
+        if not dept:  # "dept:" would match every user who has no department
+            raise HTTPException(422, "Choose a department for department-only documents")
+        return [f"dept:{dept}", me_]
     if visibility == "org":
         return ["org"]
     raise HTTPException(422, "visibility must be org, department or private")
@@ -206,9 +257,14 @@ def _create_document(db: Session, ctx: Ctx, ws: Workspace, filename: str, data: 
         raise HTTPException(415, f"Unsupported file type .{ext}. Supported: {', '.join(sorted(parsing.SUPPORTED))}")
     if not data:
         raise HTTPException(422, "The file is empty")
+    if looks_like_injection(filename):  # the name is shown to the model next to every passage of the document
+        raise HTTPException(422, "That file name is not allowed, rename the file")
     if ext in parsing.MAGIC and not data.startswith(parsing.MAGIC[ext]):
         raise HTTPException(415, f"File content does not match its .{ext} extension")
     check_upload_quota(db, db.get(Org, ctx.user.org_id), len(data))
+    # A same-named upload becomes the new version and retires the old one, so it needs the same right as deleting it.
+    _owner_or_admin(ctx, db.query(Document).filter(Document.workspace_id == ws.id, Document.filename == filename, Document.status != "superseded").all(),
+                    "upload a new version of")
     sha = hashlib.sha256(data).hexdigest()
     same = db.query(Document).filter(Document.workspace_id == ws.id, Document.sha256 == sha, Document.filename == filename,
                                      Document.status.in_(["ready", "queued", "processing"])).first()
@@ -243,46 +299,73 @@ async def upload(request: Request, file: UploadFile = File(...), workspace_id: i
 
 
 class UrlIn(BaseModel):
-    url: str
+    url: str = Field(max_length=2000)
     workspace_id: int | None = None
     visibility: str = "org"
+    department: str = ""
 
 
-def _assert_public(url: str) -> str:
-    """SSRF guard for the URL connector: http(s) only, and the host must not resolve to a private address."""
+# NAT64, 6to4 and Teredo addresses are "global" but carry an IPv4 address the gateway forwards to, private ones included
+_TUNNELS = [ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32")]
+
+
+def _public_addr(url: str) -> str:
+    """SSRF guard for the URL connector: http(s) only, and every address the host resolves to must be public.
+    Returns the address to connect to, so the fetch cannot be re-resolved to somewhere else (DNS rebinding)."""
     u = urlparse(url)
     if u.scheme not in ("http", "https") or not u.hostname:
         raise HTTPException(422, "Only http(s) URLs are supported")
     try:
-        addrs = {a[4][0] for a in socket.getaddrinfo(u.hostname, u.port or (443 if u.scheme == "https" else 80))}
-    except socket.gaierror:
+        addrs = {a[4][0].split("%")[0] for a in socket.getaddrinfo(u.hostname, u.port or (443 if u.scheme == "https" else 80), type=socket.SOCK_STREAM)}
+    except (socket.gaierror, UnicodeError, ValueError):
         raise HTTPException(422, "Could not resolve that host")
-    for a in addrs:
-        ip = ipaddress.ip_address(a)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-            raise HTTPException(422, "That URL points to a private or internal address")
-    return u.hostname
+    # is_global is False for private, loopback, link-local, CGNAT (100.64/10), reserved, multicast and IPv4-mapped addresses
+    ips = [ipaddress.ip_address(a) for a in addrs]
+    if not ips or not all(ip.is_global and not any(ip in n for n in _TUNNELS) for ip in ips):
+        raise HTTPException(422, "That URL points to a private or internal address")
+    return sorted(addrs, key=lambda a: ":" in a)[0]  # prefer IPv4
+
+
+def fetch_public(url: str, limit: int) -> tuple[bytes, str, str]:
+    """GET a public URL -> (body, content-type, final URL). The connection goes to the address that passed the guard;
+    the hostname is only sent as Host header and TLS server name. Redirects are followed by hand so each hop is checked."""
+    deadline = time.monotonic() + 30  # the timeout below is per read: a server dripping bytes would otherwise hold a worker for hours
+    try:
+        with httpx.Client(timeout=20, follow_redirects=False, trust_env=False) as http:
+            for _ in range(4):
+                u = httpx.URL(url)
+                pinned = u.copy_with(host=_public_addr(url))
+                with http.stream("GET", pinned, extensions={"sni_hostname": u.host}, headers={"Host": u.netloc.decode(), "User-Agent": "rag-platform-importer"}) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                        url = str(u.join(resp.headers["location"]))
+                        continue
+                    if resp.status_code != 200:
+                        raise HTTPException(422, f"The URL returned HTTP {resp.status_code}")
+                    data = b""
+                    for part in resp.iter_bytes():
+                        data += part
+                        if len(data) > limit:
+                            raise HTTPException(413, "Page is too large")
+                        if time.monotonic() > deadline:
+                            raise HTTPException(422, "The URL took too long to download")
+                    return data, resp.headers.get("content-type", ""), url
+        raise HTTPException(422, "Too many redirects")
+    except (httpx.HTTPError, httpx.InvalidURL) as e:
+        raise HTTPException(422, f"Could not fetch the URL: {type(e).__name__}")
 
 
 @r.post("/documents/import-url")
 def import_url(body: UrlIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    host = _assert_public(body.url)
-    try:  # redirects are not followed, so a public URL cannot bounce us to an internal one
-        with httpx.stream("GET", body.url, timeout=20, follow_redirects=False, headers={"User-Agent": "rag-platform-importer"}) as resp:
-            if resp.status_code != 200:
-                raise HTTPException(422, f"The URL returned HTTP {resp.status_code}")
-            data = b""
-            for part in resp.iter_bytes():
-                data += part
-                if len(data) > settings.max_upload_mb * 1024 * 1024:
-                    raise HTTPException(413, "Page is too large")
-            ctype = resp.headers.get("content-type", "")
-    except httpx.HTTPError as e:
-        raise HTTPException(422, f"Could not fetch the URL: {e}")
+    ws, acl = get_ws(db, ctx, body.workspace_id), _acl(ctx, body.visibility, body.department)  # validate before any network call
+    release = hold(f"fetch:{ctx.user.id}", 2)
+    try:
+        data, ctype, final = fetch_public(body.url, settings.max_upload_mb * 1024 * 1024)
+    finally:
+        release()
+    u = urlparse(final)
     ext = "pdf" if "pdf" in ctype else "html"
-    name = re.sub(r"[^\w.\-]+", "_", (host + urlparse(body.url).path).strip("/"))[:150]
-    return _create_document(db, ctx, get_ws(db, ctx, body.workspace_id), name if name.endswith("." + ext) else f"{name}.{ext}", data,
-                            _acl(ctx, body.visibility, ""), {}, request)
+    name = re.sub(r"[^\w.\-]+", "_", (u.hostname + u.path).strip("/"))[:150]
+    return _create_document(db, ctx, ws, name if name.endswith("." + ext) else f"{name}.{ext}", data, acl, {}, request)
 
 
 @r.get("/documents/task/{task_id}")
@@ -306,9 +389,17 @@ def _doc_out(d: Document, job: Job | None = None) -> dict:
 
 
 @r.get("/documents")
-def documents(workspace_id: int | None = None, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+def documents(workspace_id: int | None = None, q: str = "", limit: int = 0, offset: int = 0, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    """Readable documents of a workspace, newest first. `q` filters by name; `limit` pages the result (0 = everything)."""
     ws = get_ws(db, ctx, workspace_id)
-    docs = [d for d in db.query(Document).filter(Document.workspace_id == ws.id, Document.status != "superseded").order_by(Document.created.desc()) if rag.can_read(ctx, d)]
+    qs = db.query(Document).filter(Document.workspace_id == ws.id, Document.status != "superseded")
+    if q.strip():
+        like = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        qs = qs.filter(Document.filename.ilike(f"%{like}%", escape="\\"))
+    # shortcut: the ACL is checked in Python, so every row of the workspace is read; move it into SQL past ~50k documents
+    docs = [d for d in qs.order_by(Document.created.desc(), Document.id.desc()) if rag.can_read(ctx, d)]
+    if limit > 0:
+        docs = docs[max(offset, 0):max(offset, 0) + min(limit, 1000)]
     jobs = {}
     for j in db.query(Job).filter(Job.doc_id.in_([d.id for d in docs])).order_by(Job.created):
         jobs[j.doc_id] = j
@@ -338,7 +429,7 @@ def chunks(doc_id: int, page: int | None = None, kind: str | None = None, offset
         q = q.filter_by(page=page)
     if kind:
         q = q.filter_by(kind=kind)
-    return {"total": q.count(), "chunks": [c.dict() for c in q.order_by(Chunk.idx).offset(offset).limit(min(limit, 200))]}
+    return {"total": q.count(), "chunks": [c.dict() for c in q.order_by(Chunk.idx).offset(max(offset, 0)).limit(max(1, min(limit, 200)))]}
 
 
 @r.get("/documents/{doc_id}/pages/{page}")
@@ -368,6 +459,12 @@ class ReindexIn(BaseModel):
     parent_child: bool | None = None
 
 
+def _owner_or_admin(ctx: Ctx, docs: list[Document], what: str):
+    """Editors may change only what they uploaded. Uses the credential's scopes, so an admin's write-only API key is not an admin."""
+    if "admin" not in ctx.scopes and any(d.uploaded_by != ctx.user.id for d in docs):
+        raise HTTPException(403, f"Only the uploader or an admin can {what} this document")
+
+
 def _start_job(db: Session, doc: Document, kind: str) -> Job:
     if db.query(Job).filter(Job.doc_id == doc.id, Job.status.in_(["queued", "running"])).first():
         raise HTTPException(409, "A job is already running for this document")
@@ -381,6 +478,7 @@ def _start_job(db: Session, doc: Document, kind: str) -> Job:
 @r.post("/documents/{doc_id}/reindex")
 def reindex(doc_id: int, body: ReindexIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     d = get_doc(db, ctx, doc_id)
+    _owner_or_admin(ctx, [d], "re-index")
     if d.status == "superseded":
         raise HTTPException(409, "This version was superseded by a newer upload")
     d.meta = {**d.meta, "chunking": {**(d.meta.get("chunking") or {}), **_clean_settings(body.model_dump(exclude_none=True))}}
@@ -392,6 +490,9 @@ def reindex(doc_id: int, body: ReindexIn, request: Request, ctx: Ctx = Depends(r
 @r.post("/documents/{doc_id}/graph")
 def build_graph(doc_id: int, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     d = get_doc(db, ctx, doc_id)
+    _owner_or_admin(ctx, [d], "build a graph for")
+    check_query_quota(db, db.get(Org, ctx.user.org_id))
+    rate_limit(f"graph:{ctx.user.org_id}", 20, 3600)  # one LLM call per chunk, and it does not use up the query quota
     if d.status != "ready":
         raise HTTPException(409, "Document is not indexed yet")
     job = _start_job(db, d, "graph")
@@ -407,13 +508,10 @@ class AclIn(BaseModel):
 @r.patch("/documents/{doc_id}")
 def set_permissions(doc_id: int, body: AclIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     d = get_doc(db, ctx, doc_id)
-    if ctx.user.role != "admin" and d.uploaded_by != ctx.user.id:
-        raise HTTPException(403, "Only the uploader or an admin can change permissions")
-    d.acl = _acl(ctx, body.visibility, body.department)
+    _owner_or_admin(ctx, [d], "change permissions on")
+    d.acl = _acl(ctx, body.visibility, body.department, d.uploaded_by)
     db.commit()
-    with vectorstore._lock:  # keep the retrieval-time filter in sync with the database
-        vectorstore.client().set_payload(vectorstore.COLLECTION, payload={"acl": d.acl},
-                                         points=qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=d.id))]))
+    vectorstore.set_acl(d.id, d.acl)
     audit(db, ctx, "document.permissions", d.filename, request, doc_id=d.id, acl=d.acl)
     return _doc_out(d)
 
@@ -428,8 +526,7 @@ def delete_document(ref: str, request: Request, ctx: Ctx = Depends(require("writ
     docs = [d for d in docs if rag.can_read(ctx, d)]
     if not docs:
         raise HTTPException(404, "Document not found")
-    if ctx.user.role != "admin" and any(d.uploaded_by != ctx.user.id for d in docs):
-        raise HTTPException(403, "Only the uploader or an admin can delete this document")
+    _owner_or_admin(ctx, docs, "delete")
     name = docs[0].filename
     for d in docs:
         ingest.purge_document(db, d)
@@ -447,6 +544,15 @@ class AskIn(BaseModel):
     config: dict | None = None
 
 
+def _overrides(ctx: Ctx, ws: Workspace, cfg: dict | None) -> dict:
+    """Per-request retrieval settings. The quarantine switch and the model are workspace policy: only an admin may deviate."""
+    cfg, base = cfg or {}, rag.ws_config(ws)
+    for k in ("exclude_suspicious", "llm_model"):
+        if k in cfg and cfg[k] != base[k] and "admin" not in ctx.scopes:
+            raise HTTPException(403, f"Only an admin can change {k} for a request")
+    return cfg
+
+
 def _readable_ids(db, ctx, ws, doc_ids):
     if not doc_ids:
         return None
@@ -460,7 +566,7 @@ def ask(body: AskIn, ctx: Ctx = Depends(require("query")), db: Session = Depends
     check_query_quota(db, db.get(Org, ctx.user.org_id))
     if body.mode not in ("chat", "research", "agent"):
         raise HTTPException(422, "mode must be chat, research or agent")
-    return ndjson(agent.answer_stream(ctx, ws.id, body.query.strip(), body.session_id, body.mode, body.config or {}, _readable_ids(db, ctx, ws, body.doc_ids)))
+    return ndjson(agent.answer_stream(ctx, ws.id, body.query.strip(), body.session_id, body.mode, _overrides(ctx, ws, body.config), _readable_ids(db, ctx, ws, body.doc_ids)), ctx)
 
 
 @r.get("/chat/sessions")
@@ -522,8 +628,8 @@ class FeedbackIn(BaseModel):
 
 @r.post("/chat/feedback")
 def feedback(body: FeedbackIn, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
-    t = db.get(Trace, body.trace_id)
-    if not t or t.org_id != ctx.user.org_id:
+    t = _trace_scope(db, ctx).filter(Trace.id == body.trace_id).first()  # only answers the caller can see
+    if not t:
         raise HTTPException(404, "Trace not found")
     fb = db.query(Feedback).filter_by(trace_id=t.id, user_id=ctx.user.id).first() or Feedback(trace_id=t.id, org_id=t.org_id, user_id=ctx.user.id, rating=0)
     fb.rating, fb.comment = body.rating, body.comment
@@ -542,7 +648,8 @@ class ExploreIn(BaseModel):
 @r.post("/search/explore")
 def explore(body: ExploreIn, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
     ws, tr = get_ws(db, ctx, body.workspace_id), rag.Tracer()
-    cfg = rag.ws_config(ws, body.config)
+    check_query_quota(db, db.get(Org, ctx.user.org_id))
+    cfg = rag.ws_config(ws, _overrides(ctx, ws, body.config))
     out = rag.retrieve(db, ctx, ws, body.query, cfg, tr, _readable_ids(db, ctx, ws, body.doc_ids), explore=True)
     trim = lambda xs: [{k: v for k, v in x.items() if k not in ("context", "parent_id")} for x in xs]  # noqa: E731
     trace_id = tr.save(db, ctx, "search", ws.id, body.query, cfg=cfg, abstained=not out["results"])
@@ -561,7 +668,7 @@ class CompareIn(BaseModel):
 def compare(body: CompareIn, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
     ws = get_ws(db, ctx, body.workspace_id)
     check_query_quota(db, db.get(Org, ctx.user.org_id))
-    return ndjson(agent.compare_stream(ctx, ws.id, body.doc_a, body.doc_b, body.question))
+    return ndjson(agent.compare_stream(ctx, ws.id, body.doc_a, body.doc_b, body.question), ctx)
 
 
 @r.get("/graph")
@@ -578,6 +685,8 @@ class DatasetIn(BaseModel):
 
 
 def _clean_items(items: list[dict]) -> list[dict]:
+    if len(items) > 500:
+        raise HTTPException(422, "A dataset can hold at most 500 questions")
     out = []
     for it in items:
         if not isinstance(it.get("question"), str) or not it["question"].strip():
@@ -596,15 +705,27 @@ def _own(db, ctx, model, oid):
     return o
 
 
+def _mine(ctx: Ctx, o) -> bool:
+    return o.user_id == ctx.user.id or "admin" in ctx.scopes
+
+
+def _own_eval(db, ctx, model, oid):
+    """Questions, expected answers and per-question results can quote restricted documents: they belong to their author."""
+    o = _own(db, ctx, model, oid)
+    if not _mine(ctx, o):
+        raise HTTPException(403, "Only its author or an admin can do that")
+    return o
+
+
 @r.get("/evals/datasets")
 def datasets(ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
-    return [{"id": d.id, "name": d.name, "workspace_id": d.workspace_id, "n": len(d.items), "created": d.created,
+    return [{"id": d.id, "name": d.name, "workspace_id": d.workspace_id, "n": len(d.items), "created": d.created, "mine": _mine(ctx, d),
              "types": sorted({i.get("qtype", "standard") for i in d.items})} for d in db.query(EvalDataset).filter_by(org_id=ctx.user.org_id).order_by(EvalDataset.id.desc())]
 
 
 @r.post("/evals/datasets")
 def create_dataset(body: DatasetIn, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    d = EvalDataset(org_id=ctx.user.org_id, workspace_id=get_ws(db, ctx, body.workspace_id).id, name=body.name, items=_clean_items(body.items))
+    d = EvalDataset(org_id=ctx.user.org_id, user_id=ctx.user.id, workspace_id=get_ws(db, ctx, body.workspace_id).id, name=body.name, items=_clean_items(body.items))
     db.add(d)
     db.commit()
     return d.dict()
@@ -612,12 +733,13 @@ def create_dataset(body: DatasetIn, ctx: Ctx = Depends(require("write")), db: Se
 
 @r.get("/evals/datasets/{did}")
 def dataset(did: int, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
-    return _own(db, ctx, EvalDataset, did).dict()
+    d = _own(db, ctx, EvalDataset, did)
+    return d.dict() if _mine(ctx, d) else {**d.dict("items"), "items": [], "items_hidden": True}
 
 
 @r.put("/evals/datasets/{did}")
 def update_dataset(did: int, body: DatasetIn, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    d = _own(db, ctx, EvalDataset, did)
+    d = _own_eval(db, ctx, EvalDataset, did)
     d.name, d.items = body.name, _clean_items(body.items)
     db.commit()
     return d.dict()
@@ -625,7 +747,7 @@ def update_dataset(did: int, body: DatasetIn, ctx: Ctx = Depends(require("write"
 
 @r.delete("/evals/datasets/{did}")
 def delete_dataset(did: int, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    d = _own(db, ctx, EvalDataset, did)
+    d = _own_eval(db, ctx, EvalDataset, did)
     db.query(EvalRun).filter_by(dataset_id=d.id).delete()
     db.delete(d)
     db.commit()
@@ -640,14 +762,17 @@ class RunIn(BaseModel):
 
 @r.post("/evals/runs")
 def start_run(body: RunIn, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    d = _own(db, ctx, EvalDataset, body.dataset_id)
+    d = _own_eval(db, ctx, EvalDataset, body.dataset_id)
     if not d.items:
         raise HTTPException(422, "The dataset has no questions")
-    cfg = {k: v for k, v in body.config.items() if k in DEFAULT_RETRIEVAL or k in ("generate", "judge")}
-    run = EvalRun(org_id=ctx.user.org_id, dataset_id=d.id, name=body.name, config=cfg)
+    check_query_quota(db, db.get(Org, ctx.user.org_id), len(d.items))  # every question is a query and is recorded as one
+    if db.query(EvalRun).filter(EvalRun.org_id == ctx.user.org_id, EvalRun.status.in_(["queued", "running"])).count() >= 2:
+        raise HTTPException(409, "Two evaluation runs are already in progress. Wait for one to finish.")
+    cfg = {k: v for k, v in _overrides(ctx, get_ws(db, ctx, d.workspace_id), body.config).items() if k in DEFAULT_RETRIEVAL or k in ("generate", "judge")}
+    run = EvalRun(org_id=ctx.user.org_id, dataset_id=d.id, user_id=ctx.user.id, name=body.name, config=cfg)
     db.add(run)
     db.commit()
-    threading.Thread(target=evals.run_eval, args=(run.id, ctx.user.id), daemon=True, name=f"eval-{run.id}").start()
+    threading.Thread(target=evals.run_eval, args=(run.id, ctx.user.id, set(ctx.scopes), ctx.via), daemon=True, name=f"eval-{run.id}").start()
     return run.dict("results")
 
 
@@ -661,12 +786,15 @@ def runs(dataset_id: int | None = None, ctx: Ctx = Depends(require("read")), db:
 
 @r.get("/evals/runs/{rid}")
 def run_detail(rid: int, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
-    return _own(db, ctx, EvalRun, rid).dict()
+    run = _own(db, ctx, EvalRun, rid)
+    # Per-question rows hold answers and file names retrieved with the starter's permissions; everyone else gets the aggregate metrics.
+    mine = run.user_id == ctx.user.id or "admin" in ctx.scopes
+    return {**run.dict("results"), "results": run.results if mine else [], "results_hidden": not mine}
 
 
 @r.delete("/evals/runs/{rid}")
 def delete_run(rid: int, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    db.delete(_own(db, ctx, EvalRun, rid))
+    db.delete(_own_eval(db, ctx, EvalRun, rid))
     db.commit()
     return {"ok": True}
 
@@ -723,7 +851,7 @@ def traces(q: str = "", kind: str = "", status: str = "", limit: int = 50, offse
         qs = qs.filter(Trace.kind == kind)
     if status:
         qs = qs.filter(Trace.status == status)
-    return {"total": qs.count(), "traces": [t.dict("spans", "config", "answer") for t in qs.order_by(Trace.created.desc()).offset(offset).limit(min(limit, 200))]}
+    return {"total": qs.count(), "traces": [t.dict("spans", "config", "answer") for t in qs.order_by(Trace.created.desc()).offset(max(offset, 0)).limit(max(1, min(limit, 200)))]}
 
 
 @r.get("/traces/{tid}")
@@ -740,7 +868,7 @@ def dashboard(workspace_id: int | None = None, ctx: Ctx = Depends(require("read"
     ws, org = get_ws(db, ctx, workspace_id), db.get(Org, ctx.user.org_id)
     docs = [d for d in db.query(Document).filter(Document.workspace_id == ws.id, Document.status != "superseded") if rag.can_read(ctx, d)]
     used = db.query(func.count(Document.id), func.coalesce(func.sum(Document.size), 0)).filter(Document.org_id == org.id, Document.status != "superseded").one()
-    today = db.query(func.count(Trace.id)).filter(Trace.org_id == org.id, Trace.created >= now() - timedelta(days=1), Trace.kind != "eval").scalar()
+    today = db.query(func.count(Trace.id)).filter(Trace.org_id == org.id, Trace.created >= now() - timedelta(days=1)).scalar()  # as the quota counts it
     return {"workspace": ws.name, "documents": len(docs), "by_status": {s: sum(d.status == s for d in docs) for s in ("ready", "processing", "queued", "failed")},
             "chunks": sum(d.n_chunks for d in docs if d.status == "ready"), "pages": sum(d.pages for d in docs),
             "by_type": {e: sum(d.ext == e for d in docs) for e in sorted({d.ext for d in docs})},
@@ -755,7 +883,7 @@ def dashboard(workspace_id: int | None = None, ctx: Ctx = Depends(require("read"
 def model_settings(ctx: Ctx = Depends(require("read"))):
     return {"llm": {"endpoint": urlparse(settings.llm_base_url).netloc, "model": settings.llm_model, **providers.health()},
             "embedding": settings.embed_model, "sparse": settings.sparse_model, "reranker": settings.rerank_model,
-            "vision": settings.vision_model or None, "vector_store": settings.qdrant_url or "embedded Qdrant (on disk)",
+            "vision": settings.vision_model or None, "vector_store": "Qdrant server" if settings.qdrant_url else "embedded Qdrant (on disk)",
             "database": settings.db_url.split(":")[0], "encryption_at_rest": bool(settings.storage_encryption_key),
             "defaults": DEFAULT_RETRIEVAL, "supported_types": sorted(parsing.SUPPORTED)}
 
@@ -774,6 +902,7 @@ class UserPatch(BaseModel):
     department: str | None = None
     active: bool | None = None
     name: str | None = None
+    password: str | None = None  # admin reset; ends that user's sessions
 
 
 def _user_out(u: User) -> dict:
@@ -810,10 +939,15 @@ def update_user(uid: int, body: UserPatch, request: Request, ctx: Ctx = Depends(
     demoting = (body.role not in (None, "admin") or body.active is False) and u.role == "admin"
     if demoting and db.query(User).filter_by(org_id=u.org_id, role="admin", active=True).count() <= 1:
         raise HTTPException(409, "The organization must keep at least one active admin")
-    for k, v in body.model_dump(exclude_none=True).items():
-        setattr(u, k, v.strip().lower() if k == "department" else v)
+    changes = body.model_dump(exclude_none=True)
+    if "password" in changes:
+        _set_password(db, u, changes.pop("password"))
+        changes["password_reset"] = True
+    for k, v in changes.items():
+        if k != "password_reset":
+            setattr(u, k, v.strip().lower() if k == "department" else v)
     db.commit()
-    audit(db, ctx, "user.update", u.email, request, **body.model_dump(exclude_none=True))
+    audit(db, ctx, "user.update", u.email, request, **changes)
     return _user_out(u)
 
 
@@ -823,7 +957,7 @@ def audit_log(limit: int = 100, action: str = "", ctx: Ctx = Depends(require("ad
     if action:
         q = q.filter(AuditLog.action.like(f"{action}%"))
     names = {u.id: u.email for u in db.query(User).filter_by(org_id=ctx.user.org_id)}
-    return [{**a.dict(), "user": names.get(a.user_id, "-")} for a in q.order_by(AuditLog.id.desc()).limit(min(limit, 500))]
+    return [{**a.dict(), "user": names.get(a.user_id, "-")} for a in q.order_by(AuditLog.id.desc()).limit(max(1, min(limit, 500)))]
 
 
 class OrgPatch(BaseModel):
@@ -834,7 +968,7 @@ class OrgPatch(BaseModel):
 
 @r.get("/admin/org")
 def org(ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
-    return db.get(Org, ctx.user.org_id).dict()
+    return {**db.get(Org, ctx.user.org_id).dict(), "quotas_editable": not settings.allow_registration}
 
 
 @r.patch("/admin/org")
@@ -844,13 +978,15 @@ def update_org(body: OrgPatch, request: Request, ctx: Ctx = Depends(require("adm
         o.name = body.name
     if body.retention_days is not None:
         o.retention_days = body.retention_days
-    if body.quotas:
+    if body.quotas and body.quotas != {k: o.quotas.get(k) for k in body.quotas}:
+        if settings.allow_registration:  # anyone can sign up and become an org admin there: limits are then the operator's to set
+            raise HTTPException(403, "Quotas are set by the platform operator while open sign-up is enabled")
         if set(body.quotas) - {"max_docs", "max_storage_mb", "daily_queries"} or any(v < 0 for v in body.quotas.values()):
             raise HTTPException(422, "Invalid quota")
         o.quotas = {**o.quotas, **body.quotas}
     db.commit()
     audit(db, ctx, "org.update", o.name, request, **body.model_dump(exclude_none=True))
-    return o.dict()
+    return {**o.dict(), "quotas_editable": not settings.allow_registration}
 
 
 class KeyIn(BaseModel):
@@ -883,6 +1019,8 @@ def create_api_key(body: KeyIn, request: Request, ctx: Ctx = Depends(current), d
 
 @r.delete("/apikeys/{kid}")
 def revoke_api_key(kid: int, request: Request, ctx: Ctx = Depends(current), db: Session = Depends(get_db)):
+    if ctx.via != "session":
+        raise HTTPException(403, "API keys can only be revoked from a signed-in session")
     k = db.get(ApiKey, kid)
     if not k or k.org_id != ctx.user.org_id or (k.user_id != ctx.user.id and "admin" not in ctx.scopes):
         raise HTTPException(404, "Key not found")

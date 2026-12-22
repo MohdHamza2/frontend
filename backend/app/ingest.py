@@ -19,7 +19,8 @@ from sqlalchemy.orm import Session
 from . import providers, vectorstore
 from .chunking import chunk
 from .config import DEFAULT_RETRIEVAL, settings
-from .db import Chunk, Document, Job, Org, SessionLocal, Triple, Workspace, now
+from .db import (ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, SessionLocal, Trace, Triple, Workspace,
+                 now)
 from .parsing import parse
 from .security import looks_like_injection
 
@@ -101,9 +102,29 @@ def drop_index(db: Session, doc_id: int):
     tables_path(doc_id).unlink(missing_ok=True)
 
 
+GONE = "[source document deleted]"
+
+
+def _section(s: str) -> str:
+    """A heading is shown to the model next to every passage under it, so one that reads like an instruction is dropped."""
+    return "" if looks_like_injection(s) else s[:300]
+
+
+def _redact_quotes(db: Session, doc: Document):
+    """Chat history keeps the passages an answer cited. Once the document is deleted those verbatim quotes go too."""
+    # shortcut: scans the workspace's assistant messages in Python; index (doc_id -> message) if deletions become frequent
+    q = db.query(Message).join(ChatSession, ChatSession.id == Message.session_id).filter(ChatSession.workspace_id == doc.workspace_id, Message.role == "assistant")
+    for m in q:
+        srcs = (m.meta or {}).get("sources") or []
+        if any(s.get("doc_id") == doc.id for s in srcs):
+            m.meta = {**m.meta, "sources": [{**s, "text": GONE} if s.get("doc_id") == doc.id else s for s in srcs],
+                      "steps": [{**s, "output": GONE} for s in m.meta.get("steps") or []]}  # tool output quotes what was retrieved
+
+
 def purge_document(db: Session, doc: Document):
-    """Complete deletion: vectors, chunks, graph triples, structured tables, jobs, stored original, row."""
+    """Complete deletion: vectors, chunks, graph triples, structured tables, jobs, quoted passages in chat history, stored original, row."""
     drop_index(db, doc.id)
+    _redact_quotes(db, doc)
     db.query(Job).filter_by(doc_id=doc.id).delete()
     if doc.path:
         Path(doc.path).unlink(missing_ok=True)
@@ -111,9 +132,26 @@ def purge_document(db: Session, doc: Document):
     db.commit()
 
 
+def purge_workspace(db: Session, ws: Workspace):
+    """Everything that belongs to a workspace: documents, conversations, evaluation data and traces."""
+    for doc in db.query(Document).filter_by(workspace_id=ws.id).all():
+        purge_document(db, doc)
+    sids = [s.id for s in db.query(ChatSession.id).filter_by(workspace_id=ws.id)]
+    tids = [t.id for t in db.query(Trace.id).filter_by(workspace_id=ws.id)]
+    dids = [d.id for d in db.query(EvalDataset.id).filter_by(workspace_id=ws.id)]
+    for model, col, ids in ((Message, Message.session_id, sids), (ChatSession, ChatSession.id, sids), (Feedback, Feedback.trace_id, tids),
+                            (Trace, Trace.id, tids), (EvalRun, EvalRun.dataset_id, dids), (EvalDataset, EvalDataset.id, dids)):
+        if ids:
+            db.query(model).filter(col.in_(ids)).delete(synchronize_session=False)
+    db.delete(ws)
+    db.commit()
+
+
 def _progress(db: Session, job: Job, stage: str, pct: float):
     job.stage, job.progress = stage, pct
-    db.commit()
+    if time.monotonic() - getattr(job, "_shown", 0) > 1:  # progress is for the UI; a commit per step was a fifth of a small document's indexing time
+        db.commit()
+        job._shown = time.monotonic()
 
 
 def _ingest(db: Session, job: Job, doc: Document):
@@ -127,21 +165,23 @@ def _ingest(db: Session, job: Job, doc: Document):
         raise ValueError("Document produced no chunks")
     drop_index(db, doc.id)  # idempotent re-run / re-index
     pids = [str(uuid.uuid5(NS, f"{doc.id}:p{i}")) for i in range(len(parents))]
-    db.add_all(Chunk(id=pids[i], doc_id=doc.id, idx=-1 - i, page=p.page, section=p.section[:300], kind="parent", text=p.text) for i, p in enumerate(parents))
+    db.add_all(Chunk(id=pids[i], doc_id=doc.id, idx=-1 - i, page=p.page, section=_section(p.section), kind="parent", text=p.text) for i, p in enumerate(parents))
     rows, flagged = [], 0
     for i, k in enumerate(kids):
         bad = looks_like_injection(k.text)
         flagged += bad
-        rows.append(Chunk(id=str(uuid.uuid5(NS, f"{doc.id}:{i}")), doc_id=doc.id, idx=i, page=k.page, section=k.section[:300], kind=k.kind,
+        rows.append(Chunk(id=str(uuid.uuid5(NS, f"{doc.id}:{i}")), doc_id=doc.id, idx=i, page=k.page, section=_section(k.section), kind=k.kind,
                           text=k.text, parent_id=pids[k.parent] if k.parent is not None else None, suspicious=bad))
     db.add_all(rows)
     db.commit()
-    B = 32
+    B, written = 32, []
     for s in range(0, len(rows), B):
         batch = rows[s:s + B]
         # contextual header: embedding and BM25 both see which document / section the chunk came from
         texts = [f"{doc.filename} | {c.section}\n{c.text}" if c.section else f"{doc.filename}\n{c.text}" for c in batch]
         dense, sparse = providers.embed_dense(texts), providers.embed_sparse(texts)
+        db.refresh(doc, ["acl"])  # permissions may have changed while this job was running
+        written.append(list(doc.acl))
         vectorstore.upsert([{"id": c.id, "dense": d, "sparse": sp, "payload": {
             "chunk_id": c.id, "org_id": str(doc.org_id), "workspace_id": doc.workspace_id, "doc_id": doc.id, "filename": doc.filename,
             "page": c.page, "kind": c.kind, "acl": doc.acl, "suspicious": c.suspicious}} for c, d, sp in zip(batch, dense, sparse)])
@@ -152,6 +192,9 @@ def _ingest(db: Session, job: Job, doc: Document):
     doc.meta = {**doc.meta, "parser": parsed.parser, "warnings": parsed.warnings, "kinds": kinds, "suspicious_chunks": flagged,
                 "tables": _store_tables(doc, parsed.elements),
                 "chunking": {"chunk_strategy": cfg["chunk_strategy"], "chunk_size": cfg["chunk_size"], "chunk_overlap": cfg["chunk_overlap"], "parent_child": cfg["parent_child"]}}
+    db.refresh(doc, ["acl"])
+    if any(acl != doc.acl for acl in written):
+        vectorstore.set_acl(doc.id, doc.acl)  # earlier batches carry an ACL that was changed since
     doc.pages, doc.n_chunks, doc.status, doc.error = parsed.pages, len(rows), "ready", ""
     # a new version replaces older ones only after it indexed successfully
     for old in db.query(Document).filter(Document.workspace_id == doc.workspace_id, Document.filename == doc.filename,
@@ -169,6 +212,13 @@ def run_job(job_id: str):
         if not job or not doc or job.status == "done":
             return
         while True:
+            if job.attempts >= settings.ingest_max_attempts:
+                # attempts is saved before each run, so a file that kills the process is not picked up again for ever
+                job.status, job.stage, job.error = "failed", "Failed", job.error or f"Gave up after {job.attempts} attempts that did not finish"
+                if job.kind == "ingest":
+                    doc.status, doc.error = "failed", job.error
+                db.commit()
+                return
             job.status, job.attempts, job.error = "running", job.attempts + 1, ""
             if job.kind == "ingest":
                 doc.status = "processing"
@@ -186,7 +236,8 @@ def run_job(job_id: str):
                 db.rollback()
                 log.exception("job %s failed (attempt %s)", job_id, job.attempts)
                 permanent = isinstance(e, ValueError) or job.attempts >= settings.ingest_max_attempts
-                job.error = f"{type(e).__name__}: {e}"[:1000]
+                # a ValueError is a message for the uploader (unsupported or damaged file); anything else stays in the server log
+                job.error = str(e)[:1000] if isinstance(e, ValueError) else f"Indexing failed ({type(e).__name__}). The details are in the server log for job {job.id}."
                 if permanent:
                     job.status, job.stage = "failed", "Failed"
                     if job.kind == "ingest":
@@ -221,6 +272,13 @@ def purge_expired():
             for doc in db.query(Document).filter(Document.org_id == org.id, Document.created < cutoff).all():
                 log.info("retention: purging doc %s (%s)", doc.id, doc.filename)
                 purge_document(db, doc)
+            # conversations and traces hold answers derived from those documents: the same clock applies
+            sids = [s.id for s in db.query(ChatSession.id).filter(ChatSession.org_id == org.id, ChatSession.updated_at < cutoff)]
+            tids = [t.id for t in db.query(Trace.id).filter(Trace.org_id == org.id, Trace.created < cutoff)]
+            for model, col, ids in ((Message, Message.session_id, sids), (ChatSession, ChatSession.id, sids), (Feedback, Feedback.trace_id, tids), (Trace, Trace.id, tids)):
+                if ids:
+                    db.query(model).filter(col.in_(ids)).delete(synchronize_session=False)
+            db.commit()
 
 
 def start_retention_loop():

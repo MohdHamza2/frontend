@@ -7,11 +7,12 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
-from . import ingest, providers, vectorstore
+from . import evals, ingest, providers, vectorstore
 from .api import create_org, r as api_router
 from .config import settings
 from .db import SessionLocal, User, init_db
@@ -54,6 +55,7 @@ async def lifespan(_: FastAPI):
                 log.info("bootstrap admin created")
     threading.Thread(target=_warm, daemon=True, name="warmup").start()
     log.info("resumed %s interrupted ingestion job(s)", ingest.resume_pending())
+    evals.fail_interrupted()
     ingest.start_retention_loop()
     yield
 
@@ -62,6 +64,19 @@ app = FastAPI(title="LexiScan Knowledge Platform API", version="1.0.0", lifespan
               description="Enterprise RAG: ingestion, hybrid retrieval, grounded generation, evaluation and observability.")
 app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in settings.cors_origins.split(",") if o.strip()],
                    allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+
+@app.middleware("http")
+async def body_limit(request: Request, call_next):
+    """FastAPI reads the whole body before authentication runs, so its size is refused here, from the header.
+    (A body sent without Content-Length is capped by the proxy, see deploy/Caddyfile.)"""
+    upload = request.url.path.endswith("/documents/upload-doc")
+    size = request.headers.get("content-length", "0")
+    if not size.isdigit() or int(size) > ((settings.max_upload_mb + 1) * 2**20 if upload else 2 * 2**20):
+        return JSONResponse({"detail": "Request body is too large"}, 413)
+    if upload and not (request.headers.get("authorization") or request.headers.get("x-api-key") or request.cookies.get("access_token")):
+        return JSONResponse({"detail": "Not authenticated"}, 401)  # before the file is spooled to disk
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -78,10 +93,15 @@ async def access_log(request: Request, call_next):
 app.include_router(api_router, prefix="/api/v1")
 
 
+_llm = {"at": -1e9, "ok": False}
+
+
 @app.get("/health")
-def health():
-    """Liveness + dependency checks. `status` is "ok" only when the database and vector store respond."""
-    out = {"database": False, "vector_store": False, "llm": providers.health()["ok"]}
+def health(response: Response):
+    """Liveness + dependency checks. `status` is "ok" (HTTP 200) only when the database and vector store respond; otherwise 503."""
+    if time.monotonic() - _llm["at"] > 15:  # public and unthrottled: do not call the model provider on every hit
+        _llm.update(at=time.monotonic(), ok=providers.health()["ok"])
+    out = {"database": False, "vector_store": False, "llm": _llm["ok"]}
     try:
         with SessionLocal() as db:
             db.execute(text("SELECT 1"))
@@ -94,4 +114,6 @@ def health():
         out["vector_store"] = True
     except Exception:
         pass
-    return {"status": "ok" if out["database"] and out["vector_store"] else "degraded", **out}
+    ok = out["database"] and out["vector_store"]
+    response.status_code = 200 if ok else 503  # so load balancers and uptime checks need not parse the body
+    return {"status": "ok" if ok else "degraded", **out}

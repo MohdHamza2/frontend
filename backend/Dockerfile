@@ -1,4 +1,3 @@
-# NOTE: written but not built or run (Docker was not available on the development machine).
 FROM python:3.11-slim
 WORKDIR /srv
 # libgl1/libglib are needed by the OCR dependency (opencv)

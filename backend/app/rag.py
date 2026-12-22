@@ -160,7 +160,8 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
             fused += [{"chunk_id": i, "score": 0.0, "via": "graph"} for i in ids if i not in have]
             s["entities_hit"], s["added"] = len(out["facts"]), len(ids)
 
-    chunks = {c.id: c for c in db.query(Chunk).filter(Chunk.id.in_([h["chunk_id"] for h in fused]))} if fused else {}
+    wanted = {h["chunk_id"] for h in fused} | {h["chunk_id"] for k in ("dense", "sparse") for h in out["stages"].get(k, [])}
+    chunks = {c.id: c for c in db.query(Chunk).filter(Chunk.id.in_(wanted))} if wanted else {}
     docs = {d.id: d for d in db.query(Document).filter(Document.id.in_({c.doc_id for c in chunks.values()}))} if chunks else {}
     cands, seen = [], set()
     for h in fused:  # dedup identical text (same boilerplate in many docs / overlapping chunks)
@@ -175,16 +176,18 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
                       "kind": c.kind, "text": c.text, "parent_id": c.parent_id, "score": round(h["score"], 4), "via": h.get("via", cfg["mode"])})
     if explore:
         out["stages"]["fused"] = [dict(x) for x in cands]
-        for k in ("dense", "sparse"):
+        for k in ("dense", "sparse"):  # same database permission re-check as the final results: the index payload alone is not trusted
             out["stages"][k] = [{"chunk_id": h["chunk_id"], "score": round(h["score"], 4), "filename": h.get("filename"), "page": h.get("page"),
-                                 "text": chunks[h["chunk_id"]].text if h["chunk_id"] in chunks else (db.get(Chunk, h["chunk_id"]) or Chunk(text="")).text}
-                                for h in out["stages"][k]]
+                                 "text": chunks[h["chunk_id"]].text} for h in out["stages"][k]
+                                if h["chunk_id"] in chunks and chunks[h["chunk_id"]].doc_id in docs and can_read(ctx, docs[chunks[h["chunk_id"]].doc_id])]
 
     if cfg["rerank"] and cands:
         with tr.span("rerank", n=len(cands)) as s:
-            # the section heading gives the cross-encoder the context a bare table row or list item lacks
-            for c, r in zip(cands, providers.rerank(q, [f'{c["section"]}\n{c["text"]}' if c["section"] else c["text"] for c in cands])):
-                c["rerank"] = round(r, 4)
+            pairs = [(i, t) for i, c in enumerate(cands) for t in _rerank_texts(q, c)]
+            for c in cands:
+                c["rerank"] = 0.0
+            for (i, _), r in zip(pairs, providers.rerank(q, [t for _, t in pairs])):
+                cands[i]["rerank"] = max(cands[i]["rerank"], round(r, 4))  # a table scores as its best row
             cands.sort(key=lambda c: -c["rerank"])
             s["top"] = cands[0]["rerank"]
         if explore:
@@ -192,6 +195,11 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
         if cfg["dynamic_k"]:  # keep only evidence that clears the absolute floor and is not far below the best hit
             floor = max(cfg["min_score"], cands[0]["rerank"] * 0.05)
             cands = [c for c in cands if c["rerank"] >= floor]
+    # parents and their quarantine state in two queries, not two per result
+    pids = {c["parent_id"] for c in cands if c["parent_id"]} if cfg["parent_child"] else set()
+    parents = {p.id: p for p in db.query(Chunk).filter(Chunk.id.in_(pids))} if pids else {}
+    # a quarantined passage must not come back in through the parent section of a clean sibling
+    tainted = {r[0] for r in db.query(Chunk.parent_id).filter(Chunk.parent_id.in_(pids), Chunk.suspicious.is_(True))} if pids and cfg["exclude_suspicious"] else set()
     final, parents_seen = [], set()
     for c in cands:
         if len(final) >= cfg["top_k"]:
@@ -201,11 +209,27 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
             if c["parent_id"] in parents_seen:
                 continue
             parents_seen.add(c["parent_id"])
-            parent = db.get(Chunk, c["parent_id"])
-            c["context"] = parent.text if parent else c["text"]
+            parent = parents.get(c["parent_id"])
+            c["context"] = parent.text if parent and c["parent_id"] not in tainted else c["text"]
         final.append(c)
     out["results"] = final
     return out
+
+
+def _rerank_texts(q: str, c: dict) -> list[str]:
+    """What the cross-encoder reads for one candidate. The section heading gives a list item the context it lacks.
+    A whole Markdown table scores near zero even when one row is the answer (measured: 0.007 against 0.99 for the row alone),
+    so a table is also offered as the rows sharing most words with the question, each spelled out as "header: value"."""
+    out = [f'{c["section"]}\n{c["text"]}' if c["section"] else c["text"]]
+    if c["kind"] != "table":
+        return out
+    rows = [[x.strip() for x in ln.strip().strip("|").split("|")] for ln in c["text"].splitlines() if ln.lstrip().startswith("|") and not re.match(r"^[\s|:\-]+$", ln)]
+    if len(rows) < 2:
+        return out
+    qt, head = _tokens(q), rows[0]
+    where = " | ".join(x for x in (re.sub(r"[_\-]+", " ", c["filename"].rsplit(".", 1)[0]), c["section"]) if x)
+    best = sorted(rows[1:], key=lambda r: -len(qt & _tokens(" ".join(r))))[:3]
+    return out + [where + " | " + " | ".join(f"{h}: {v}" for h, v in zip(head, r) if v) for r in best if qt & _tokens(" ".join(r))]
 
 
 SYSTEM = f"""You are a careful enterprise knowledge assistant. Answer ONLY from the numbered sources in the user message.
@@ -217,11 +241,17 @@ Rules:
 - Be concise and specific. Never invent facts, numbers, names or citations."""
 
 
+def attr(s: str) -> str:
+    """File names and headings come from uploads: they may not close the attribute or the tag they sit in."""
+    return re.sub(r'[<>"\r\n]', " ", str(s))[:200]
+
+
 def format_sources(results: list[dict], facts: list[str] | None = None) -> str:
-    parts = [f'<source id="{i}" file="{r["filename"]}"' + (f' page="{r["page"]}"' if r["page"] else "") + (f' section="{r["section"]}"' if r["section"] else "")
-             + f'>\n{r["context"]}\n</source>' for i, r in enumerate(results, 1)]
+    body = lambda t: re.sub(r"</\s*(source|graph_facts)", "<\u200b/\\1", t, flags=re.I)  # noqa: E731  a passage cannot end its own block
+    parts = [f'<source id="{i}" file="{attr(r["filename"])}"' + (f' page="{r["page"]}"' if r["page"] else "") + (f' section="{attr(r["section"])}"' if r["section"] else "")
+             + f'>\n{body(r["context"])}\n</source>' for i, r in enumerate(results, 1)]
     if facts:
-        parts.append("<graph_facts>\n" + "\n".join(facts[:20]) + "\n</graph_facts>")
+        parts.append("<graph_facts>\n" + body("\n".join(facts[:20])) + "\n</graph_facts>")
     return "\n\n".join(parts)
 
 

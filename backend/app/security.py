@@ -5,6 +5,7 @@ import hmac
 import os
 import re
 import secrets
+import threading
 import time
 from collections import defaultdict, deque
 from datetime import timedelta
@@ -15,7 +16,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from .config import settings
-from .db import ApiKey, AuditLog, Document, Org, Trace, User, get_db, now
+from .db import ApiKey, AuditLog, Document, Org, RevokedToken, Trace, User, get_db, now
 
 ROLE_SCOPES = {"viewer": {"read", "query"}, "editor": {"read", "query", "write"}, "admin": {"read", "query", "write", "admin"}}
 API_KEY_PREFIX = "rk_"
@@ -35,8 +36,29 @@ def verify_pw(pw: str, stored: str) -> bool:
     return hmac.compare_digest(dk, hashlib.scrypt(pw.encode(), salt=salt, n=2**14, r=8, p=1))
 
 
+DUMMY_HASH = hash_pw(secrets.token_hex(8))  # verified against when the email is unknown, so login timing does not reveal accounts
+
+
 def make_token(user: User) -> str:
-    return jwt.encode({"sub": str(user.id), "org": user.org_id, "exp": now() + timedelta(minutes=settings.jwt_ttl_minutes)}, settings.secret, "HS256")
+    return jwt.encode({"sub": str(user.id), "org": user.org_id, "ver": user.token_version, "jti": secrets.token_hex(16),
+                       "exp": now() + timedelta(minutes=settings.jwt_ttl_minutes)}, settings.secret, "HS256")
+
+
+def session_claims(request: Request, cookie_only: bool = False) -> dict | None:
+    """The verified claims of the session token on this request, or None (missing, invalid, expired, or an API key)."""
+    auth = "" if cookie_only else request.headers.get("authorization", "")
+    token = auth[7:] if auth.lower().startswith("bearer ") else request.cookies.get("access_token")
+    try:
+        return jwt.decode(token, settings.secret, algorithms=["HS256"]) if token else None
+    except Exception:
+        return None
+
+
+def revoke(db: Session, claims: dict):
+    if claims.get("jti") and not db.get(RevokedToken, claims["jti"]):
+        db.query(RevokedToken).filter(RevokedToken.expires < now()).delete()  # expired rows are useless: keep the table small
+        db.add(RevokedToken(jti=claims["jti"], expires=now() + timedelta(minutes=settings.jwt_ttl_minutes)))
+        db.commit()
 
 
 def new_api_key() -> tuple[str, str, str]:
@@ -50,12 +72,49 @@ _hits: dict[str, deque] = defaultdict(deque)
 
 def rate_limit(key: str, limit: int | None = None, window: int = 60):
     limit = limit or settings.rate_limit_per_min
+    if len(_hits) > 20000:  # idle keys (one per caller) would otherwise accumulate forever
+        for k in [k for k, v in _hits.items() if not v or v[-1] < time.monotonic() - 3600]:
+            del _hits[k]
     q, t = _hits[key], time.monotonic()
     while q and q[0] < t - window:
         q.popleft()
     if len(q) >= limit:
         raise HTTPException(429, "Rate limit exceeded, retry shortly")
     q.append(t)
+
+
+_held: dict[str, list[float]] = defaultdict(list)
+_held_lock = threading.Lock()
+
+
+def hold(key: str, limit: int, ttl: int = 600):
+    """Reserve one of `limit` slots for a long-running request and return the function that frees it, so one caller cannot
+    occupy every worker thread. A slot that is never freed (a stream nobody read) expires after `ttl` seconds."""
+    t = time.monotonic()
+    with _held_lock:
+        live = _held[key] = [s for s in _held[key] if s > t - ttl]
+        if len(live) >= limit:
+            raise HTTPException(429, "Too many requests in progress for this account, wait for one to finish")
+        live.append(t)
+
+    def release():
+        with _held_lock:
+            if t in _held.get(key, []):
+                _held[key].remove(t)
+                if not _held[key]:
+                    del _held[key]
+
+    return release
+
+
+def client_ip(request: Request) -> str:
+    """The caller's address for rate limits and the audit log. Behind N trusted proxies it is the Nth X-Forwarded-For entry
+    from the right; anything further left is whatever the client chose to send."""
+    xff = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+    hops = settings.trusted_proxy_hops
+    if hops and len(xff) >= hops:
+        return xff[-hops][:64]
+    return request.client.host if request.client else "?"
 
 
 class Ctx:
@@ -70,7 +129,8 @@ class Ctx:
         u = self.user
         if u.role == "admin" and self.via != "api_key":
             return None
-        return ["org", f"dept:{u.department}", f"user:{u.id}", f"role:{u.role}"]
+        dept = (u.department or "").strip().lower()  # a blank department is no principal at all, not a shared "dept:"
+        return ["org", f"user:{u.id}", f"role:{u.role}"] + ([f"dept:{dept}"] if dept else [])
 
 
 def current(request: Request, db: Session = Depends(get_db)) -> Ctx:
@@ -89,12 +149,16 @@ def current(request: Request, db: Session = Depends(get_db)) -> Ctx:
         ctx = Ctx(user, set(key.scopes) & ROLE_SCOPES[user.role], "api_key")
     else:
         try:
-            uid = int(jwt.decode(token, settings.secret, algorithms=["HS256"])["sub"])
+            claims = jwt.decode(token, settings.secret, algorithms=["HS256"])
+            uid = int(claims["sub"])
         except Exception:
             raise HTTPException(401, "Invalid or expired session")
         user = db.get(User, uid)
         if not user or not user.active:
             raise HTTPException(401, "Account disabled")
+        # a token without an id cannot be revoked, so it is not accepted (tokens issued before revocation existed)
+        if not claims.get("jti") or claims.get("ver", 0) != user.token_version or db.get(RevokedToken, claims["jti"]):
+            raise HTTPException(401, "Session ended, sign in again")  # signed out, or the password changed since
         ctx = Ctx(user, ROLE_SCOPES[user.role], "session")
     rate_limit(f"u{ctx.user.id}")
     return ctx
@@ -111,22 +175,24 @@ def require(scope: str):
 
 def audit(db: Session, ctx: Ctx | None, action: str, target: str = "", request: Request | None = None, org_id: int = 0, **detail):
     db.add(AuditLog(org_id=ctx.user.org_id if ctx else org_id, user_id=ctx.user.id if ctx else 0, action=action, target=str(target),
-                    detail=detail, ip=request.client.host if request and request.client else ""))
+                    detail=detail, ip=client_ip(request) if request else ""))
     db.commit()
 
 
 def check_upload_quota(db: Session, org: Org, size: int):
-    q = db.query(func.count(Document.id), func.coalesce(func.sum(Document.size), 0)).filter(Document.org_id == org.id, Document.status != "superseded").one()
-    if q[0] >= org.quotas.get("max_docs", 10**9):
+    n = db.query(func.count(Document.id)).filter(Document.org_id == org.id, Document.status != "superseded").scalar()
+    if n >= org.quotas.get("max_docs", 10**9):
         raise HTTPException(402, "Document quota reached for this organization")
-    if (q[1] + size) / 1e6 > org.quotas.get("max_storage_mb", 10**9):
+    used = db.query(func.coalesce(func.sum(Document.size), 0)).filter(Document.org_id == org.id).scalar()  # older versions stay on disk: they count
+    if (used + size) / 1e6 > org.quotas.get("max_storage_mb", 10**9):
         raise HTTPException(402, "Storage quota reached for this organization")
 
 
-def check_query_quota(db: Session, org: Org):
+def check_query_quota(db: Session, org: Org, cost: int = 1):
+    """`cost` is how many queries the request is about to run (an evaluation run asks every question of its dataset)."""
     since = now() - timedelta(days=1)
-    n = db.query(func.count(Trace.id)).filter(Trace.org_id == org.id, Trace.created >= since, Trace.kind != "eval").scalar()
-    if n >= org.quotas.get("daily_queries", 10**9):
+    n = db.query(func.count(Trace.id)).filter(Trace.org_id == org.id, Trace.created >= since).scalar()
+    if n + cost > org.quotas.get("daily_queries", 10**9):
         raise HTTPException(402, "Daily query quota reached for this organization")
 
 

@@ -43,9 +43,12 @@ def embed_dense(texts: list[str], query: bool = False) -> list[list[float]]:
         r = httpx.post(f"{settings.embed_base_url}/embeddings", json={"model": settings.embed_model, "input": texts}, headers=_headers(), timeout=120)
         r.raise_for_status()
         return [d["embedding"] for d in r.json()["data"]]
-    with _lock:
-        m = _dense()
-        return [v.tolist() for v in (m.query_embed(texts) if query else m.embed(texts, batch_size=32))]
+    out = []
+    for i in range(0, len(texts), 64):
+        with _lock:  # taken per batch, so indexing a huge document cannot keep queries waiting
+            m, part = _dense(), texts[i:i + 64]
+            out += [v.tolist() for v in (m.query_embed(part) if query else m.embed(part, batch_size=32))]
+    return out
 
 
 @lru_cache

@@ -17,6 +17,30 @@ const FLAGS: [string, string, string][] = [
   ["exclude_suspicious", "Quarantine suspicious chunks", "Keeps chunks that look like prompt injection out of the context."],
 ];
 
+function Password() {
+  const [f, setF] = useState({ current_password: "", new_password: "" });
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNote(null);
+    try {
+      await api("/auth/password", { body: f });
+      setF({ current_password: "", new_password: "" });
+      setNote({ ok: true, text: "Password changed. Your other sessions were signed out and your API keys were revoked." });
+    } catch (e) { setNote({ ok: false, text: (e as Error).message }); }
+  };
+  return (
+    <Card title="Your password">
+      <form className="grid md:grid-cols-3 gap-4 items-end" onSubmit={submit}>
+        <Field label="Current password"><Input required type="password" autoComplete="current-password" value={f.current_password} onChange={(e) => setF({ ...f, current_password: e.target.value })} /></Field>
+        <Field label="New password" hint="At least 8 characters."><Input required type="password" minLength={8} autoComplete="new-password" value={f.new_password} onChange={(e) => setF({ ...f, new_password: e.target.value })} /></Field>
+        <div><Button type="submit">Change password</Button></div>
+      </form>
+      {note && (note.ok ? <div className="text-xs text-emerald-400 mt-3" role="status">{note.text}</div> : <div className="mt-3"><ErrorNote error={note.text} /></div>)}
+    </Card>
+  );
+}
+
 function Settings() {
   const { ws, workspaces, setWs, reloadWorkspaces, can } = useApp();
   const models = useLoad<J>("/settings/models");
@@ -88,6 +112,7 @@ function Settings() {
           </div>
         )}
       </Card>
+      <Password />
     </Page>
   );
 }

@@ -11,7 +11,7 @@ import time
 
 from . import providers, rag
 from .db import EvalDataset, EvalRun, SessionLocal, User, Workspace
-from .security import ROLE_SCOPES, Ctx
+from .security import Ctx
 
 K_VALUES = (1, 3, 5)
 
@@ -74,14 +74,22 @@ def _mean(xs):
     return round(statistics.fmean(xs), 4) if xs else None
 
 
-def run_eval(run_id: int, user_id: int):
+def fail_interrupted() -> int:
+    """Called at startup: a run whose thread died with the process would otherwise count as in progress forever."""
+    with SessionLocal() as db:
+        n = db.query(EvalRun).filter(EvalRun.status.in_(["queued", "running"])).update({"status": "failed", "error": "Interrupted by a restart, start it again"}, synchronize_session=False)
+        db.commit()
+    return n
+
+
+def run_eval(run_id: int, user_id: int, scopes: set[str], via: str):
     """Runs in a background thread. config: retrieval overrides + {generate: bool, judge: bool}."""
     db = SessionLocal()
     run = db.get(EvalRun, run_id)
     try:
         ds, user = db.get(EvalDataset, run.dataset_id), db.get(User, user_id)
         ws = db.get(Workspace, ds.workspace_id)
-        ctx = Ctx(user, ROLE_SCOPES[user.role], "session")
+        ctx = Ctx(user, scopes, via)  # the run sees exactly what the credential that started it may read
         cfg = {**rag.ws_config(ws, run.config), "rewrite": False}
         gen, use_judge = bool(run.config.get("generate")), bool(run.config.get("judge"))
         run.status = "running"
@@ -113,7 +121,7 @@ def run_eval(run_id: int, user_id: int):
                 usage[k] = usage.get(k, 0) + tr.usage.get(k, 0)
             rows.append(row)
             run.progress, run.results = (i + 1) / len(ds.items), list(rows)
-            db.commit()
+            tr.save(db, ctx, "eval", ws.id, item["question"], abstained=row["abstained"])  # commits; counts towards the daily query quota
         keys = [f"{m}@{k}" for m in ("recall", "precision", "ndcg") for k in K_VALUES] + ["mrr", "citation_correctness", "citation_precision", "answer_f1",
                                                                                           "faithfulness", "answer_relevance", "correctness"]
         ans = [x for x in rows if x["answerable"]]

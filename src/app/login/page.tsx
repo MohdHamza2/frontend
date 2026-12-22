@@ -2,13 +2,14 @@
 import { Lock } from "lucide-react";
 import { useState } from "react";
 import { Button, ErrorNote, Field, Input } from "@/components/ui";
-import { api } from "@/lib/api";
+import { api, J, useLoad } from "@/lib/api";
 
 export default function Login() {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [f, setF] = useState({ org_name: "", name: "", email: "", password: "" });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const signup = useLoad<J>("/auth/config").data?.registration_open === true;  // closed once the first organization exists, unless the operator opens it
   const set = (k: string) => (e: React.ChangeEvent<HTMLInputElement>) => setF({ ...f, [k]: e.target.value });
 
   const submit = async (e: React.FormEvent) => {
@@ -50,9 +51,11 @@ export default function Login() {
           </Field>
           <ErrorNote error={error} />
           <Button type="submit" busy={busy} className="w-full py-2.5">{mode === "login" ? "Sign in" : "Create organization"}</Button>
-          <button type="button" onClick={() => { setMode(mode === "login" ? "register" : "login"); setError(""); }} className="w-full text-xs text-neutral-500 hover:text-indigo-400">
-            {mode === "login" ? "New here? Create an organization" : "Already have an account? Sign in"}
-          </button>
+          {(signup || mode === "register") && (
+            <button type="button" onClick={() => { setMode(mode === "login" ? "register" : "login"); setError(""); }} className="w-full text-xs text-neutral-500 hover:text-indigo-400">
+              {mode === "login" ? "New here? Create an organization" : "Already have an account? Sign in"}
+            </button>
+          )}
         </form>
       </div>
     </div>

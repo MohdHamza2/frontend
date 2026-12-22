@@ -51,6 +51,12 @@ def upsert(points: list[dict]):
             vector={"dense": p["dense"], "sparse": qm.SparseVector(indices=p["sparse"][0], values=p["sparse"][1])}) for p in points])
 
 
+def set_acl(doc_id: int, acl: list[str]):
+    """Keep the retrieval-time filter in step with the database."""
+    with _lock:
+        client().set_payload(COLLECTION, payload={"acl": acl}, points=qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=doc_id))]))
+
+
 def delete_doc(doc_id: int):
     with _lock:
         client().delete(COLLECTION, qm.FilterSelector(filter=qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=doc_id))])))

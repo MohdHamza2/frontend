@@ -11,7 +11,9 @@ export const visibility = (acl: string[]) => (acl.includes("org") ? "Everyone" :
 
 export default function Knowledge() {
   const { ws, can, user } = useApp();
-  const { data: docs, error, loading, reload } = useLoad<J[]>(`/documents?workspace_id=${ws.id}`, 1500, (d) => d.some(busyDoc));
+  const [find, setFind] = useState("");
+  const [shown, setShown] = useState(200);  // a workspace can hold thousands of documents: page them instead of rendering every row
+  const { data: docs, error, loading, reload } = useLoad<J[]>(`/documents?workspace_id=${ws.id}&limit=${shown}&q=${encodeURIComponent(find)}`, 1500, (d) => d.some(busyDoc));
   const fileRef = useRef<HTMLInputElement>(null);
   const [opts, setOpts] = useState({ visibility: "org", department: user.department, chunk_strategy: "" });
   const [url, setUrl] = useState("");
@@ -68,7 +70,7 @@ export default function Knowledge() {
               <Button busy={busy} onClick={() => fileRef.current?.click()} className="w-full"><Upload className="w-4 h-4" />Upload files</Button>
             </div>
           </div>
-          <form className="flex gap-2 mt-4" onSubmit={(e) => { e.preventDefault(); act(() => api("/documents/import-url", { body: { url, workspace_id: ws.id, visibility: opts.visibility === "department" ? "org" : opts.visibility } }), "Importing"); setUrl(""); }}>
+          <form className="flex gap-2 mt-4" onSubmit={(e) => { e.preventDefault(); act(() => api("/documents/import-url", { body: { url, workspace_id: ws.id, visibility: opts.visibility, department: opts.department } }), "Importing"); setUrl(""); }}>
             <Input type="url" required placeholder="Or import a public web page or PDF by URL: https://..." value={url} onChange={(e) => setUrl(e.target.value)} />
             <Button variant="ghost" type="submit"><Globe className="w-4 h-4" />Import</Button>
           </form>
@@ -77,7 +79,11 @@ export default function Knowledge() {
         </Card>
       ) : <div className="text-xs text-neutral-500">Your role is read-only: ask an editor or admin to add documents.</div>}
 
-      <Card title={`Documents${docs ? ` (${docs.length})` : ""}`} action={<Button small variant="ghost" onClick={reload}><RefreshCw className="w-3.5 h-3.5" />Refresh</Button>}>
+      <Card title={`Documents${docs ? ` (${docs.length === shown ? `first ${shown}` : docs.length})` : ""}`} action={
+        <div className="flex items-center gap-2">
+          <Input aria-label="Find a document by name" placeholder="Find by name..." className="w-48" value={find} onChange={(e) => { setFind(e.target.value); setShown(200); }} />
+          <Button small variant="ghost" onClick={reload}><RefreshCw className="w-3.5 h-3.5" />Refresh</Button>
+        </div>}>
         <ErrorNote error={error} retry={reload} />
         {loading ? <Spinner /> : (
           <Table head={["Name", "Status", "Pages", "Chunks", "Size", "Access", "Uploaded", ""]}
@@ -101,8 +107,9 @@ export default function Knowledge() {
                 </div>
               ),
             ])}
-            empty={<Empty title="This workspace has no documents">Upload a file above. It is parsed, chunked, embedded and indexed in the background, and progress shows here.</Empty>} />
+            empty={find ? <Empty title="No document name matches" /> : <Empty title="This workspace has no documents">Upload a file above. It is parsed, chunked, embedded and indexed in the background, and progress shows here.</Empty>} />
         )}
+        {docs?.length === shown && <div className="mt-3"><Button small variant="ghost" onClick={() => setShown(shown + 200)}>Show more</Button></div>}
       </Card>
     </Page>
   );

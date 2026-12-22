@@ -1,0 +1,25 @@
+# Entry point of the compose stack. SITE_ADDRESS=:80 serves plain HTTP; set it to a public host name
+# (and publish ports 80 and 443) and Caddy obtains and renews a TLS certificate for it.
+# Caddy replaces any X-Forwarded-For a client sends with the address it actually saw, which is what
+# the API's rate limits and audit log rely on (TRUSTED_PROXY_HOPS=1).
+{$SITE_ADDRESS::80} {
+	encode zstd gzip
+	# The API refuses large bodies from their Content-Length; this also stops one sent without that header.
+	@upload path /api/v1/documents/upload-doc
+	@rest not path /api/v1/documents/upload-doc
+	request_body @upload {
+		max_size {$MAX_UPLOAD_BODY:60MB}
+	}
+	request_body @rest {
+		max_size 2MB
+	}
+	@api path /api/v1/* /health
+	handle @api {
+		reverse_proxy backend:8000 {
+			flush_interval -1 # answers stream as NDJSON
+		}
+	}
+	handle {
+		reverse_proxy frontend:3000
+	}
+}

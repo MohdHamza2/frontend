@@ -99,17 +99,20 @@ def split_semantic(text: str, size: int) -> list[str]:
     sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n{2,}", text) if s.strip()]
     if len(sents) < 3:
         return split_recursive(text, size, 0)
-    vecs = providers.embed_dense(sents)
-    sims = [sum(a * b for a, b in zip(vecs[i], vecs[i + 1])) for i in range(len(sents) - 1)]  # bge vectors are unit-norm
-    cut = sorted(sims)[max(0, int(len(sims) * 0.25) - 1)]  # break at the 25% weakest transitions
-    out, cur = [], sents[0]
-    for s, sim in zip(sents[1:], sims):
-        if sim <= cut or len(cur) + len(s) + 1 > size:
-            out.append(cur)
-            cur = s
-        else:
-            cur += " " + s
-    out.append(cur)
+    out = []
+    for w in range(0, len(sents), 2000):  # windows bound the memory one document can take; a window edge is a forced break
+        part = sents[w:w + 2000]
+        vecs = providers.embed_dense(part)
+        sims = [sum(a * b for a, b in zip(vecs[i], vecs[i + 1])) for i in range(len(part) - 1)]  # bge vectors are unit-norm
+        cut = sorted(sims)[max(0, int(len(sims) * 0.25) - 1)] if sims else 0  # break at the 25% weakest transitions
+        cur = part[0]
+        for s, sim in zip(part[1:], sims):
+            if sim <= cut or len(cur) + len(s) + 1 > size:
+                out.append(cur)
+                cur = s
+            else:
+                cur += " " + s
+        out.append(cur)
     return [p for o in out for p in split_recursive(o, size, 0)]
 
 
