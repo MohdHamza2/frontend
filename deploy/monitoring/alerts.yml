@@ -1,0 +1,44 @@
+# Alerts on what users feel. Two severities: page (act now) and ticket (act this week). Each has a runbook in docs/runbooks.md.
+# Queue and dependency gauges are read from the database by every replica, hence max().
+groups:
+  - name: rag
+    rules:
+      - alert: ApiDown
+        expr: absent(up{job="api"} == 1)
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "No API replica answers its metrics endpoint", runbook: "docs/runbooks.md#apidown" }
+      - alert: ApiErrorRate
+        expr: sum(rate(http_request_duration_seconds_count{status=~"5.."}[5m])) / sum(rate(http_request_duration_seconds_count[5m])) > 0.02
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "More than 2% of API requests fail with a server error", runbook: "docs/runbooks.md#apierrorrate" }
+      - alert: DependencyDown
+        expr: max by (name) (dependency_up{name=~"database|vector_store"}) == 0
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "{{ $labels.name }} does not answer: the API returns 503", runbook: "docs/runbooks.md#dependencydown" }
+      - alert: ModelProviderFailing
+        expr: sum(rate(llm_request_duration_seconds_count{outcome="error"}[5m])) / sum(rate(llm_request_duration_seconds_count[5m])) > 0.1 or max(dependency_up{name="llm"}) == 0
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "The model provider is down or failing: questions get no answers", runbook: "docs/runbooks.md#modelproviderfailing" }
+      - alert: JobQueueStuck
+        expr: max(job_oldest_queued_seconds) > 600
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "A document has waited more than 10 minutes to be indexed", runbook: "docs/runbooks.md#jobqueuestuck" }
+      - alert: JobsFailing
+        expr: sum(increase(job_duration_seconds_count{outcome="failed"}[30m])) > 5
+        labels: { severity: ticket }
+        annotations: { summary: "More than five indexing jobs failed in 30 minutes", runbook: "docs/runbooks.md#jobsfailing" }
+      - alert: SearchSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(rag_stage_duration_seconds_bucket{stage=~"search|rerank"}[10m]))) > 5
+        for: 10m
+        labels: { severity: ticket }
+        annotations: { summary: "95% of retrieval stages take longer than 5 seconds", runbook: "docs/runbooks.md#searchslow" }
+      - alert: SharedLimitsUnavailable
+        expr: max(dependency_up{name="redis"}) == 0
+        for: 10m
+        labels: { severity: ticket }
+        annotations: { summary: "Redis is down: rate limits are counted per replica instead of once", runbook: "docs/runbooks.md#sharedlimitsunavailable" }

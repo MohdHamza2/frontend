@@ -1,0 +1,8 @@
+# Test only, and the pattern for a real deployment behind a load balancer: tell Caddy which upstream addresses are
+# proxies it may believe (here Docker's private ranges), import the shipped file, and set TRUSTED_PROXY_HOPS=2 on the API.
+{
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+import /etc/caddy/Caddyfile.shipped

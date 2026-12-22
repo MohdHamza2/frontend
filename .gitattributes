@@ -1,2 +1,5 @@
+# scripts and proxy configs run inside Linux containers: never check them out with CRLF line endings
 *.sh text eol=lf
-deploy/Caddyfile text eol=lf
+deploy/** text eol=lf
+Dockerfile text eol=lf
+*.yml text eol=lf

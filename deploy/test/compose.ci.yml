@@ -1,0 +1,12 @@
+# Overlay for CI and smoke tests: replaces the model provider with deploy/test/stub_llm.py so the stack runs without a GPU.
+#   docker compose -f docker-compose.yml -f deploy/test/compose.ci.yml up -d --build --wait
+services:
+  llm:
+    image: python:3.11-slim
+    command: ["python", "/stub_llm.py"]
+    volumes: ["./deploy/test/stub_llm.py:/stub_llm.py:ro"]
+  backend:
+    environment: { LLM_BASE_URL: "http://llm:8080/v1", LLM_MODEL: stub }
+    depends_on: { llm: { condition: service_started } }
+  worker:
+    environment: { LLM_BASE_URL: "http://llm:8080/v1", LLM_MODEL: stub }

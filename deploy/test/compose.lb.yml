@@ -1,0 +1,14 @@
+# Overlay for the proxy-chain check (deploy/test/proxy_check.sh): a second proxy stands in front of the stack's own,
+# as a load balancer would. Nothing is published on the host.
+services:
+  lb:
+    image: caddy:2-alpine
+    volumes: ["./deploy/test/Caddyfile.lb:/etc/caddy/Caddyfile:ro"]
+    depends_on: [proxy]
+  backend:
+    environment: { TRUSTED_PROXY_HOPS: "2" }
+  proxy:
+    ports: !reset []
+    volumes:
+      - ./deploy/test/Caddyfile.behind-lb:/etc/caddy/Caddyfile:ro
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile.shipped:ro

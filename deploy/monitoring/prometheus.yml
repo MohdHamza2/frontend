@@ -1,0 +1,13 @@
+# Scrapes every API replica and worker through Docker's DNS, so scaled services are found without editing this file.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+rule_files: ["/etc/prometheus/alerts.yml"]
+alerting:
+  alertmanagers:
+    - static_configs: [{ targets: ["alertmanager:9093"] }]
+scrape_configs:
+  - job_name: api
+    dns_sd_configs: [{ names: ["backend"], type: A, port: 8000, refresh_interval: 15s }]
+  - job_name: worker
+    dns_sd_configs: [{ names: ["worker"], type: A, port: 9100, refresh_interval: 15s }]

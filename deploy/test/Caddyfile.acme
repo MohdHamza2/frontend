@@ -1,0 +1,7 @@
+# Test only: the shipped Caddyfile, with certificates requested from the local ACME test server (Pebble) instead of
+# Let's Encrypt. Everything after the request (challenge, issuance, HTTPS, redirect) is what production does.
+{
+	acme_ca https://pebble:14000/dir
+	acme_ca_root /pebble-ca.pem
+}
+import /etc/caddy/Caddyfile.shipped

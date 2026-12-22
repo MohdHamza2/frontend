@@ -1,0 +1,19 @@
+# Overlay for the TLS check (deploy/test/tls_check.sh): the proxy serves https://rag.test with a certificate it obtains
+# over ACME from a local test certificate authority (Pebble). Nothing is published on the host.
+services:
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:2.6.0
+    command: ["-config", "/pebble-config.json", "-dnsserver", "127.0.0.11:53"]  # Docker's resolver, so it finds rag.test
+    environment: { PEBBLE_VA_NOSLEEP: "1", PEBBLE_WFE_NONCEREJECT: "0" }
+    volumes: ["./deploy/test/pebble-config.json:/pebble-config.json:ro"]
+  backend:
+    environment: { COOKIE_SECURE: "true" }
+  proxy:
+    environment: { SITE_ADDRESS: rag.test }
+    ports: !reset []
+    volumes:
+      - ./deploy/test/Caddyfile.acme:/etc/caddy/Caddyfile:ro
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile.shipped:ro
+      - ./deploy/test/.pebble-ca.pem:/pebble-ca.pem:ro
+    depends_on: [pebble]
+    networks: { default: { aliases: [rag.test] } }
