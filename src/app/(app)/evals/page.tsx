@@ -9,7 +9,7 @@ const SAMPLE = JSON.stringify([{ question: "How many days of annual leave do emp
   { question: "What is the CEO's favourite colour?", expected: "", qtype: "unanswerable", gold: [] }], null, 1);
 const METRICS: [string, string][] = [["recall@5", "Recall@5"], ["precision@5", "Precision@5"], ["mrr", "MRR"], ["ndcg@5", "nDCG@5"], ["abstention_accuracy", "Abstention accuracy"],
   ["false_abstain_rate", "False abstain rate"], ["unanswerable_abstain_rate", "Unanswerable abstained"], ["citation_correctness", "Citation correctness"], ["citation_precision", "Citation precision"],
-  ["answer_f1", "Answer F1"], ["faithfulness", "Faithfulness (judge)"], ["answer_relevance", "Answer relevance (judge)"], ["correctness", "Correctness (judge)"],
+  ["answer_f1", "Answer F1"], ["answer_exact", "Expected answer present"], ["faithfulness", "Faithfulness (judge)"], ["answer_relevance", "Answer relevance (judge)"], ["correctness", "Correctness (judge)"],
   ["retrieval_ms_p50", "Retrieval p50 (ms)"], ["retrieval_ms_p95", "Retrieval p95 (ms)"], ["generation_ms_avg", "Generation avg (ms)"], ["tokens_in", "Tokens in"], ["tokens_out", "Tokens out"],
   ["cost_usd", "Cost (USD)"], ["cost_per_successful_answer", "Cost per successful answer"]];
 const num = (v: unknown) => (typeof v === "number" ? (Number.isInteger(v) ? String(v) : v.toFixed(3)) : "-");

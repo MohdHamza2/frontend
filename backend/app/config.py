@@ -16,6 +16,17 @@ class Settings(BaseSettings):
     jwt_secret: str = ""  # empty = generated once and persisted in data_dir/jwt.secret
     jwt_ttl_minutes: int = 720
     cookie_secure: bool = False  # set true behind HTTPS
+    public_url: str = ""  # the address people open, e.g. https://rag.example.com: single sign-on redirects go there
+    # Single sign-on (OpenID Connect), see app/sso.py. On when issuer, client id and public_url are set.
+    oidc_issuer: str = ""
+    oidc_client_id: str = ""
+    oidc_client_secret: str = ""  # empty for a public client (PKCE is always used)
+    oidc_scopes: str = "openid email profile"
+    oidc_label: str = "Sign in with SSO"
+    oidc_auto_provision: bool = True  # create an account, with oidc_default_role, at a first sign-in; only when oidc_allowed_domains says whose
+    oidc_default_role: str = "viewer"  # viewer or editor; admins are made by an admin
+    oidc_allowed_domains: str = ""  # comma-separated email domains that may sign in and get an account; "*" = any address the provider vouches for; empty = existing accounts only
+    oidc_require_verified_email: bool = True
     storage_encryption_key: str = ""  # Fernet key; when set, stored originals are encrypted at rest
     cors_origins: str = "http://localhost:3000"
     # Sign-up creates a new organization. The first one is always allowed (first run); after that only when this is true.
@@ -47,6 +58,8 @@ class Settings(BaseSettings):
     # Threads each local model uses for one call. The library default (one per core) was measured at 5x the CPU for no gain:
     # reranking 30 passages took 523 ms and 10 s of CPU, against 493 ms and 2 s of CPU with 4. 0 = library default.
     model_threads: int = 4
+    graph_builds_per_hour: int = 20  # per organization: a graph costs one model call per chunk and does not count against the query quota
+    pdf_tables: str = "ruled"  # off | ruled (tables drawn with lines, cheap) | docling (also tables without lines: needs requirements-docling.txt, seconds per page)
     db_pool_size: int = 10  # with db_max_overflow: connections one process may hold; at least the request threads (40)
     db_max_overflow: int = 30
     # Searches and answers in flight per API process. Model calls run one at a time in a process, so more only queue;
@@ -96,6 +109,7 @@ DEFAULT_RETRIEVAL = {
     "dynamic_k": True,
     "parent_child": True,
     "graph": False,
+    "graph_two_hop": False,  # also follow the entities the first step leads to (multi-hop questions)
     "min_score": 0.002,  # rerank probability below which evidence is dropped (calibrated on benchmarks/, see docs)
     "exclude_suspicious": True,
     "chunk_strategy": "auto",  # auto | recursive | fixed | semantic | section | page

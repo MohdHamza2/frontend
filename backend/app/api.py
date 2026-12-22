@@ -512,7 +512,7 @@ def build_graph(doc_id: int, request: Request, ctx: Ctx = Depends(require("write
     d = get_doc(db, ctx, doc_id)
     _owner_or_admin(ctx, [d], "build a graph for")
     check_query_quota(db, db.get(Org, ctx.user.org_id))
-    rate_limit(f"graph:{ctx.user.org_id}", 20, 3600)  # one LLM call per chunk, and it does not use up the query quota
+    rate_limit(f"graph:{ctx.user.org_id}", settings.graph_builds_per_hour, 3600)  # one LLM call per chunk, and it does not use up the query quota
     if d.status != "ready":
         raise HTTPException(409, "Document is not indexed yet")
     job = _start_job(db, d, "graph")
