@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     rerank_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
 
     max_upload_mb: int = 50
-    rate_limit_per_min: int = 120
+    rate_limit_per_min: int = 300
     ingest_workers: int = 2
     ingest_max_attempts: int = 3
 

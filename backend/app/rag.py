@@ -182,7 +182,8 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
 
     if cfg["rerank"] and cands:
         with tr.span("rerank", n=len(cands)) as s:
-            for c, r in zip(cands, providers.rerank(q, [c["text"] for c in cands])):
+            # the section heading gives the cross-encoder the context a bare table row or list item lacks
+            for c, r in zip(cands, providers.rerank(q, [f'{c["section"]}\n{c["text"]}' if c["section"] else c["text"] for c in cands])):
                 c["rerank"] = round(r, 4)
             cands.sort(key=lambda c: -c["rerank"])
             s["top"] = cands[0]["rerank"]

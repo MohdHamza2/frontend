@@ -73,3 +73,13 @@ def test_injection_scan_and_classifier():
 def test_password_hashing():
     h = security.hash_pw("s3cret-pass")
     assert security.verify_pw("s3cret-pass", h) and not security.verify_pw("wrong", h) and "s3cret" not in h
+
+
+def test_heading_only_chunks_are_dropped():
+    from app.chunking import chunk
+    from app.parsing import Element
+    els = [Element("Error codes", 1, "Error codes"), Element("| Code | Meaning |\n|---|---|\n| E1 | Hot |", 1, "Error codes", "table"),
+           Element("Notes", 1, "Notes"), Element("Keep the arm clean.", 1, "Notes")]
+    texts = [c.text for c in chunk(els)[1]]
+    assert "Error codes" not in texts and any("E1" in t for t in texts) and any("Keep the arm clean" in t for t in texts)
+    assert [c.text for c in chunk([Element("Title only", 1, "Title only")])[1]] == ["Title only"]  # never drop everything

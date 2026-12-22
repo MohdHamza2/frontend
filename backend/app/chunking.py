@@ -162,4 +162,6 @@ def chunk(elements: list[Element], strategy: str = "auto", size: int = 800, over
                 continue
             parents.append(Piece(ptext, first.page, first.section, "parent"))
             children += [Piece(k, first.page, first.section, "text", len(parents) - 1) for k in kids]
-    return parents, children
+    # A heading whose body is a table/code block ends up alone; it matches queries on its words but carries no answer.
+    kept = [c for c in children if not (c.kind == "text" and c.parent is None and c.section and c.text.strip().lstrip("# ").strip() == c.section.strip())]
+    return parents, kept or children
