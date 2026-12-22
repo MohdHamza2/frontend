@@ -14,7 +14,7 @@ Last updated 2026-12-22. Branch `feat/knowledge-platform` (local only, not pushe
 | 6 | Evaluation and observability | Done without Ragas and OpenTelemetry (see below) |
 | 7 | Multimodal and GraphRAG | OCR and page evidence done and measured; vision captions and graph written, graph tested with a stubbed model only |
 | 8 | Agentic workflows | Done; run live against `qwen3:8b` |
-| 9 | UI and hardening | 13 pages done; container files written but never run |
+| 9 | UI and hardening | 13 pages done; container stack built and smoke-tested |
 
 ## Verification actually performed
 
@@ -23,7 +23,7 @@ Last updated 2026-12-22. Branch `feat/knowledge-platform` (local only, not pushe
 | Backend tests (`pytest tests`) | **44 passed** in 72 s. Real parsing, embeddings, Qdrant and SQLite; the answer model is stubbed |
 | Frontend `npm run lint` | Clean |
 | Frontend `npx tsc --noEmit` and `npm run build` | Clean; 15 routes |
-| `docker compose config` | Compose file parses. **Images were not built**: Docker Desktop would not start on the development machine |
+| Docker stack (`docker compose up --build`) | Both images build. From empty volumes: sign-up, 12 sample files indexed (including the two OCR files) into a Qdrant 1.21 server with all 6 payload indexes, cited answers, a correct refusal, SQL agent, Word export, data and login survive a backend restart, backend runs as non-root, no errors in the backend log. UI checked in the browser (sign-in, dashboard, chat) |
 | Alembic baseline | `upgrade head` on an empty database, then `alembic check`: no drift from the models |
 | Browser walk-through (Next dev server → proxy → backend → Ollama `qwen3:8b`) | Create organization, sign-in redirect, upload through the UI, dashboard, knowledge list, document inspector, chat with streamed cited answer, evidence card with page image, abstention, search explorer, evaluation studio (import dataset, two runs, comparison, run detail), analytics, traces, settings, integrations, admin all rendered real data; the only console errors were the expected 401s before sign-in |
 | Live model runs through the API | Agent mode (listed tables, ran SQL, used the calculator: correct total), research mode (plan and cited report), document comparison (cited similarities and differences) |
@@ -33,6 +33,8 @@ A second pass exercised the remaining actions in the browser: create an API key 
 That pass found one defect, now fixed with a test: document comparison with no focus text reported "Confidence 0%" on a correct answer, because confidence was scaled by how well the documents matched a generic placeholder query. Comparison confidence now reflects citation support only.
 
 Still not exercised in the browser: URL import, building a knowledge graph, changing a document's permissions, deactivating a user, revoking a key. Their endpoints are covered by API tests.
+
+The Docker run found two defects, both fixed with tests: a startup race in which two first callers both tried to create the Qdrant collection (a 409 from a server), and a Qdrant server image nine minor versions behind the client. It also showed that the original backend's Word export of a conversation had no equivalent; `GET /chat/export/{id}` and an export link in the chat sidebar restore it.
 
 ## Benchmark
 
@@ -76,8 +78,8 @@ Changes made on benchmark evidence:
 
 **Built but not verified**
 
-- `Dockerfile`s and `docker-compose.yml`: never built.
-- PostgreSQL and a Qdrant server: supported by configuration, never run. Embedded Qdrant ignores payload indexes, so tenant-index performance is unmeasured.
+- PostgreSQL: supported by configuration, never run. The Docker stack still uses SQLite in a volume.
+- A Qdrant server has only been run with the 28-chunk sample corpus, so tenant-index performance is unmeasured.
 - Vision-model captions (`VISION_MODEL`): code path exists, never run.
 - GraphRAG: tested with a stubbed model, not with a real one, and not benchmarked. Extraction is capped at 80 chunks per document.
 - Behaviour at scale: nothing larger than a few dozen chunks has been indexed. Analytics aggregates in Python and will need SQL roll-ups past roughly 100k traces.
@@ -91,4 +93,4 @@ Changes made on benchmark evidence:
 
 ## Deployment readiness
 
-Ready for a single-machine internal pilot with local models. Not ready for multi-instance production until the container path, PostgreSQL and a Qdrant server have been run and load-tested, HTTPS is in front, and a security review has been done.
+Ready for a single-machine internal pilot with local models. Not ready for multi-instance production until PostgreSQL has been run and the stack has been load-tested, HTTPS is in front, and a security review has been done.

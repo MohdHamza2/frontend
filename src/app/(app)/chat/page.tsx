@@ -1,5 +1,5 @@
 "use client";
-import { Plus, Send, Square, Trash2 } from "lucide-react";
+import { Download, Plus, Send, Square, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Answer, Turn, useStream } from "@/components/Answer";
 import { Button, cx, Empty, ErrorNote, Input, Page, Select } from "@/components/ui";
@@ -57,6 +57,7 @@ export default function Chat() {
           {mine.map((s) => (
             <div key={s.id} className={cx("group flex items-center rounded-lg text-xs", s.id === sid ? "bg-indigo-500/15 text-indigo-200" : "text-neutral-400 hover:bg-neutral-800/60")}>
               <button className="flex-1 text-left px-3 py-2 truncate" onClick={() => open(s.id)}>{s.title || "Untitled"}</button>
+              <a aria-label="Export conversation as Word" title="Export as Word" href={`/api/v1/chat/export/${s.id}`} download className="px-1 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-indigo-300"><Download className="w-3.5 h-3.5" /></a>
               <button aria-label="Delete conversation" className="px-2 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-red-400" onClick={() => remove(s.id)}><Trash2 className="w-3.5 h-3.5" /></button>
             </div>
           ))}

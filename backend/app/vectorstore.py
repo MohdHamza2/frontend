@@ -15,8 +15,17 @@ COLLECTION = "chunks"
 _lock = threading.Lock()  # embedded (local) Qdrant is not thread-safe; harmless against a server
 
 
-@lru_cache
+_init_lock = threading.Lock()
+
+
 def client() -> QdrantClient:
+    # lru_cache alone lets two first callers (startup warm-up and a request) both create the collection: a 409 from a server
+    with _init_lock:
+        return _client()
+
+
+@lru_cache
+def _client() -> QdrantClient:
     c = QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key or None) if settings.qdrant_url \
         else QdrantClient(path=str(settings.data / "qdrant"))
     if not c.collection_exists(COLLECTION):

@@ -144,6 +144,13 @@ def test_chat_stream_with_citations(admin):
     msgs = admin.get(f"/chat/sessions/{sid}").json()["messages"]
     assert [m["role"] for m in msgs] == ["user", "assistant"] and msgs[1]["meta"]["sources"]
     assert any(s["id"] == sid for s in admin.get("/chat/sessions").json())
+    import io
+
+    from docx import Document as Docx
+    r = admin.get(f"/chat/export/{sid}")
+    assert r.status_code == 200 and "attachment" in r.headers["content-disposition"]
+    text = "\n".join(p.text for p in Docx(io.BytesIO(r.content)).paragraphs)
+    assert msgs[0]["content"] in text and msgs[1]["content"][:40] in text
     assert admin.post("/chat/feedback", json={"trace_id": f["trace_id"], "rating": 1}).status_code == 200
     trace = admin.get(f"/traces/{f['trace_id']}").json()
     assert trace["feedback"][0]["rating"] == 1 and trace["tokens_in"] > 0 and any(s["name"] == "generate" for s in trace["spans"])

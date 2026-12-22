@@ -83,3 +83,43 @@ def test_heading_only_chunks_are_dropped():
     texts = [c.text for c in chunk(els)[1]]
     assert "Error codes" not in texts and any("E1" in t for t in texts) and any("Keep the arm clean" in t for t in texts)
     assert [c.text for c in chunk([Element("Title only", 1, "Title only")])[1]] == ["Title only"]  # never drop everything
+
+
+def test_vector_client_is_created_once_under_concurrency(monkeypatch):
+    import threading
+    import time
+    from functools import lru_cache
+
+    from app import vectorstore
+
+    made, state = [], {"exists": False}
+
+    class Fake:
+        def __init__(self, **_):
+            made.append(self)
+
+        def collection_exists(self, _):
+            time.sleep(0.05)
+            return state["exists"]
+
+        def create_collection(self, *_, **__):
+            assert not state["exists"], "collection created twice"
+            state["exists"] = True
+
+        def create_payload_index(self, *_, **__):
+            pass
+
+    monkeypatch.setattr(vectorstore, "QdrantClient", Fake)
+    monkeypatch.setattr(vectorstore, "_client", lru_cache(vectorstore._client.__wrapped__))  # fresh cache; the real client is restored after
+    errors = []
+
+    def call():
+        try:
+            vectorstore.client()
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=call) for _ in range(8)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert not errors and len(made) == 1

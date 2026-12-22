@@ -10,6 +10,7 @@ COPY migrations ./migrations
 COPY alembic.ini .
 RUN useradd -m app && mkdir /data && chown app /data
 USER app
-ENV DATA_DIR=/data
+# keep downloaded retrieval models in the data volume so a recreated container does not fetch them again
+ENV DATA_DIR=/data FASTEMBED_CACHE_PATH=/data/models
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,4 +1,4 @@
-# NOTE: written but not run (Docker was not available on the development machine). Verified path: the local run in README.md.
+# Built and smoke-tested with Docker Desktop (see PROGRESS.md). Set JWT_SECRET; FRONTEND_PORT changes the published port (default 3000).
 # Expects an OpenAI-compatible model endpoint; by default Ollama on the host.
 services:
   backend:
@@ -18,10 +18,11 @@ services:
     build:
       context: .
       args: { BACKEND_URL: "http://backend:8000" }
-    ports: ["3000:3000"]
+    ports: ["${FRONTEND_PORT:-3000}:3000"]
     depends_on: [backend]
   qdrant:
-    image: qdrant/qdrant:v1.12.4
+    # same minor version as the qdrant-client in the backend image; a mismatch logs a compatibility warning
+    image: qdrant/qdrant:v1.21.0
     volumes: ["qdrant-data:/qdrant/storage"]
 volumes:
   backend-data:

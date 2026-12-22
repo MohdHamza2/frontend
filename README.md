@@ -106,4 +106,6 @@ After changing a model: `alembic revision --autogenerate -m "..."`.
 JWT_SECRET=$(openssl rand -hex 32) docker compose up --build
 ```
 
-**The container files have not been built or run** (Docker was unavailable during development); the verified path is the local run above. Before production use: serve over HTTPS with `COOKIE_SECURE=true`, set `JWT_SECRET` and `STORAGE_ENCRYPTION_KEY`, back up `DATA_DIR`, and read the limitations in `PROGRESS.md`.
+The app is then on http://localhost:3000; set `FRONTEND_PORT` to publish another port. The backend expects an OpenAI-compatible model endpoint and defaults to Ollama on the host (`LLM_BASE_URL`, `LLM_MODEL`). The first start downloads the retrieval models (about 150 MB) into the data volume.
+
+This stack was built and smoke-tested once on Docker Desktop (results in `PROGRESS.md`); it has not been load-tested. Before production use: serve over HTTPS with `COOKIE_SECURE=true`, set `JWT_SECRET` and `STORAGE_ENCRYPTION_KEY`, back up `DATA_DIR`, and read the limitations in `PROGRESS.md`.

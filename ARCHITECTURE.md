@@ -78,7 +78,7 @@ Upload → validate (extension allow-list, magic bytes, size, quota) → store o
 
 | Decision | Why | Limit / when to change |
 |---|---|---|
-| SQLite + embedded Qdrant by default | Runs with no services; Docker was unavailable | One backend process only. Set `DATABASE_URL` and `QDRANT_URL` to scale out |
+| SQLite + embedded Qdrant by default | Runs with no services | One backend process only. Set `DATABASE_URL` and `QDRANT_URL` to scale out |
 | Thread-pool ingestion with database-persisted jobs instead of Celery + Redis | Same guarantees (retry, resume, progress) with no broker | Workers share the API process. Move to a queue when ingestion must scale separately |
 | pypdfium2 + RapidOCR instead of Docling | Light, CPU-only, verified here | No layout model: PDF tables are extracted as text, not cells |
 | Local ONNX embedding and reranking models | No API cost, private | Reranking costs about one second per query on CPU |
