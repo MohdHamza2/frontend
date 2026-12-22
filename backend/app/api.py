@@ -586,8 +586,8 @@ class FeedbackIn(BaseModel):
 
 @r.post("/chat/feedback")
 def feedback(body: FeedbackIn, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
-    t = db.get(Trace, body.trace_id)
-    if not t or t.org_id != ctx.user.org_id:
+    t = _trace_scope(db, ctx).filter(Trace.id == body.trace_id).first()  # only answers the caller can see
+    if not t:
         raise HTTPException(404, "Trace not found")
     fb = db.query(Feedback).filter_by(trace_id=t.id, user_id=ctx.user.id).first() or Feedback(trace_id=t.id, org_id=t.org_id, user_id=ctx.user.id, rating=0)
     fb.rating, fb.comment = body.rating, body.comment

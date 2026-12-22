@@ -143,7 +143,9 @@ def purge_workspace(db: Session, ws: Workspace):
 
 def _progress(db: Session, job: Job, stage: str, pct: float):
     job.stage, job.progress = stage, pct
-    db.commit()
+    if time.monotonic() - getattr(job, "_shown", 0) > 1:  # progress is for the UI; a commit per step was a fifth of a small document's indexing time
+        db.commit()
+        job._shown = time.monotonic()
 
 
 def _ingest(db: Session, job: Job, doc: Document):
@@ -166,13 +168,14 @@ def _ingest(db: Session, job: Job, doc: Document):
                           text=k.text, parent_id=pids[k.parent] if k.parent is not None else None, suspicious=bad))
     db.add_all(rows)
     db.commit()
-    B = 32
+    B, written = 32, []
     for s in range(0, len(rows), B):
         batch = rows[s:s + B]
         # contextual header: embedding and BM25 both see which document / section the chunk came from
         texts = [f"{doc.filename} | {c.section}\n{c.text}" if c.section else f"{doc.filename}\n{c.text}" for c in batch]
         dense, sparse = providers.embed_dense(texts), providers.embed_sparse(texts)
         db.refresh(doc, ["acl"])  # permissions may have changed while this job was running
+        written.append(list(doc.acl))
         vectorstore.upsert([{"id": c.id, "dense": d, "sparse": sp, "payload": {
             "chunk_id": c.id, "org_id": str(doc.org_id), "workspace_id": doc.workspace_id, "doc_id": doc.id, "filename": doc.filename,
             "page": c.page, "kind": c.kind, "acl": doc.acl, "suspicious": c.suspicious}} for c, d, sp in zip(batch, dense, sparse)])
@@ -184,7 +187,8 @@ def _ingest(db: Session, job: Job, doc: Document):
                 "tables": _store_tables(doc, parsed.elements),
                 "chunking": {"chunk_strategy": cfg["chunk_strategy"], "chunk_size": cfg["chunk_size"], "chunk_overlap": cfg["chunk_overlap"], "parent_child": cfg["parent_child"]}}
     db.refresh(doc, ["acl"])
-    vectorstore.set_acl(doc.id, doc.acl)  # earlier batches may carry an ACL that was narrowed since
+    if any(acl != doc.acl for acl in written):
+        vectorstore.set_acl(doc.id, doc.acl)  # earlier batches carry an ACL that was changed since
     doc.pages, doc.n_chunks, doc.status, doc.error = parsed.pages, len(rows), "ready", ""
     # a new version replaces older ones only after it indexed successfully
     for old in db.query(Document).filter(Document.workspace_id == doc.workspace_id, Document.filename == doc.filename,
