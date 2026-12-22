@@ -1,48 +1,109 @@
-# LexiScan Enterprise (Enterprise Knowledge Assistant)
+# LexiScan Knowledge Platform
 
-LexiScan Enterprise is a robust Retrieval-Augmented Generation (RAG) platform designed to ingest, process, and query large PDF documents securely. It features role-based access control, ensuring users only access information relevant to their department.
+A self-hostable RAG platform: upload documents, ask questions, get answers with page-level citations you can click through to the source. Multi-tenant, permission-aware, and measurable. Runs entirely on one machine with local models, no paid services required.
 
-## Architecture & Tech Stack
+- **Frontend**: Next.js 16, React 19, Tailwind 4 (`src/`)
+- **Backend**: FastAPI, SQLAlchemy, Qdrant, fastembed (`backend/`)
+- **Models**: local ONNX embeddings, BM25 and reranker; any OpenAI-compatible endpoint for answers (Ollama by default)
 
-This project is built using a modern, scalable architecture:
+See `ARCHITECTURE.md` for how it works, `PROJECT_AUDIT.md` for where it started, `PROGRESS.md` for what is verified and what is not.
 
-- **Frontend**: Next.js 14, React, Tailwind CSS, Lucide Icons.
-- **Backend API**: FastAPI (Python 3.11).
-- **Vector Database**: Qdrant (Hybrid Search using Dense and Sparse Vectors).
-- **Background Processing**: Celery & Redis for asynchronous PDF parsing and embedding.
-- **Relational Database**: SQLite (via SQLAlchemy) for persistent Chat History and Session Management.
-- **AI Models**: 
-  - Embeddings: `nomic-embed-text`
-  - LLM: `gemma2:2b` (via Local Ollama)
-  - Sparse Vectors: `prithivida/Splade_PP_en_v1` (FastEmbed)
+## Features
 
-## Features Implemented Thus Far
+| Area | What it does |
+|---|---|
+| Documents | PDF (scanned pages are OCR'd), DOCX, PPTX, XLSX, CSV, HTML, Markdown, text, source code, images. URL import. Versioning, re-indexing with different chunking, complete deletion, retention |
+| Inspection | Per-page preview next to the extracted chunks, parser warnings, table list, version history |
+| Retrieval | Dense + BM25 hybrid with RRF, cross-encoder reranking, dynamic top-K, query rewrite / expansion / decomposition / HyDE, parent-child chunks, optional knowledge graph |
+| Answers | Streaming, numbered citations with evidence cards and page images, citation verification, confidence, abstention when evidence is insufficient |
+| Modes | Chat, agent (calculator and read-only SQL over uploaded tables), research reports, two-document comparison |
+| Security | Organizations, roles (viewer / editor / admin), per-document permissions enforced inside the vector query, scoped API keys, audit log, quotas, rate limits, prompt-injection quarantine, optional encryption at rest |
+| Quality | Search explorer (dense / sparse / fused / reranked side by side), evaluation studio with datasets and run comparison, request traces, usage and cost analytics |
 
-1. **Role-Based Authentication**: Secure login system with JWT tokens. Test accounts include `admin/admin`, `hr/hr`, and `user/user`.
-2. **Asynchronous Document Processing**: Uploaded PDFs are sent to a background Celery worker via Redis. The UI polls the backend for real-time progress updates without blocking the main thread.
-3. **Hybrid Search (SPLADE + Dense)**: Queries use both exact keyword matching (Sparse SPLADE vectors) and semantic meaning (Dense vectors) fused with Reciprocal Rank Fusion (RRF) in Qdrant for highly accurate retrieval.
-4. **Persistent Chat Sessions**: Chat histories are saved in SQLite. Users can view past sessions in the sidebar, click them to reload the context, and continue previous conversations seamlessly.
-5. **Document Management**: Users can view and delete their uploaded documents from the sidebar. Deleting a document instantly wipes its embeddings from the vector database.
-6. **Dockerized Deployment**: The entire stack (Frontend, Backend, Celery Worker, Redis, Qdrant) is fully containerized and orchestrated via `docker-compose.yml`.
+## Run it locally
 
-## Getting Started
+Requirements: Python 3.11+, Node 20.9+, and an OpenAI-compatible model endpoint. The default is [Ollama](https://ollama.com) with `qwen3:8b` (`ollama pull qwen3:8b`).
 
-To run the entire application stack:
+**1. Backend** (first start downloads about 250 MB of retrieval models)
 
 ```bash
-# Ensure Docker and Docker Compose are installed
-cd FirstRAG
-
-# Build and start all services in detached mode
-docker compose up -d --build
+cd backend
+python -m venv .venv
+.venv/Scripts/pip install -r requirements.txt      # Linux/macOS: .venv/bin/pip
+.venv/Scripts/python -m uvicorn app.main:app --port 8000
 ```
 
-### Accessing the App
-- **Web UI**: [http://localhost:3000](http://localhost:3000)
-- **Backend API Docs**: [http://localhost:8080/docs](http://localhost:8080/docs)
-- **Qdrant Dashboard**: [http://localhost:6333/dashboard](http://localhost:6333/dashboard)
+**2. Frontend**
 
-### Default Test Accounts
-- **Admin**: `admin` / `admin`
-- **HR**: `hr` / `hr`
-- **Employee**: `user` / `user`
+```bash
+npm ci
+npm run dev
+```
+
+**3.** Open http://localhost:3000, choose *Create an organization*, upload a file in *Knowledge base*, then ask about it in *Chat*.
+
+Sample documents for a first try are in `backend/benchmarks/corpus/`.
+
+If the backend is not on `http://localhost:8000`, set `BACKEND_URL` before starting Next.
+
+## Configuration
+
+All settings are environment variables (or `backend/.env`); `backend/.env.example` lists every one. The ones that matter most:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | Ollama, `qwen3:8b` | Answer model endpoint |
+| `DATABASE_URL` | SQLite in `DATA_DIR` | SQL database |
+| `QDRANT_URL` | embedded | Vector store |
+| `JWT_SECRET` | generated | Set explicitly when running more than one instance |
+| `STORAGE_ENCRYPTION_KEY` | off | Encrypt stored originals |
+| `COOKIE_SECURE` | `false` | Set `true` behind HTTPS |
+
+Retrieval behaviour (mode, top-K, reranking, chunking, query transforms) is set per workspace in *Models & retrieval*.
+
+## API
+
+Interactive reference: http://localhost:8000/docs. All routes are under `/api/v1`. Authenticate with the session cookie, `Authorization: Bearer <token>`, or `X-API-Key: rk_...` (create keys in *Integrations*).
+
+```bash
+curl -N http://localhost:8000/api/v1/chat/ask -H "X-API-Key: rk_..." -H "Content-Type: application/json" \
+  -d '{"query": "What is the leave policy?"}'
+```
+
+`/chat/ask` and `/compare` stream newline-delimited JSON events: `session`, `status`, `plan`, `tool`, `sources`, `content`, `final`, `error`.
+
+## Tests and benchmark
+
+```bash
+cd backend
+.venv/Scripts/python -m pytest tests                       # 44 tests; real parsing, embeddings and vector store, model calls stubbed
+.venv/Scripts/python benchmarks/run_benchmark.py           # retrieval benchmark against a running backend
+.venv/Scripts/python benchmarks/run_benchmark.py --generate  # plus answers from the configured model
+```
+
+```bash
+npm run lint && npm run build
+```
+
+Results of the last benchmark run are in `backend/benchmarks/RESULTS.md`. The same question set can be imported in *Evaluation studio* (`backend/benchmarks/benchmark.json`).
+
+## Database migrations
+
+Development creates tables automatically. For a managed database:
+
+```bash
+cd backend
+DATABASE_URL=... .venv/Scripts/alembic upgrade head
+```
+
+After changing a model: `alembic revision --autogenerate -m "..."`.
+
+## Deployment
+
+`docker-compose.yml` runs frontend, backend and a Qdrant server:
+
+```bash
+JWT_SECRET=$(openssl rand -hex 32) docker compose up --build
+```
+
+**The container files have not been built or run** (Docker was unavailable during development); the verified path is the local run above. Before production use: serve over HTTPS with `COOKIE_SECURE=true`, set `JWT_SECRET` and `STORAGE_ENCRYPTION_KEY`, back up `DATA_DIR`, and read the limitations in `PROGRESS.md`.
