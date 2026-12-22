@@ -5,6 +5,9 @@ on:
   pull_request:
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash  # with pipefail: a failing command in front of `| tee` fails the step
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -146,7 +149,7 @@ jobs:
           printf 'BOOTSTRAP_ADMIN_EMAIL=%s\nBOOTSTRAP_ADMIN_PASSWORD=%s\nWORKER_REPLICAS=2\n' "$EMAIL" "$PASSWORD" >> ci.env
           $COMPOSE up -d --build --wait --wait-timeout 900
       - name: Smoke test
-        run: KEEP_DOC=1 deploy/test/smoke.sh | tee smoke.log
+        run: KEEP_DOC=1 sh deploy/test/smoke.sh | tee smoke.log
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
       - name: Browser tests
@@ -159,9 +162,9 @@ jobs:
         run: |
           $COMPOSE down
           $COMPOSE up -d --wait --wait-timeout 600
-          EXPECT_DOC="$(sed -n 's/^kept: //p' smoke.log)" deploy/test/smoke.sh
+          EXPECT_DOC="$(sed -n 's/^kept: //p' smoke.log)" sh deploy/test/smoke.sh
       - name: A job is finished by another worker when its worker is killed
-        run: deploy/test/worker_failover.sh
+        run: sh deploy/test/worker_failover.sh
       - name: Logs when something failed
         if: failure()
         run: $COMPOSE ps && $COMPOSE logs --tail 150 backend worker proxy
