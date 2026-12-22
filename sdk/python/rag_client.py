@@ -1,0 +1,126 @@
+"""Python client for the knowledge platform's HTTP API (v1). One file, depends only on httpx.
+
+    from rag_client import RagClient
+    rag = RagClient("https://rag.example.com", api_key="rk_...")       # a key from Integrations, with the scopes you use
+    doc = rag.upload("handbook.pdf")                                    # waits until it is indexed
+    hits = rag.search("parental leave", rerank=True)                    # [{filename, page, text, score, ...}]
+    answer = rag.ask("How many days of parental leave are there?")
+    print(answer.text, [(s["filename"], s["page"]) for s in answer.sources])
+    for event in rag.ask_stream("Compare the two vendor agreements", mode="research"):
+        ...                                                             # {"type": "status" | "sources" | "content" | "final" | ...}
+
+A request refused because the service is busy or a limit was reached (429, 503 with Retry-After) is retried up to
+`retries` times after the wait the server asks for. Every other refusal raises RagError with the server's message.
+"""
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Iterator
+
+import httpx
+
+__all__ = ["RagClient", "RagError", "Answer"]
+
+
+class RagError(Exception):
+    def __init__(self, status: int, detail: str):
+        super().__init__(f"{status}: {detail}")
+        self.status, self.detail = status, detail
+
+
+@dataclass
+class Answer:
+    text: str
+    sources: list[dict] = field(default_factory=list)  # numbered as the [n] citations in text
+    session_id: str | None = None  # pass it to the next ask() to continue the conversation
+    meta: dict = field(default_factory=dict)  # confidence, abstained, citation check, trace id
+
+
+class RagClient:
+    def __init__(self, base_url: str, api_key: str, *, timeout: float = 120, retries: int = 3, client: httpx.Client | None = None):
+        self._c = client or httpx.Client(timeout=timeout)
+        self._url, self._h, self._retries = base_url.rstrip("/") + "/api/v1", {"X-API-Key": api_key}, retries
+
+    def _send(self, method: str, path: str, *, stream: bool = False, **kw) -> httpx.Response:
+        for attempt in range(self._retries + 1):
+            req = self._c.build_request(method, self._url + path, headers=self._h, **kw)
+            r = self._c.send(req, stream=stream)
+            if r.status_code < 400:
+                return r
+            r.read()
+            wait = r.headers.get("retry-after", "")
+            if r.status_code in (429, 503) and wait.isdigit() and attempt < self._retries:
+                r.close()
+                time.sleep(min(int(wait), 30))
+                continue
+            try:
+                detail = r.json().get("detail", r.text)
+            except ValueError:
+                detail = r.text
+            r.close()
+            raise RagError(r.status_code, detail if isinstance(detail, str) else json.dumps(detail))
+        raise AssertionError("unreachable")
+
+    # ---- documents ----
+    def upload(self, file: str | Path, data: bytes | None = None, *, wait: bool = True, timeout: float = 900) -> dict:
+        """Uploads a file (a path, or a name with its bytes) and, by default, waits until it is indexed."""
+        name, data = Path(file).name, data if data is not None else Path(file).read_bytes()
+        out = self._send("POST", "/documents/upload-doc", files={"file": (name, data)}).json()
+        return {**out, **self.wait(out["task_id"], timeout)} if wait and out.get("task_id") else out
+
+    def wait(self, task_id: str, timeout: float = 900) -> dict:
+        """Waits for an indexing job; raises RagError if it fails or does not finish in time."""
+        end = time.monotonic() + timeout
+        while True:
+            job = self._send("GET", f"/documents/task/{task_id}").json()
+            if job["status"] == "SUCCESS":
+                return job
+            if job["status"] == "FAILURE":
+                raise RagError(422, f"indexing failed: {job.get('error')}")
+            if time.monotonic() > end:
+                raise RagError(504, f"indexing did not finish in {timeout:.0f} s ({job['details'].get('status')})")
+            time.sleep(1)
+
+    def documents(self) -> list[dict]:
+        return self._send("GET", "/documents").json()
+
+    def delete(self, document_id: int) -> None:
+        self._send("DELETE", f"/documents/{document_id}")
+
+    # ---- questions ----
+    def search(self, query: str, *, doc_ids: list[int] | None = None, workspace_id: int | None = None, **config) -> list[dict]:
+        """The passages retrieval would give the model, best first. Keyword arguments override the workspace's retrieval
+        settings for this call, for example mode="dense", rerank=False, top_k=8."""
+        body = {"query": query, "doc_ids": doc_ids, "workspace_id": workspace_id, "config": config or None}
+        return self._send("POST", "/search/explore", json=body).json()["final"]
+
+    def ask_stream(self, query: str, *, mode: str = "chat", session_id: str | None = None, doc_ids: list[int] | None = None,
+                   workspace_id: int | None = None, **config) -> Iterator[dict]:
+        """The answer as it is produced: one dict per event. mode is "chat", "research" or "agent"."""
+        body = {"query": query, "mode": mode, "session_id": session_id, "doc_ids": doc_ids, "workspace_id": workspace_id, "config": config or None}
+        r = self._send("POST", "/chat/ask", json=body, stream=True)
+        try:
+            for line in r.iter_lines():
+                if line:
+                    yield json.loads(line)
+        finally:
+            r.close()
+
+    def ask(self, query: str, **kw) -> Answer:
+        """The finished answer with its sources. Raises RagError if the server reports a failure in the stream."""
+        a = Answer("")
+        for e in self.ask_stream(query, **kw):
+            if e["type"] == "content":
+                a.text += e["content"]
+            elif e["type"] == "sources":
+                a.sources = e["sources"]
+            elif e["type"] == "session":
+                a.session_id = e["session_id"]
+            elif e["type"] == "final":
+                a.meta = {k: v for k, v in e.items() if k != "type"}
+            elif e["type"] == "error":
+                raise RagError(500, e.get("content", "the request failed"))
+        return a
