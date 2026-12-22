@@ -67,7 +67,17 @@ Upload → validate (extension allow-list, magic bytes, size, quota) → store o
 - **Migrations** run at API and worker start under a PostgreSQL advisory lock, so replicas starting together apply them once.
 - **Housekeeping** (retention sweep, failing evaluation runs whose process died) runs in every API replica; the retention sweep takes an advisory lock so one replica does it.
 - **Evaluation runs** execute in the API replica that started them and record a heartbeat. A replica that restarts fails its own unfinished runs; a run silent for 15 minutes is failed by whichever replica notices.
-- **Not shared**: the embedding models. Each API and worker process loads its own copy (measured: 350 to 500 MB per container), and one busy worker already uses about eight CPU cores for embedding, so more workers help only while cores are free.
+- **Not shared**: the embedding models. Each API and worker process loads its own copy (measured: 400 to 520 MB per container). Each model call uses `MODEL_THREADS` threads (default 4): the libraries' own default of one thread per core used five times the CPU for the same speed and left nothing for a second worker.
+
+## Behaviour under overload and failure
+
+Measured with an open-loop load test before any of this existed: above capacity, requests queued in the thread pool until each took a minute, and a stopped dependency made them hang. What is in place now (figures in `DEPLOYMENT.md`, *Capacity*):
+
+- **Bounded work in progress** (`main.admission`). Each API process works on at most `MAX_BUSY_REQUESTS` (8) searches and answers at once. A further one waits up to 3 seconds without holding a thread or a database connection, then gets 503 with `Retry-After`. The limit is per process, not shared through Redis: it protects that process's CPU and threads, which is a local resource. The request body is read first, with a 10 second deadline, so an unauthenticated caller cannot hold a place by sending slowly; the place is held until the response has been sent, and released however sending ends.
+- **A share per organization** (`api.org_place`). When more than one organization exists, one may hold at most half of a process's places; its users get 429 while the others are still served.
+- **Dependencies fail fast** (`main.dependency_down`). A database or vector-store error becomes 503 with `Retry-After`, not 500. After one failed call to the vector store the next calls fail at once for 5 seconds (`vectorstore.mark_down`) instead of each waiting for a connection, and recovery needs no restart. Against a Qdrant server there is no process-wide lock around queries; the embedded store keeps one because it is not safe for concurrent use.
+- **Connection pool sized to the threads**: the pool (10 + 30) is at least the 40 request threads, so a request never waits for a connection while holding a thread.
+- **Hung jobs**: a job older than `JOB_MAX_SECONDS` (two hours) stops renewing its lease, so another worker takes it over.
 
 ## Observability
 

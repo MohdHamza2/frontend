@@ -35,9 +35,10 @@ TASK=$(echo "$UP" | field task_id); DOC=$(echo "$UP" | field document_id)
 [ -n "$TASK" ] || fail "upload was refused: $UP"
 i=0
 while :; do
-  STATE=$(auth "$BASE/api/v1/documents/task/$TASK" | sed -n 's/^{ *"status" *: *"\([A-Z]*\)".*/\1/p')  # the first status: the details carry a second one
+  JOB=$(auth "$BASE/api/v1/documents/task/$TASK")
+  STATE=$(echo "$JOB" | sed -n 's/^{ *"status" *: *"\([A-Z]*\)".*/\1/p')  # the first status: the details carry a second one
   [ "$STATE" = SUCCESS ] && break
-  [ "$STATE" = PROGRESS ] || fail "indexing ended as $STATE"
+  [ "$STATE" = PROGRESS ] || fail "indexing ended as $STATE: $JOB"
   i=$((i + 1)); [ "$i" -gt 150 ] && fail "indexing did not finish in 5 minutes (is a worker running?)"
   sleep 2
 done

@@ -20,6 +20,7 @@ git archive HEAD | docker exec -i "$H" tar x -C /srv/rag
 docker exec "$H" sh -c 'echo "host: $(sed -n "s/^PRETTY_NAME=//p" /etc/os-release), kernel $(uname -r), engine $(docker version --format "{{.Server.Version}}"), compose $(docker compose version --short), $(docker images -q | wc -l) images, $(docker volume ls -q | wc -l) volumes, commit '"$(git rev-parse --short HEAD)"'"'
 
 docker exec -i "$H" sh -eu <<'INNER'
+set -o pipefail
 cd /srv/rag
 PASSWORD=$(openssl rand -hex 12)
 printf 'JWT_SECRET=%s\nPOSTGRES_PASSWORD=%s\nBOOTSTRAP_ADMIN_EMAIL=linux-admin@example.test\nBOOTSTRAP_ADMIN_PASSWORD=%s\nWORKER_REPLICAS=2\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 16)" "$PASSWORD" > prod.env
@@ -33,7 +34,7 @@ $COMPOSE up -d --build --wait --wait-timeout 2400 > /tmp/up.log 2>&1 || { tail -
 echo "ok: built and healthy from nothing in $(( $(date +%s) - T0 )) s"
 $COMPOSE ps --format '    {{.Service}}: {{.Status}}'
 echo "ok: migrations at $($COMPOSE exec -T db psql -U rag -d rag -At -c 'SELECT version_num FROM alembic_version')"
-KEEP_DOC=1 sh deploy/test/smoke.sh | tee /srv/smoke.log
+KEEP_DOC=1 sh deploy/test/smoke.sh | tee /srv/smoke.log || { $COMPOSE logs --tail 40 worker; exit 1; }
 
 echo "--- the API process is killed (not stopped): the restart policy must bring it back"
 kill -9 "$(docker inspect -f '{{.State.Pid}}' "$($COMPOSE ps -q backend)")"
@@ -47,6 +48,7 @@ T0=$(date +%s)
 docker restart "$H" >/dev/null
 engine
 docker exec -i "$H" sh -eu <<'INNER'
+set -o pipefail
 cd /srv/rag; . /srv/env.sh
 DOC="$(sed -n 's/^kept: //p' /srv/smoke.log)"; [ -n "$DOC" ] || { echo "CHECK FAILED: the name of the document uploaded before the reboot was lost"; exit 1; }
 EXPECT_DOC="$DOC" sh deploy/test/smoke.sh

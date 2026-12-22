@@ -65,6 +65,8 @@ All settings are environment variables (or `backend/.env`); `backend/.env.exampl
 | `REDIS_URL` | off | Share rate limits between several API processes |
 | `WORKERS_INLINE` | `true` | Run indexing jobs inside the API process. Set `false` and start `python -m app.worker` processes instead |
 | `MODEL_THREADS` | `4` | CPU threads one embedding or reranking call uses |
+| `MAX_BUSY_REQUESTS` | `8` | Searches and answers one API process works on at once; the excess gets 503 with `Retry-After` |
+| `JOB_MAX_SECONDS` | `7200` | A job running longer is treated as hung and handed to another worker |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | off | Send OpenTelemetry traces to this collector |
 
 Retrieval behaviour (mode, top-K, reranking, chunking, query transforms) is set per workspace in *Models & retrieval*.
