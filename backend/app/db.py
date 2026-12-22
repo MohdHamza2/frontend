@@ -1,0 +1,261 @@
+"""SQLAlchemy models. SQLite by default, PostgreSQL via DATABASE_URL."""
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, create_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+
+from .config import settings
+
+
+def now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def uid() -> str:
+    return uuid.uuid4().hex
+
+
+class Base(DeclarativeBase):
+    def dict(self, *skip: str) -> dict:
+        return {c.name: getattr(self, c.name) for c in self.__table__.columns if c.name not in skip}
+
+
+def pk():
+    return mapped_column(Integer, primary_key=True)
+
+
+def ts():
+    return mapped_column(DateTime(timezone=True), default=now)
+
+
+def org_fk():
+    return mapped_column(ForeignKey("orgs.id", ondelete="CASCADE"), index=True)
+
+
+class Org(Base):
+    __tablename__ = "orgs"
+    id: Mapped[int] = pk()
+    name: Mapped[str] = mapped_column(String(200))
+    quotas: Mapped[dict] = mapped_column(JSON, default=lambda: {"max_docs": 500, "max_storage_mb": 2048, "daily_queries": 2000})
+    retention_days: Mapped[int] = mapped_column(Integer, default=0)  # 0 = keep forever
+    created: Mapped[datetime] = ts()
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    email: Mapped[str] = mapped_column(String(320), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(200), default="")
+    pw_hash: Mapped[str] = mapped_column(String(300))
+    role: Mapped[str] = mapped_column(String(20), default="viewer")  # admin | editor | viewer
+    department: Mapped[str] = mapped_column(String(100), default="general")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created: Mapped[datetime] = ts()
+
+
+class Workspace(Base):
+    __tablename__ = "workspaces"
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    name: Mapped[str] = mapped_column(String(200))
+    settings: Mapped[dict] = mapped_column(JSON, default=dict)
+    created: Mapped[datetime] = ts()
+
+
+class Document(Base):
+    __tablename__ = "documents"
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    filename: Mapped[str] = mapped_column(String(400))
+    ext: Mapped[str] = mapped_column(String(12))
+    sha256: Mapped[str] = mapped_column(String(64), index=True)
+    size: Mapped[int] = mapped_column(Integer, default=0)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(20), default="queued")  # queued|processing|ready|failed|superseded
+    error: Mapped[str] = mapped_column(Text, default="")
+    pages: Mapped[int] = mapped_column(Integer, default=0)
+    n_chunks: Mapped[int] = mapped_column(Integer, default=0)
+    acl: Mapped[list] = mapped_column(JSON, default=lambda: ["org"])  # principals allowed to read
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
+    path: Mapped[str] = mapped_column(String(600), default="")
+    uploaded_by: Mapped[int] = mapped_column(Integer, default=0)
+    created: Mapped[datetime] = ts()
+    updated: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+class Chunk(Base):
+    __tablename__ = "chunks"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    doc_id: Mapped[int] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    idx: Mapped[int] = mapped_column(Integer)
+    page: Mapped[int] = mapped_column(Integer, default=0)
+    section: Mapped[str] = mapped_column(String(300), default="")
+    kind: Mapped[str] = mapped_column(String(12), default="text")  # text|table|code|image|parent
+    text: Mapped[str] = mapped_column(Text)
+    parent_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    suspicious: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class Job(Base):
+    __tablename__ = "jobs"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=uid)
+    doc_id: Mapped[int] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(20), default="ingest")  # ingest | graph
+    status: Mapped[str] = mapped_column(String(20), default="queued")  # queued|running|done|failed
+    stage: Mapped[str] = mapped_column(String(200), default="Queued")
+    progress: Mapped[float] = mapped_column(Float, default=0)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created: Mapped[datetime] = ts()
+    updated: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+class ChatSession(Base):
+    __tablename__ = "chat_sessions"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=uid)
+    org_id: Mapped[int] = org_fk()
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    workspace_id: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(200), default="New chat")
+    mode: Mapped[str] = mapped_column(String(20), default="chat")
+    created: Mapped[datetime] = ts()
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+class Message(Base):
+    __tablename__ = "messages"
+    id: Mapped[int] = pk()
+    session_id: Mapped[str] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True)
+    role: Mapped[str] = mapped_column(String(12))
+    content: Mapped[str] = mapped_column(Text)
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
+    created: Mapped[datetime] = ts()
+
+
+class ApiKey(Base):
+    __tablename__ = "api_keys"
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    user_id: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(100))
+    prefix: Mapped[str] = mapped_column(String(12))
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    scopes: Mapped[list] = mapped_column(JSON, default=lambda: ["read", "query"])
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_used: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created: Mapped[datetime] = ts()
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = mapped_column(Integer, index=True)
+    user_id: Mapped[int] = mapped_column(Integer, default=0)
+    action: Mapped[str] = mapped_column(String(60), index=True)
+    target: Mapped[str] = mapped_column(String(300), default="")
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+    ip: Mapped[str] = mapped_column(String(64), default="")
+    created: Mapped[datetime] = ts()
+
+
+class Trace(Base):
+    """One row per chat / search / research / compare / eval request: the observability backbone."""
+    __tablename__ = "traces"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=uid)
+    org_id: Mapped[int] = mapped_column(Integer, index=True)
+    user_id: Mapped[int] = mapped_column(Integer, default=0)
+    workspace_id: Mapped[int] = mapped_column(Integer, default=0)
+    kind: Mapped[str] = mapped_column(String(20), index=True)
+    query: Mapped[str] = mapped_column(Text, default="")
+    answer: Mapped[str] = mapped_column(Text, default="")
+    spans: Mapped[list] = mapped_column(JSON, default=list)
+    config: Mapped[dict] = mapped_column(JSON, default=dict)
+    tokens_in: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_out: Mapped[int] = mapped_column(Integer, default=0)
+    cost: Mapped[float] = mapped_column(Float, default=0)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(12), default="ok")
+    error: Mapped[str] = mapped_column(Text, default="")
+    abstained: Mapped[bool] = mapped_column(Boolean, default=False)
+    confidence: Mapped[float] = mapped_column(Float, default=0)
+    created: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+
+class Feedback(Base):
+    __tablename__ = "feedback"
+    id: Mapped[int] = pk()
+    trace_id: Mapped[str] = mapped_column(String(32), index=True)
+    org_id: Mapped[int] = mapped_column(Integer, index=True)
+    user_id: Mapped[int] = mapped_column(Integer)
+    rating: Mapped[int] = mapped_column(Integer)  # +1 / -1
+    comment: Mapped[str] = mapped_column(Text, default="")
+    created: Mapped[datetime] = ts()
+
+
+class EvalDataset(Base):
+    __tablename__ = "eval_datasets"
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    workspace_id: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(200))
+    items: Mapped[list] = mapped_column(JSON, default=list)  # [{question, expected, gold:[{filename,page?}|{contains}], qtype}]
+    created: Mapped[datetime] = ts()
+
+
+class EvalRun(Base):
+    __tablename__ = "eval_runs"
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    dataset_id: Mapped[int] = mapped_column(ForeignKey("eval_datasets.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    config: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(20), default="queued")
+    progress: Mapped[float] = mapped_column(Float, default=0)
+    metrics: Mapped[dict] = mapped_column(JSON, default=dict)
+    results: Mapped[list] = mapped_column(JSON, default=list)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created: Mapped[datetime] = ts()
+
+
+class Triple(Base):
+    """GraphRAG edge: (subj) -[rel]-> (obj), extracted from one chunk."""
+    __tablename__ = "triples"
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = mapped_column(Integer)
+    workspace_id: Mapped[int] = mapped_column(Integer, index=True)
+    doc_id: Mapped[int] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    chunk_id: Mapped[str] = mapped_column(String(36))
+    subj: Mapped[str] = mapped_column(String(200))
+    rel: Mapped[str] = mapped_column(String(200))
+    obj: Mapped[str] = mapped_column(String(200))
+
+
+Index("ix_doc_ws_name", Document.workspace_id, Document.filename)
+
+_sqlite = settings.db_url.startswith("sqlite")
+engine = create_engine(settings.db_url, connect_args={"check_same_thread": False} if _sqlite else {}, pool_pre_ping=True)
+if _sqlite:
+    from sqlalchemy import event
+
+    @event.listens_for(engine, "connect")
+    def _pragmas(conn, _):  # WAL lets the ingest threads write while requests read; FKs make cascades real
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=15000")
+
+SessionLocal = sessionmaker(engine, expire_on_commit=False)
+
+
+def init_db():
+    Base.metadata.create_all(engine)
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
