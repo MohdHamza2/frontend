@@ -1,8 +1,11 @@
 """Optional GraphRAG engine: LLM-extracted (subject, relation, object) triples per chunk.
 
 Built on demand per document (it costs one LLM call per chunk). At query time, entities named in the
-question pull in the chunks they were extracted from plus their 1-hop facts.
+question pull in the chunks they were extracted from plus their facts, and with graph_two_hop also the facts and
+chunks of the entities those lead to ("the lead of X" -> a person -> where that person works).
 """
+from collections import Counter
+
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -37,7 +40,7 @@ def build_graph(db: Session, job: Job, doc: Document):
     db.commit()
 
 
-def graph_search(db: Session, ws_id: int, query: str, allowed_docs: set[int], limit: int = 8) -> tuple[list[str], list[str]]:
+def graph_search(db: Session, ws_id: int, query: str, allowed_docs: set[int], limit: int = 8, hops: int = 1) -> tuple[list[str], list[str]]:
     """Returns (chunk ids to add to the candidate pool, human-readable facts for the prompt)."""
     if not allowed_docs:
         return [], []
@@ -47,7 +50,16 @@ def graph_search(db: Session, ws_id: int, query: str, allowed_docs: set[int], li
     if not names:
         return [], []
     hits = base.filter(or_(Triple.subj.in_(names), Triple.obj.in_(names))).limit(60).all()
-    ids = list(dict.fromkeys(t.chunk_id for t in hits))[:limit]
+    first, second = list(dict.fromkeys(t.chunk_id for t in hits)), []
+    if hops > 1:
+        near = {n for t in hits for n in (t.subj, t.obj)} - names
+        more = [t for t in base.filter(or_(Triple.subj.in_(near), Triple.obj.in_(near))).limit(300).all() if t not in hits] if near else []
+        # an entity that half the corpus mentions (the company, a year) joins everything to everything: it leads nowhere useful
+        mentions = Counter(n for t in more for n in (t.subj, t.obj) if n in near)
+        more = [t for t in more if all(mentions[n] <= 6 for n in (t.subj, t.obj) if n in near)][:40]
+        second = [i for i in dict.fromkeys(t.chunk_id for t in more) if i not in first]
+        hits = hits + more
+    ids = (first[:limit - min(len(second), limit // 2)] + second)[:limit]  # the second step gets up to half of the places
     return ids, list(dict.fromkeys(f"{t.subj} -- {t.rel} --> {t.obj}" for t in hits))
 
 

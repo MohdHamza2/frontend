@@ -46,6 +46,9 @@ class Tracer:
         return t.id
 
 
+GRAPH_KEEP = 3  # chunks the knowledge graph points to that are kept whatever the reranker says
+
+
 def ws_config(ws: Workspace, overrides: dict | None = None) -> dict:
     cfg = {**DEFAULT_RETRIEVAL, **(ws.settings or {})}
     for k, v in (overrides or {}).items():
@@ -156,11 +159,13 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
             else vectorstore.search(cfg["mode"], dense[0], sparse[0], flt, n)
         s["hits"] = len(fused)
 
+    linked_ids: set[str] = set()  # chunks the knowledge graph points to, whether or not the search also found them
     if cfg["graph"]:
         from .graph import graph_search
         with tr.span("graph") as s:
-            ids, out["facts"] = graph_search(db, ws.id, q, {d.id for d in readable_docs(db, ctx, ws.id)} if doc_ids is None else set(doc_ids))
-            have = {h["chunk_id"] for h in fused}
+            ids, out["facts"] = graph_search(db, ws.id, q, {d.id for d in readable_docs(db, ctx, ws.id)} if doc_ids is None else set(doc_ids),
+                                             hops=2 if cfg.get("graph_two_hop") else 1)
+            have, linked_ids = {h["chunk_id"] for h in fused}, set(ids)
             fused += [{"chunk_id": i, "score": 0.0, "via": "graph"} for i in ids if i not in have]
             s["entities_hit"], s["added"] = len(out["facts"]), len(ids)
 
@@ -185,6 +190,7 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
                                  "text": chunks[h["chunk_id"]].text} for h in out["stages"][k]
                                 if h["chunk_id"] in chunks and chunks[h["chunk_id"]].doc_id in docs and can_read(ctx, docs[chunks[h["chunk_id"]].doc_id])]
 
+    linked: list[dict] = []
     if cfg["rerank"] and cands:
         with tr.span("rerank", n=len(cands)) as s:
             pairs = [(i, t) for i, c in enumerate(cands) for t in _rerank_texts(q, c)]
@@ -198,16 +204,20 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
             out["stages"]["reranked"] = [dict(x) for x in cands]
         if cfg["dynamic_k"]:  # keep only evidence that clears the absolute floor and is not far below the best hit
             floor = max(cfg["min_score"], cands[0]["rerank"] * 0.05)
-            cands = [c for c in cands if c["rerank"] >= floor]
+            # A chunk the graph brought in is evidence by relation ("the lead of X" -> a person -> that person's office). The reranker reads
+            # only the question, cannot see the relation, and scores it as unrelated: on benchmarks/data/multihop every one was cut here.
+            linked = [c for c in cands if c["chunk_id"] in linked_ids and c["rerank"] < floor][:GRAPH_KEEP]
+            cands = [c for c in cands if c["rerank"] >= floor] + linked
     # parents and their quarantine state in two queries, not two per result
     pids = {c["parent_id"] for c in cands if c["parent_id"]} if cfg["parent_child"] else set()
     parents = {p.id: p for p in db.query(Chunk).filter(Chunk.id.in_(pids))} if pids else {}
     # a quarantined passage must not come back in through the parent section of a clean sibling
     tainted = {r[0] for r in db.query(Chunk.parent_id).filter(Chunk.parent_id.in_(pids), Chunk.suspicious.is_(True))} if pids and cfg["exclude_suspicious"] else set()
     final, parents_seen = [], set()
+    room = max(1, cfg["top_k"] - len(linked))  # the linked chunks come last and keep their places: look-alike passages must not crowd them out
     for c in cands:
-        if len(final) >= cfg["top_k"]:
-            break
+        if len(final) >= (cfg["top_k"] if any(c is x for x in linked) else room):
+            continue
         c["context"] = c["text"]
         if cfg["parent_child"] and c["parent_id"]:
             if c["parent_id"] in parents_seen:
@@ -288,7 +298,8 @@ def verify(answer: str, results: list[dict]) -> dict:
         toks = _tokens(clean)
         if cites:
             used.update(cites)
-            src = _tokens(" ".join(results[n - 1]["context"] + " " + results[n - 1]["filename"] for n in cites))
+            # the model is shown each source's file name and section heading, so a sentence may rightly use their words (a table's name)
+            src = _tokens(" ".join(f'{results[n - 1]["context"]} {results[n - 1]["filename"]} {results[n - 1].get("section") or ""}' for n in cites))
             recall = len(toks & src) / max(1, len(toks))
             nums_ok = all(n in src for n in toks if re.fullmatch(r"\d[\d.\-]*", n))
             ok = recall >= 0.6 and nums_ok

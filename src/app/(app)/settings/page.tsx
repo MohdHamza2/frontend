@@ -14,6 +14,7 @@ const FLAGS: [string, string, string][] = [
   ["dynamic_k", "Dynamic top-K", "Drops results far below the best score instead of always sending K."],
   ["parent_child", "Parent-child chunks", "Match on small chunks, send the larger parent section to the model."],
   ["graph", "Knowledge-graph retrieval", "Adds chunks linked to entities in the question (needs a built graph)."],
+  ["graph_two_hop", "Graph: follow a second step", "Also follows the entities the first step leads to, for questions that join two documents (the lead of a project, then where that person works)."],
   ["exclude_suspicious", "Quarantine suspicious chunks", "Keeps chunks that look like prompt injection out of the context."],
 ];
 

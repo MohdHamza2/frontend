@@ -143,3 +143,52 @@ def test_document_list_can_be_searched_and_paged(admin, people):
     assert {d["filename"] for d in admin.get("/documents", params={"q": "VENDOR_agreement"}).json()} == {"vendor_agreement_v1.txt", "vendor_agreement_v2.txt"}
     assert admin.get("/documents", params={"q": "%"}).json() == []  # wildcards in the search text are literal
     assert viewer.get("/documents", params={"q": "salary"}).json() == []  # searching does not reveal what the caller cannot read
+
+
+def test_the_graph_follows_a_second_step_only_when_asked_and_skips_hubs(admin):
+    """'Which office does the lead of X work from' names X only: the office is one entity further."""
+    from app.db import Chunk, Document, SessionLocal, Triple
+    from app.graph import graph_search
+    with SessionLocal() as db:
+        doc = db.query(Document).filter_by(filename="hr_leave_policy.pdf").one()
+        chunks = [c.id for c in db.query(Chunk).filter_by(doc_id=doc.id).order_by(Chunk.idx).limit(3)]
+        add = lambda c, s, r, o: db.add(Triple(org_id=doc.org_id, workspace_id=doc.workspace_id, doc_id=doc.id, chunk_id=c, subj=s, rel=r, obj=o))  # noqa: E731
+        add(chunks[0], "Kestrel programme", "led by", "Mateo Alvarez")
+        add(chunks[1], "Mateo Alvarez", "works from", "Lyon office")
+        add(chunks[0], "Kestrel programme", "run by", "Acme")
+        for i in range(8):  # an entity everything mentions
+            add(chunks[2], "Acme", "owns", f"Site {i}")
+        db.commit()
+        try:
+            q, docs = "Which office does the lead of the Kestrel programme work from?", {doc.id}
+            ids, facts = graph_search(db, doc.workspace_id, q, docs)
+            assert ids == [chunks[0]] and not any("Lyon" in f for f in facts)
+            ids, facts = graph_search(db, doc.workspace_id, q, docs, hops=2)
+            assert ids == [chunks[0], chunks[1]] and "Mateo Alvarez -- works from --> Lyon office" in facts
+            assert not any("Site" in f for f in facts)  # the hub's eight facts are left out
+            assert graph_search(db, doc.workspace_id, q, set(), hops=2) == ([], [])  # documents the caller may not read contribute nothing
+        finally:
+            db.query(Triple).filter(Triple.doc_id == doc.id, Triple.subj.in_(["Kestrel programme", "Mateo Alvarez", "Acme"])).delete(synchronize_session=False)
+            db.commit()
+
+
+def test_a_chunk_reached_through_the_graph_survives_the_relevance_cut(admin):
+    """The second document of a two-step question shares no word with the question; only the relation makes it evidence."""
+    from app.db import Chunk, Document, SessionLocal, Triple
+    note = admin.upload("programme_kestrel.txt", b"Programme note: Kestrel\n\nThe Kestrel programme is led by Mateo Alvarez. It reports to the steering group every six weeks.\n").json()
+    staff = admin.upload("staff_01.txt", b"Staff note\n\nMateo Alvarez works from the Lyon office and reports to Ines Petrov. Travel is booked through the regional coordinator.\n").json()
+    q = "Which office does the lead of the Kestrel programme work from?"
+    try:
+        with SessionLocal() as db:
+            for doc_id, (s, r, o) in ((note["document_id"], ("Kestrel programme", "led by", "Mateo Alvarez")), (staff["document_id"], ("Mateo Alvarez", "works from", "Lyon office"))):
+                d, c = db.get(Document, doc_id), db.query(Chunk).filter_by(doc_id=doc_id).first()
+                db.add(Triple(org_id=d.org_id, workspace_id=d.workspace_id, doc_id=d.id, chunk_id=c.id, subj=s, rel=r, obj=o))
+            db.commit()
+        found = lambda **cfg: [x["filename"] for x in admin.post("/search/explore", json={"query": q, "config": cfg}).json()["final"]]  # noqa: E731
+        assert "staff_01.txt" not in found()  # without the graph nothing connects the staff note to the question
+        assert "staff_01.txt" not in found(graph=True)  # one step reaches only the programme note
+        both = found(graph=True, graph_two_hop=True)
+        assert both[0] == "programme_kestrel.txt" and "staff_01.txt" in both
+    finally:
+        for d in (note, staff):
+            admin.delete(f"/documents/{d['document_id']}")
