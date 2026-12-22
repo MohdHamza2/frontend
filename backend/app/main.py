@@ -7,7 +7,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
@@ -79,8 +79,8 @@ app.include_router(api_router, prefix="/api/v1")
 
 
 @app.get("/health")
-def health():
-    """Liveness + dependency checks. `status` is "ok" only when the database and vector store respond."""
+def health(response: Response):
+    """Liveness + dependency checks. `status` is "ok" (HTTP 200) only when the database and vector store respond; otherwise 503."""
     out = {"database": False, "vector_store": False, "llm": providers.health()["ok"]}
     try:
         with SessionLocal() as db:
@@ -94,4 +94,6 @@ def health():
         out["vector_store"] = True
     except Exception:
         pass
-    return {"status": "ok" if out["database"] and out["vector_store"] else "degraded", **out}
+    ok = out["database"] and out["vector_store"]
+    response.status_code = 200 if ok else 503  # so load balancers and uptime checks need not parse the body
+    return {"status": "ok" if ok else "degraded", **out}

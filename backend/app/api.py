@@ -21,7 +21,7 @@ from . import agent, evals, graph, ingest, parsing, providers, rag, vectorstore
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ApiKey, AuditLog, ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, Trace, User, Workspace,
                  get_db, now)
-from .security import (DUMMY_HASH, ROLE_SCOPES, Ctx, audit, check_query_quota, check_upload_quota, current, hash_pw, make_token, new_api_key,
+from .security import (DUMMY_HASH, ROLE_SCOPES, Ctx, audit, check_query_quota, check_upload_quota, client_ip, current, hash_pw, make_token, new_api_key,
                        rate_limit, require, revoke, session_claims, verify_pw)
 
 r = APIRouter()
@@ -48,8 +48,7 @@ def get_doc(db: Session, ctx: Ctx, doc_id: int) -> Document:
     return doc
 
 
-def _ip(request: Request) -> str:
-    return request.client.host if request.client else "?"
+_ip = client_ip
 
 
 def _session_cookie(resp: Response, user: User) -> str:

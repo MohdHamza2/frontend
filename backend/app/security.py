@@ -82,6 +82,16 @@ def rate_limit(key: str, limit: int | None = None, window: int = 60):
     q.append(t)
 
 
+def client_ip(request: Request) -> str:
+    """The caller's address for rate limits and the audit log. Behind N trusted proxies it is the Nth X-Forwarded-For entry
+    from the right; anything further left is whatever the client chose to send."""
+    xff = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+    hops = settings.trusted_proxy_hops
+    if hops and len(xff) >= hops:
+        return xff[-hops][:64]
+    return request.client.host if request.client else "?"
+
+
 class Ctx:
     """Authenticated caller: the user plus the scopes this credential grants."""
 
@@ -139,7 +149,7 @@ def require(scope: str):
 
 def audit(db: Session, ctx: Ctx | None, action: str, target: str = "", request: Request | None = None, org_id: int = 0, **detail):
     db.add(AuditLog(org_id=ctx.user.org_id if ctx else org_id, user_id=ctx.user.id if ctx else 0, action=action, target=str(target),
-                    detail=detail, ip=request.client.host if request and request.client else ""))
+                    detail=detail, ip=client_ip(request) if request else ""))
     db.commit()
 
 

@@ -183,9 +183,11 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
 
     if cfg["rerank"] and cands:
         with tr.span("rerank", n=len(cands)) as s:
-            # the section heading gives the cross-encoder the context a bare table row or list item lacks
-            for c, r in zip(cands, providers.rerank(q, [f'{c["section"]}\n{c["text"]}' if c["section"] else c["text"] for c in cands])):
-                c["rerank"] = round(r, 4)
+            pairs = [(i, t) for i, c in enumerate(cands) for t in _rerank_texts(q, c)]
+            for c in cands:
+                c["rerank"] = 0.0
+            for (i, _), r in zip(pairs, providers.rerank(q, [t for _, t in pairs])):
+                cands[i]["rerank"] = max(cands[i]["rerank"], round(r, 4))  # a table scores as its best row
             cands.sort(key=lambda c: -c["rerank"])
             s["top"] = cands[0]["rerank"]
         if explore:
@@ -209,6 +211,22 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
         final.append(c)
     out["results"] = final
     return out
+
+
+def _rerank_texts(q: str, c: dict) -> list[str]:
+    """What the cross-encoder reads for one candidate. The section heading gives a list item the context it lacks.
+    A whole Markdown table scores near zero even when one row is the answer (measured: 0.007 against 0.99 for the row alone),
+    so a table is also offered as the rows sharing most words with the question, each spelled out as "header: value"."""
+    out = [f'{c["section"]}\n{c["text"]}' if c["section"] else c["text"]]
+    if c["kind"] != "table":
+        return out
+    rows = [[x.strip() for x in ln.strip().strip("|").split("|")] for ln in c["text"].splitlines() if ln.lstrip().startswith("|") and not re.match(r"^[\s|:\-]+$", ln)]
+    if len(rows) < 2:
+        return out
+    qt, head = _tokens(q), rows[0]
+    where = " | ".join(x for x in (re.sub(r"[_\-]+", " ", c["filename"].rsplit(".", 1)[0]), c["section"]) if x)
+    best = sorted(rows[1:], key=lambda r: -len(qt & _tokens(" ".join(r))))[:3]
+    return out + [where + " | " + " | ".join(f"{h}: {v}" for h, v in zip(head, r) if v) for r in best if qt & _tokens(" ".join(r))]
 
 
 SYSTEM = f"""You are a careful enterprise knowledge assistant. Answer ONLY from the numbered sources in the user message.

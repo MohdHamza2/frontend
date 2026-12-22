@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     rerank_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
 
     max_upload_mb: int = 50
+    # Reverse proxies between the client and this API (the bundled frontend counts as one). 0 = clients connect directly.
+    trusted_proxy_hops: int = 0
     rate_limit_per_min: int = 300
     ingest_workers: int = 2
     ingest_max_attempts: int = 3
