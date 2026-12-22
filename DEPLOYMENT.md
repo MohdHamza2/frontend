@@ -30,7 +30,7 @@ Put these in an env file that is not committed and pass it with `docker compose 
 | `FRONTEND_PORT` | no | Published HTTP port, default 3000 |
 | `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | no | Answer model endpoint |
 | `ALLOW_REGISTRATION` | no | Leave `false` unless strangers should be able to create organizations |
-| `TRUSTED_PROXY_HOPS` | no | 1 for this stack. Add one for each load balancer in front of `proxy` that overwrites `X-Forwarded-For`. Too high a value lets callers fake their address |
+| `TRUSTED_PROXY_HOPS` | no | 1 for this stack. With a load balancer in front of `proxy`, set it to 2 **and** list the balancer under `trusted_proxies` in `deploy/Caddyfile`, so Caddy appends to `X-Forwarded-For` instead of replacing it (not tested here). Too high a value lets callers fake their address; too low makes every caller share one rate-limit bucket |
 
 Chunk text, table files and the vector index are not encrypted by the application; use an encrypted disk for the Docker volumes if that is required.
 
@@ -43,6 +43,10 @@ docker compose --env-file prod.env ps        # every service should be "healthy"
 
 Open the site and sign up: the first account creates the organization and is its admin. Sign-up then closes; add people under *Administration*. The first start downloads about 250 MB of retrieval models into `backend-data`.
 
+On a host that is reachable before you are, do not leave that to whoever arrives first: set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` in the env file for the first start. The admin account is created at startup, sign-up is closed from the beginning, and the two variables can be removed afterwards (change the password under *Settings*).
+
+After editing `deploy/Caddyfile`, run `docker compose --env-file prod.env restart proxy`; the proxy does not pick up the file on its own. If you replace Caddy with another proxy, give it the same request-size limits: the API only checks sizes that are declared in a `Content-Length` header.
+
 ## Backup and restore
 
 ```bash
@@ -51,6 +55,8 @@ ENV_FILE=prod.env deploy/restore.sh backups/2026-12-22     # replaces the stack'
 ```
 
 A backup is three files that belong together: `db.dump` (PostgreSQL, custom format), `qdrant.tgz` (vector index) and `files.tgz` (stored originals and table files). Store the env file with it: a restore needs the same `JWT_SECRET`, `POSTGRES_PASSWORD` and `STORAGE_ENCRYPTION_KEY`.
+
+`restore.sh` checks that the three files are present and readable before it deletes anything, and restores the database into an empty one. A restore brings accounts, passwords and API keys back as they were at backup time, so anything revoked or deactivated since then is active again: review *Administration* and *Integrations* afterwards.
 
 If only the vector index is lost, it can be rebuilt without a backup: start with an empty `qdrant-data` volume and use *Re-index* on each document; the text and files are in PostgreSQL and `backend-data`.
 
@@ -70,6 +76,10 @@ Deleting a document removes its file, chunks, vectors, table files and its quote
 - Indexing is CPU-bound on the embedding model. `INGEST_WORKERS` (default 2) sets how many documents are processed in parallel; measured figures are in `PROGRESS.md`.
 - Reranking costs roughly a second per question on CPU.
 - Organization quotas (documents, storage, questions per day) are soft under concurrency: simultaneous requests at the limit can exceed it by a few.
+- Request bodies are limited to 2 MB (the upload route: `MAX_UPLOAD_MB`, default 50). The proxy enforces the same for bodies sent without a length; raise `MAX_UPLOAD_BODY` (default `60MB`) together with `MAX_UPLOAD_MB`.
+- One account can have four answers streaming and two URL imports running at a time; further ones get HTTP 429. The API has 40 worker threads, so about ten people can stream at their personal maximum at once.
+- Sign-in is limited to 10 attempts a minute per address and account and 60 per address. Behind network address translation (an office gateway, Docker Desktop) everyone shares the per-address figure.
+- OCR stops after 300 pages or images of one document; the rest of a larger scan is indexed without text and the document shows a warning.
 
 ## Verified, and not
 
