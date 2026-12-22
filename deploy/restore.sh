@@ -22,12 +22,22 @@ dc exec -T db pg_restore --list < "$IN/db.dump" > /dev/null
 dc exec -T db dropdb -U rag --if-exists --force rag
 dc exec -T db createdb -U rag rag
 dc exec -T db pg_restore -U rag -d rag --no-owner --exit-on-error < "$IN/db.dump"
-dc exec -T db psql -U rag -d rag -q -c "UPDATE users SET token_version = token_version + 1" \
-  && echo "all sessions ended: everyone signs in again" || echo "could not end sessions (a backup from before sessions were revocable)" >&2
+# A session is valid while its version equals the user's. The backup holds an older version number, so adding one could land
+# on a number that was issued and then revoked after the backup (a password change, an earlier restore). Jump to a value
+# no session ever carried: the clock, in 4-second steps (fits the 32-bit column until 2242).
+revoke() {  # the data is restored at this point; if access cannot be revoked the stack must not come back as if it had been
+  dc exec -T db psql -U rag -d rag -q -v ON_ERROR_STOP=1 -c "$1" && return 0
+  echo "RESTORE STOPPED: $2 could not be revoked, so the stack was left stopped." >&2
+  echo "Put a new JWT_SECRET in the env file (that ends every session), revoke API keys by hand in the api_keys table, then run: docker compose up -d" >&2
+  exit 1
+}
+revoke "UPDATE users SET token_version = GREATEST(token_version + 1, (extract(epoch from now()) / 4)::int)" "sessions"
+echo "all sessions ended: everyone signs in again"
 if [ -z "${KEEP_API_KEYS:-}" ]; then
-  dc exec -T db psql -U rag -d rag -q -c "UPDATE api_keys SET revoked = true WHERE NOT revoked" && echo "all API keys revoked: issue new ones"
+  revoke "UPDATE api_keys SET revoked = true WHERE NOT revoked" "API keys"
+  echo "all API keys revoked: issue new ones"
 fi
 docker run --rm --volumes-from "$(dc ps -aq qdrant)" -v "$HOSTDIR:/backup:ro" alpine sh -c "find /qdrant/storage -mindepth 1 -delete && tar xzf /backup/qdrant.tgz -C /qdrant/storage"
-docker run --rm --volumes-from "$(dc ps -aq backend)" -v "$HOSTDIR:/backup:ro" alpine sh -c "rm -rf /data/files /data/tables && tar xzf /backup/files.tgz -C /data"
+docker run --rm --volumes-from "$(dc ps -aq backend | head -n 1)" -v "$HOSTDIR:/backup:ro" alpine sh -c "rm -rf /data/files /data/tables && tar xzf /backup/files.tgz -C /data"
 dc up -d
 echo "restored from $IN"

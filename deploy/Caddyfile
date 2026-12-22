@@ -28,6 +28,10 @@
 	}
 	@api path /api/v1/* /health
 	handle @api {
+		# a caller must not pick the trace id or sampling of our traces, nor have its baggage forwarded to the model provider
+		request_header -traceparent
+		request_header -tracestate
+		request_header -baggage
 		reverse_proxy {
 			# every API replica, re-resolved as they come and go (docker compose --scale backend=N)
 			dynamic a backend 8000 {

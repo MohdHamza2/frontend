@@ -14,6 +14,7 @@ database or the vector store at start waits for them (`depends_on`), so look at 
 **First check:** Grafana, "Requests per second, by status" and "Slowest routes", to see whether it is one route.
 `docker compose $ENV logs backend | grep '"status": 5'` gives request ids; the traceback is logged under the same `rid`.
 **Then:** a 503 on every route is a dependency (see DependencyDown). A 500 on one route is a defect: keep the log lines.
+A 503 only on searches and answers, with `requests_refused_busy_total` rising, is overload: the replicas are at their limit of work in progress and are turning the excess away. Check for one caller sending far more than usual (the `request` log lines carry the route; *Traces* in the UI shows who). If the load is real, add API replicas (`BACKEND_REPLICAS`) while CPU cores are free, or switch reranking off for the workspace, which makes a search about six times cheaper.
 
 ## DependencyDown
 **Means:** the database or the vector store does not answer. `/health` returns 503 and the API cannot serve.

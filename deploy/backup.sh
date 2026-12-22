@@ -7,6 +7,7 @@
 #   30 2 * * *  cd /srv/rag && ENV_FILE=prod.env BACKUP_KEEP=14 deploy/backup.sh >> /var/log/rag-backup.log 2>&1
 # Keep JWT_SECRET and STORAGE_ENCRYPTION_KEY with the backup: files encrypted with a lost key cannot be read again.
 set -eu
+umask 077  # the dump holds password and key hashes, the archive the documents: readable by the owner only
 OUT=${1:-backups/$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$OUT"
 HOSTDIR=$(cd "$OUT" && (pwd -W 2>/dev/null || pwd))
@@ -18,7 +19,7 @@ dc exec -T db pg_dump -U rag -Fc rag > "$OUT/db.dump"
 dc stop qdrant
 docker run --rm --volumes-from "$(dc ps -aq qdrant)" -v "$HOSTDIR:/backup" alpine tar czf /backup/qdrant.tgz -C /qdrant/storage .
 # the downloaded models are a cache, not data
-docker run --rm --volumes-from "$(dc ps -aq backend)" -v "$HOSTDIR:/backup" alpine tar czf /backup/files.tgz -C /data --exclude=./models .
+docker run --rm --volumes-from "$(dc ps -aq backend | head -n 1)" -v "$HOSTDIR:/backup" alpine tar czf /backup/files.tgz -C /data --exclude=./models .
 for f in db.dump qdrant.tgz files.tgz; do [ -s "$OUT/$f" ] || { echo "backup incomplete: $OUT/$f is missing or empty" >&2; exit 1; }; done
 gzip -t "$OUT/qdrant.tgz" "$OUT/files.tgz"
 date -u +"%Y-%m-%dT%H:%M:%SZ" > "$OUT/complete"  # written last: a directory without it is a backup that did not finish

@@ -2,7 +2,7 @@
 # Built and exercised with Docker Desktop and on a clean Linux Docker host (see PROGRESS.md).
 # Required: JWT_SECRET and POSTGRES_PASSWORD (letters and digits only: it is placed in a URL). FRONTEND_PORT changes the published port.
 # Expects an OpenAI-compatible model endpoint; by default Ollama on the host. Only the proxy is published.
-# More capacity:   docker compose up -d --scale backend=2 --scale worker=3
+# More capacity:   BACKEND_REPLICAS=2 and WORKER_REPLICAS=3 in the env file (kept across restarts, backups and restores)
 # Monitoring:      docker compose --profile monitoring up -d   (Prometheus, Alertmanager, Grafana, Jaeger; see DEPLOYMENT.md)
 x-app: &app
   image: rag-backend  # built once, by the backend service, and used by the workers too
@@ -23,8 +23,10 @@ x-app: &app
     TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}  # the proxy service below; add one per load balancer you put in front of it
     RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-300}
     INGEST_WORKERS: ${INGEST_WORKERS:-2}  # threads per worker container
+    MODEL_THREADS: ${MODEL_THREADS:-4}  # CPU threads one model call uses; containers x this should not exceed the cores
     OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}  # http://jaeger:4318 with the monitoring profile
   extra_hosts: ["host.docker.internal:host-gateway"]
+  networks: [default, data]
   volumes: ["backend-data:/data"]  # uploaded files, table files, model cache: shared by the API and the workers
   depends_on:
     db: { condition: service_healthy }
@@ -34,11 +36,13 @@ x-app: &app
 services:
   db:
     image: postgres:16-alpine
+    command: ["postgres", "-c", "max_connections=300"]  # each API replica may hold 40, each worker a few
     environment:
       POSTGRES_DB: rag
       POSTGRES_USER: rag
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
     volumes: ["db-data:/var/lib/postgresql/data"]
+    networks: [data]  # not reachable from the proxy or the web UI
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U rag -d rag"]
       interval: 5s
@@ -49,6 +53,7 @@ services:
     # same minor version as the qdrant-client in the backend image; a mismatch logs a compatibility warning
     image: qdrant/qdrant:v1.21.0
     volumes: ["qdrant-data:/qdrant/storage"]
+    networks: [data]
     healthcheck:  # the image has no curl or wget
       test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333'"]
       interval: 5s
@@ -59,6 +64,7 @@ services:
     # rate limits and concurrency slots shared by the API replicas; nothing in it needs to survive a restart
     image: redis:7-alpine
     command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "volatile-ttl"]
+    networks: [data]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -68,6 +74,7 @@ services:
   backend:
     <<: *app
     build: ./backend
+    deploy: { replicas: "${BACKEND_REPLICAS:-1}" }
     healthcheck:  # healthy only when the database and the vector store both answer
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
       interval: 10s
@@ -77,6 +84,7 @@ services:
   worker:
     <<: *app
     pull_policy: never  # the image comes from the backend service's build, not from a registry
+    deploy: { replicas: "${WORKER_REPLICAS:-1}" }
     command: ["python", "-m", "app.worker"]
     stop_grace_period: 20s  # on a clean stop the worker hands its jobs back to the queue
     healthcheck:
@@ -105,6 +113,7 @@ services:
   # ---- monitoring profile: bound to localhost, reach it through an SSH tunnel or your own authenticated proxy ----
   prometheus:
     profiles: ["monitoring"]
+    networks: [data]
     image: prom/prometheus:v3.1.0
     command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=15d"]
     volumes: ["./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro", "./deploy/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro", "prometheus-data:/prometheus"]
@@ -112,15 +121,17 @@ services:
     restart: unless-stopped
   alertmanager:
     profiles: ["monitoring"]
+    networks: [data]
     image: prom/alertmanager:v0.28.0
     volumes: ["./deploy/monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro"]
     ports: ["127.0.0.1:${ALERTMANAGER_PORT:-9393}:9093"]
     restart: unless-stopped
   grafana:
     profiles: ["monitoring"]
+    networks: [data]
     image: grafana/grafana:11.4.0
     environment:
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}  # Grafana demands a new one at first sign-in when left at the default
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}  # set it: Grafana only suggests changing the default and lets you skip
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
     volumes: ["./deploy/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro", "./deploy/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro", "grafana-data:/var/lib/grafana"]
@@ -128,12 +139,15 @@ services:
     restart: unless-stopped
   jaeger:
     profiles: ["monitoring"]
+    networks: [data]
     image: jaegertracing/all-in-one:1.64.0  # traces are kept in memory: for looking at recent requests, not an archive
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
       MEMORY_MAX_TRACES: "20000"
     ports: ["127.0.0.1:${JAEGER_PORT:-16686}:16686"]
     restart: unless-stopped
+networks:
+  data: {}  # stores and monitoring; the proxy and the web UI are only on the default network
 volumes:
   db-data:
   backend-data:

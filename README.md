@@ -62,6 +62,10 @@ All settings are environment variables (or `backend/.env`); `backend/.env.exampl
 | `ALLOW_REGISTRATION` | `false` | Let anyone create further organizations. While on, organization admins cannot change their own quotas |
 | `TRUSTED_PROXY_HOPS` | `0` | Reverse proxies in front of the API that overwrite `X-Forwarded-For` (compose sets 1). Leave 0 for direct connections |
 | `INGEST_WORKERS` | `2` | Parallel indexing jobs |
+| `REDIS_URL` | off | Share rate limits between several API processes |
+| `WORKERS_INLINE` | `true` | Run indexing jobs inside the API process. Set `false` and start `python -m app.worker` processes instead |
+| `MODEL_THREADS` | `4` | CPU threads one embedding or reranking call uses |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | off | Send OpenTelemetry traces to this collector |
 
 Retrieval behaviour (mode, top-K, reranking, chunking, query transforms) is set per workspace in *Models & retrieval*.
 
@@ -89,6 +93,8 @@ The same suite runs against PostgreSQL and a Qdrant server. Both are wiped first
 TEST_DATABASE_URL=postgresql+psycopg://user:pass@127.0.0.1:5432/ragtest TEST_QDRANT_URL=http://127.0.0.1:6333 .venv/Scripts/python -m pytest tests
 ```
 
+`TEST_REDIS_URL=redis://127.0.0.1:6379/0` adds the tests of rate limits shared between processes (that Redis database is flushed).
+
 Frontend checks, and browser tests against a running instance (an admin account is needed; everything the tests create is removed again):
 
 ```bash
@@ -105,6 +111,15 @@ DATA_DIR=/tmp/bench RATE_LIMIT_PER_MIN=100000 .venv/Scripts/python -m uvicorn ap
 .venv/Scripts/python benchmarks/make_scifact.py                                            # downloads the public BEIR SciFact set (5,183 documents)
 ```
 
+Load test against a running instance (open loop: requests are sent on schedule whether or not earlier ones returned):
+
+```bash
+LOAD_EMAIL=admin@example.com LOAD_PASSWORD=... .venv/Scripts/python benchmarks/loadtest.py query --base http://localhost:3000 \
+    --questions benchmarks/data/scifact/questions.json --rates 5,10,20,40 --seconds 30 --raise-quota
+```
+
+Deployment checks, each a script that starts its own throwaway stack: `deploy/test/tls_check.sh`, `proxy_check.sh`, `backup_drill.sh`, `linux_host_check.sh`; and against a running stack `smoke.sh` and `worker_failover.sh`. `.github/workflows/ci.yml` runs the backend suite on SQLite and PostgreSQL, migrations up and down, the frontend checks, dependency and secret scans, and the compose stack with browser tests.
+
 Results of the last runs are in `backend/benchmarks/RESULTS.md` and `RESULTS_SCIFACT.md`. The bundled question set can be imported in *Evaluation studio* (`backend/benchmarks/benchmark.json`).
 
 ## Database migrations
@@ -118,7 +133,7 @@ cd backend
 
 ## Deployment
 
-`docker-compose.yml` runs a Caddy entry proxy, the web UI, the API, PostgreSQL and Qdrant, with health checks and startup ordering:
+`docker-compose.yml` runs a Caddy entry proxy, the web UI, the API, job workers, PostgreSQL, Qdrant and Redis, with health checks and startup ordering. The API and the workers can each run as several replicas; `--profile monitoring` adds Prometheus, Alertmanager, Grafana and Jaeger:
 
 ```bash
 JWT_SECRET=$(openssl rand -hex 32) POSTGRES_PASSWORD=$(openssl rand -hex 16) docker compose up --build -d
@@ -126,4 +141,4 @@ JWT_SECRET=$(openssl rand -hex 32) POSTGRES_PASSWORD=$(openssl rand -hex 16) doc
 
 The app is then on http://localhost:3000 (`FRONTEND_PORT` changes the port). The first account to sign up becomes the admin of the only organization; after that sign-up is closed.
 
-[DEPLOYMENT.md](DEPLOYMENT.md) covers TLS, secrets, backup and restore, monitoring, sizing and what has and has not been verified.
+[DEPLOYMENT.md](DEPLOYMENT.md) covers TLS, secrets, scaling, backup and restore, monitoring, measured capacity and what has and has not been verified. Alerts and what to do about each: [docs/runbooks.md](docs/runbooks.md).

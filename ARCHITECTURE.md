@@ -7,6 +7,10 @@ Browser ── Next.js (src/) ── rewrite /api/v1/* ──▶ FastAPI (backen
                                                     ├─ File store     (DATA_DIR/files, optional Fernet encryption)
                                                     ├─ Local models   (fastembed ONNX: dense, BM25 sparse, cross-encoder)
                                                     └─ Answer model   (any OpenAI-compatible endpoint; Ollama by default)
+
+Compose stack:  Caddy ──▶ web UI, API × N ──▶ PostgreSQL, Qdrant server, Redis (limits)
+                          workers × M ───────▶ the same three; they take jobs from the `jobs` table
+                          optional: Prometheus, Alertmanager, Grafana, Jaeger
 ```
 
 The browser only ever talks to the Next.js origin. Next proxies `/api/v1/*` to the backend, so the session cookie is same-origin and no CORS or token handling is needed in the client.
@@ -17,25 +21,28 @@ The browser only ever talks to the Next.js origin. Next proxies `/api/v1/*` to t
 |---|---|
 | `config.py` | Environment settings and the default retrieval configuration |
 | `db.py` | SQLAlchemy models: Org, User, Workspace, Document, Chunk, Job, ChatSession, Message, ApiKey, AuditLog, Trace, Feedback, EvalDataset, EvalRun, Triple |
-| `security.py` | scrypt passwords, JWT, API keys, role scopes, principals, rate limit, quotas, audit, injection heuristic |
+| `security.py` | scrypt passwords, JWT, API keys, role scopes, principals, rate limit and concurrency slots (Redis when configured, else in process), quotas, audit, injection heuristic |
 | `providers.py` | The only place that talks to models: dense/sparse embeddings, reranker, chat, streaming chat, JSON chat, vision caption, cost |
 | `parsing.py` | File → elements (text, table, code, image) with page and section. PDF (pypdfium2, OCR fallback), DOCX, PPTX, XLSX, CSV, HTML, Markdown, text/code, images |
 | `chunking.py` | auto / recursive / fixed / semantic / section / page strategies; table- and code-aware splitting; parent-child |
 | `vectorstore.py` | One multi-tenant Qdrant collection with named `dense` and `sparse` vectors; filter builder; hybrid query with RRF |
-| `ingest.py` | Background jobs (thread pool, state in the database), retries, resume on restart, versioning, complete deletion, retention |
+| `ingest.py` | Background jobs: claiming with leases, heartbeat, retries, takeover of a dead worker's jobs, versioning, complete deletion, retention and housekeeping loop |
+| `worker.py` | Entry point of a worker process (`python -m app.worker`): runs jobs only, serves its own `/metrics` |
+| `telemetry.py` | Prometheus metrics, OpenTelemetry tracing set-up, trace context carried from a request to its job |
 | `rag.py` | Query classification, rewrite / expand / decompose / HyDE, retrieval, rerank, dynamic top-K, parent expansion, prompt, citation verification, confidence, tracing |
 | `agent.py` | Chat, research, agent (tool loop) and compare flows as NDJSON event streams; calculator and read-only SQL tools |
 | `graph.py` | Optional entity-relation extraction and graph-assisted retrieval |
 | `evals.py` | Retrieval metrics, answer metrics, LLM judge, evaluation runs |
 | `api.py` | HTTP routes under `/api/v1` |
-| `main.py` | App wiring: logging, lifespan, middleware, `/health` |
+| `main.py` | App wiring: lifespan, middleware, `/health`, `/metrics` |
 
 ## Ingestion
 
 Upload → validate (extension allow-list, magic bytes, size, quota) → store original → `Job` row → worker: parse → chunk → embed dense + sparse in batches → upsert to Qdrant with payload (`org_id`, `workspace_id`, `doc_id`, `acl`, `page`, `kind`, `suspicious`) → mark ready → supersede the previous version of the same filename.
 
 - **Idempotent**: identical bytes under the same name are not indexed twice; chunk ids are deterministic (`uuid5`), so a retried job overwrites rather than duplicates.
-- **Resumable**: job state is in the database; jobs left `queued` or `running` are re-enqueued at startup.
+- **Resumable**: job state is in the database. A worker claims a job by writing its own name and a lease (`JOB_LEASE_SECONDS`, default 120) on the row, and renews the lease while it works. A job whose lease ran out belonged to a worker that died, and any other worker claims it. A worker that finds its job claimed by someone else stops without writing. A clean stop hands jobs back without using up an attempt; a crash does not, so a file that kills its worker is given up after `INGEST_MAX_ATTEMPTS`.
+- **Where jobs run**: in threads of the API process (`WORKERS_INLINE=true`, the default for a single process) or in separate worker processes (the compose stack). Claims use `FOR UPDATE SKIP LOCKED` on PostgreSQL, so workers never wait for each other.
 - **Contextual embedding**: each chunk is embedded as `"{filename} | {section}\n{text}"` so a fragment keeps its document context. The stored text shown to users is unchanged.
 - **Tables** are also loaded into a per-document SQLite file so the agent can query them exactly.
 - **Prompt-injection defence**: chunks matching instruction-like patterns are flagged `suspicious` and excluded from retrieval by default.
@@ -52,6 +59,23 @@ Upload → validate (extension allow-list, magic bytes, size, quota) → store o
 8. Generate with numbered sources; the system prompt marks sources as untrusted data and fixes the abstention phrase.
 9. Verify: each cited sentence is checked lexically against its sources (content-word overlap and every number present). Unsupported and uncited claims are reported with the answer.
 10. Save a `Trace` (spans, tokens, cost, latency, abstained, confidence).
+
+## Running several replicas
+
+- **API**: stateless apart from two things that are shared through Redis when `REDIS_URL` is set: the request rate limit and the per-user slots for long-running requests. If Redis stops answering, each replica counts on its own for 15 seconds at a time and then tries Redis again: requests are never refused because Redis is down, the limit is only looser by the number of replicas meanwhile.
+- **Workers**: any number; see *Resumable* above.
+- **Migrations** run at API and worker start under a PostgreSQL advisory lock, so replicas starting together apply them once.
+- **Housekeeping** (retention sweep, failing evaluation runs whose process died) runs in every API replica; the retention sweep takes an advisory lock so one replica does it.
+- **Evaluation runs** execute in the API replica that started them and record a heartbeat. A replica that restarts fails its own unfinished runs; a run silent for 15 minutes is failed by whichever replica notices.
+- **Not shared**: the embedding models. Each API and worker process loads its own copy (measured: 350 to 500 MB per container), and one busy worker already uses about eight CPU cores for embedding, so more workers help only while cores are free.
+
+## Observability
+
+- **Metrics** (`/metrics` on the API, port 9100 on a worker; not routed by the proxy): request duration by route template and status, duration of each retrieval and generation stage, questions by outcome, model-provider latency, errors and tokens, job duration by final state, queue depth and age of the oldest queued job, dependency state. Labels come from fixed sets, never from user input.
+- **Traces**: with `OTEL_EXPORTER_OTLP_ENDPOINT` set, each request is an OpenTelemetry trace with spans for the pipeline stages and outgoing HTTP calls. An upload stores its trace context on the job, so the indexing spans in the worker belong to the same trace.
+- **Logs**: one JSON object per line with the process (`api` or `worker`), request id and trace id.
+- **Alerts**: eight rules on symptoms (API down, error rate, dependency down, model provider failing, queue stuck, jobs failing, search slow, shared limits unavailable), each linked to `docs/runbooks.md`.
+- The per-question traces stored in the database (*Traces* in the UI) are separate from this and remain the place to see what one question retrieved and cited.
 
 ## Security model
 
@@ -85,13 +109,13 @@ Upload → validate (extension allow-list, magic bytes, size, quota) → store o
 
 | Decision | Why | Limit / when to change |
 |---|---|---|
-| SQLite + embedded Qdrant by default | Runs with no services | One backend process only. Set `DATABASE_URL` and `QDRANT_URL` to scale out |
-| Thread-pool ingestion with database-persisted jobs instead of Celery + Redis | Same guarantees (retry, resume, progress) with no broker | Workers share the API process. Move to a queue when ingestion must scale separately |
+| SQLite + embedded Qdrant by default | Runs with no services | One backend process only. Set `DATABASE_URL`, `QDRANT_URL` and `REDIS_URL` to scale out |
+| The `jobs` table is the queue (leases, `SKIP LOCKED`) instead of Celery + a broker | A job and its document commit in one transaction; no second system that can disagree with the database; worker death is detected by lease expiry | Good to thousands of jobs a minute. A broker earns its place only with fan-out to other consumers or far higher volume |
 | pypdfium2 + RapidOCR instead of Docling | Light, CPU-only, verified here | No layout model: PDF tables are extracted as text, not cells |
 | Local ONNX embedding and reranking models | No API cost, private | Reranking costs about one second per query on CPU |
 | Lexical citation verification | Deterministic, free, fast | Misses paraphrase; the LLM judge in evaluations covers that offline |
-| In-memory rate limiter | No dependency | Per process; use Redis when running several replicas |
+| Rate limits in Redis, falling back to per-process counters | Shared across replicas; an outage of Redis loosens limits instead of refusing users | The window is two fixed buckets weighted by time, so a burst across a boundary can pass a few percent over the limit (measured: 306 of 330 at a limit of 300) |
 | Tables are also scored row by row in the reranker | A whole Markdown table scores near zero even when one row is the answer (measured) | Rows are picked by word overlap with the question; a paraphrased row label can still be missed |
 | Caddy in front of the compose stack | Overwrites `X-Forwarded-For`, terminates TLS, one published port | One more container; replace with your own ingress if it does the same |
-| Migrations run at API start | No separate deploy step to forget | With several API replicas, run `alembic upgrade head` as its own step instead |
+| Migrations run at API start, under an advisory lock | No separate deploy step to forget, safe with replicas starting together | A migration that needs minutes keeps every replica unhealthy until it ends: run such a one as its own step |
 | Model endpoint configured by environment only | A UI-editable URL would be an SSRF vector | Workspaces can override the model name only |
