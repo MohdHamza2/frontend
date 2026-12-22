@@ -1,4 +1,5 @@
 """End-to-end API tests: real parsing, real embeddings, real Qdrant, real SQLite. Only the LLM is faked."""
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -161,6 +162,10 @@ def test_research_agent_and_compare(admin):
     docs = {d["filename"]: d["id"] for d in admin.get("/documents").json()}
     r = admin.post("/compare", json={"doc_a": docs["vendor_agreement_v1.txt"], "doc_b": docs["vendor_agreement_v2.txt"], "question": "payment terms"})
     assert r.status_code == 200 and '"type": "final"' in r.text and "vendor_agreement_v1.txt" in r.text and "vendor_agreement_v2.txt" in r.text
+    # with no focus the retrieval query is generic; confidence must come from citation support, not from that query's relevance score
+    r = admin.post("/compare", json={"doc_a": docs["vendor_agreement_v1.txt"], "doc_b": docs["vendor_agreement_v2.txt"], "question": ""})
+    final = next(json.loads(line) for line in r.text.splitlines() if '"type": "final"' in line)
+    assert not final["abstained"] and final["confidence"] >= 0.5, final
 
 
 def test_sql_tool_is_read_only(admin):

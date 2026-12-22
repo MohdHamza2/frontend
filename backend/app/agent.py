@@ -271,7 +271,10 @@ Answer in Markdown with the sections: ## Similarities, ## Differences, ## Confli
                     parts.append(delta)
                     yield _ev(type="content", content=delta)
             answer = "".join(parts).strip()
-        yield _finish(db, ctx, ws, tr, "compare", f"{a.filename} vs {b.filename}: {q}", answer, results, cfg, None)
+        # The user chose both documents, so how well they match the (often generic) focus is not evidence quality: score citation support only.
+        cc = rag.verify(answer, results)["citation_correctness"] if ra and rb else None
+        yield _finish(db, ctx, ws, tr, "compare", f"{a.filename} vs {b.filename}: {q}", answer, results, cfg, None,
+                      conf=None if cc is None else round(0.5 + 0.5 * cc, 2))
     except Exception as e:
         db.rollback()
         try:

@@ -23,11 +23,16 @@ Last updated 2026-12-22. Branch `feat/knowledge-platform` (local only, not pushe
 | Backend tests (`pytest tests`) | **44 passed** in 72 s. Real parsing, embeddings, Qdrant and SQLite; the answer model is stubbed |
 | Frontend `npm run lint` | Clean |
 | Frontend `npx tsc --noEmit` and `npm run build` | Clean; 15 routes |
+| `docker compose config` | Compose file parses. **Images were not built**: Docker Desktop would not start on the development machine |
 | Alembic baseline | `upgrade head` on an empty database, then `alembic check`: no drift from the models |
 | Browser walk-through (Next dev server → proxy → backend → Ollama `qwen3:8b`) | Create organization, sign-in redirect, upload through the UI, dashboard, knowledge list, document inspector, chat with streamed cited answer, evidence card with page image, abstention, search explorer, evaluation studio (import dataset, two runs, comparison, run detail), analytics, traces, settings, integrations, admin all rendered real data; the only console errors were the expected 401s before sign-in |
 | Live model runs through the API | Agent mode (listed tables, ran SQL, used the calculator: correct total), research mode (plan and cited report), document comparison (cited similarities and differences) |
 
-Not exercised in the browser: creating an API key, adding a user, editing quotas, changing retrieval settings, deleting or re-indexing from the UI, research and compare pages (their API paths were run with curl; the pages share the tested answer component). Those endpoints are covered by API tests.
+A second pass exercised the remaining actions in the browser: create an API key (shown once, listed, used in the examples), add a user, save organization quotas, save and revert a retrieval setting, run the research page, run the compare page, re-index and delete a document. A viewer account was then checked through the proxy: the department-restricted file is not listed, upload and admin calls return 403, and a question about the restricted content is refused with no sources.
+
+That pass found one defect, now fixed with a test: document comparison with no focus text reported "Confidence 0%" on a correct answer, because confidence was scaled by how well the documents matched a generic placeholder query. Comparison confidence now reflects citation support only.
+
+Still not exercised in the browser: URL import, building a knowledge graph, changing a document's permissions, deactivating a user, revoking a key. Their endpoints are covered by API tests.
 
 ## Benchmark
 
