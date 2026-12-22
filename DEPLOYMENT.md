@@ -56,7 +56,7 @@ BASE=http://localhost:3000 EMAIL=<admin> PASSWORD=<password> deploy/test/smoke.s
 
 Set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` in the env file for the first start: the admin account is created at startup and sign-up is closed from the beginning. The two variables can be removed afterwards (change the password under *Settings*). Without them the first person to open the site creates the organization and is its admin.
 
-The first start downloads about 250 MB of retrieval models into `backend-data`. `smoke.sh` signs in, uploads a file, waits for a worker to index it, asks a question and checks the cited answer; it needs only `sh` and `curl`.
+The first start downloads about 250 MB of retrieval models from the Hugging Face hub into `backend-data`; later starts load them from there and need no internet access for it. `smoke.sh` signs in, uploads a file, waits for a worker to index it, asks a question and checks the cited answer; it needs only `sh` and `curl`.
 
 After editing `deploy/Caddyfile`, run `docker compose --env-file prod.env restart proxy`; the proxy does not pick up the file on its own. If you replace Caddy with another proxy, give it the same request-size limits and security headers: the API only checks sizes that are declared in a `Content-Length` header.
 
@@ -218,7 +218,7 @@ No job failed in any run (3,700 documents). Memory: 400 to 520 MB per API or wor
 
 ## Verified, and not
 
-Each line names the script that checks it; all were run on Docker Desktop for Windows on one laptop (results in `PROGRESS.md`).
+Each line names the script that checks it; all were run on Docker Desktop for Windows on one laptop, and the first and third lines also run in CI on GitHub's Ubuntu machines (results in `PROGRESS.md`).
 
 | What | How |
 |---|---|
@@ -231,4 +231,4 @@ Each line names the script that checks it; all were run on Docker Desktop for Wi
 | Load, overload and failures under load | `backend/benchmarks/loadtest.py` (figures above) |
 | Alerting | A stopped vector store raised `DependencyDown` in Alertmanager after 159 s and cleared after restart |
 
-Not verified: certificate issuance by a public authority for a real host name; a host that is not Docker Desktop's Linux VM (the Linux check runs a separate engine inside it, on the same kernel); more than one host; load for longer than a few minutes or from real users; delivery of alerts to a person; a restore of a large data set.
+Not verified: certificate issuance by a public authority for a real host name; a long-lived server of your own (the stack was deployed on GitHub's Ubuntu machines by CI and on a clean Linux engine on a laptop); more than one host; load for longer than a few minutes or from real users; delivery of alerts to a person; a restore of a large data set.

@@ -426,3 +426,24 @@ def test_a_place_is_given_back_when_the_response_cannot_be_sent(monkeypatch):
 
     asyncio.run(run())
     assert main._busy == 0
+
+
+def test_a_model_is_loaded_from_the_cache_first_and_a_failed_fetch_can_be_retried():
+    """Found on the Linux host check: a job failed for good while the model hub was not answering."""
+    from app import providers
+    calls = []
+
+    class Cached:
+        def __init__(self, name, local_files_only=False, **kw):
+            calls.append(local_files_only)
+
+    class Unreachable:
+        def __init__(self, name, local_files_only=False, **kw):
+            calls.append(local_files_only)
+            raise ValueError("Could not load model from any source")
+
+    providers._load(Cached, "m")
+    assert calls == [True]  # no second call: nothing was asked of the hub
+    with pytest.raises(RuntimeError, match="could not fetch the model m"):  # not ValueError: the job runner retries it
+        providers._load(Unreachable, "m")
+    assert calls == [True, True, False]

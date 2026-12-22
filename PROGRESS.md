@@ -1,38 +1,86 @@
 # Progress
 
-State on 2026-12-22. Branch `fix/security-review`, on top of the merged baseline `RAG-PDF` (`1248ee3`). Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop); nothing has run on a Linux host, behind real TLS, or under sustained load.
+State on 2026-12-23. Branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
 
-## Phase status
+## Phase A: production readiness
 
-| Phase | Status | What that means |
+| Item | Status | Evidence |
 |---|---|---|
-| 1. Security review findings | Done | The seven findings are fixed, each with a regression test. Two further review passes by a separate reviewer found more; those are fixed too (list below) |
-| 2. Security and production hardening | Done, with the limits listed below | Authorization and quota on every route were re-read by the second reviewer (55 routes); deletion, retries, idempotency and concurrent ingestion are tested |
-| 3. Database and infrastructure | Done on one machine | PostgreSQL, a Qdrant server, the compose stack, health checks, restart persistence, backup and restore were run. Redis and Celery are not built |
-| 4. RAG quality | Measured | Table retrieval fixed and measured. A real dataset (SciFact) was benchmarked. A second reranker was tried and not adopted. No retrieval feature was added without a measurement |
-| 5. Agentic and enterprise | Verified, not extended | Agent, research, compare and graph paths are tested for permissions and prompt injection. No new connectors, SDK or SSO |
-| 6. Performance, testing, UX | Done, with the limits listed below | 108 backend tests, 9 browser tests, document list paging, fewer database round trips per search, faster indexing |
+| 1. Automated CI | Done | `.github/workflows/ci.yml`: backend tests on SQLite and on PostgreSQL + Qdrant + Redis, migrations up and down, frontend type check, lint and build, dependency, static and secret scans, the compose stack with smoke and browser tests, restart and worker failover. All six jobs pass on GitHub's Ubuntu machines (second run, commit `d7cb6d8`): backend 117 s on SQLite and 188 s on PostgreSQL, migrations, frontend, scans, and the compose stack with browser tests, restart and worker failover in 341 s. The first run failed on two lint errors and on scripts that were not executable; both fixed |
+| 2. Three missing regression tests | Done | Download deadline, withheld SQL tool output, cleared agent tool output: `backend/tests/test_review2.py` |
+| 3. Load, concurrency, stress, failure recovery | Done, short runs on one machine | Open-loop load test, overload, five injected failures. Figures in `DEPLOYMENT.md`, *Capacity*. Four defects found and fixed (below) |
+| 4. Clean Linux host | Done, two ways | On GitHub's Ubuntu machines the CI job deploys the compose stack from nothing, runs the smoke and browser tests, restarts it and kills a worker. Locally `deploy/test/linux_host_check.sh` passes on commit `3c0e58c`: an Alpine host with its own Docker 27.5 engine and no images or volumes builds and is healthy in 154 s, migrations are at head, a cited answer is returned, a killed API process is back in 10 s, and after a reboot of the host everything comes back by itself with the earlier document still there, then a killed worker's job is finished by the other |
+| 5. TLS, reverse proxy, headers, trusted proxies | Done against a local certificate authority | `deploy/test/tls_check.sh` and `proxy_check.sh` pass. Not done: issuance by Let's Encrypt for a real host name |
+| 6. Distributed jobs and rate limits | Done | Leased job queue in the database, separate worker containers, limits shared through Redis. Celery was considered and not used (reason in `ARCHITECTURE.md`, *Decisions*) |
+| 7. Observability | Done | Metrics, traces, JSON logs, eight alerts with runbooks, one dashboard. One alert was fired by a real outage. Alertmanager has no receiver configured: it notifies nobody until one is added |
+| 8. Backups, restore, revocation | Done | `deploy/test/backup_drill.sh` passes. Scheduling is a documented cron line, not something this repository runs |
+| 9. Fix what was found | Done | See *Findings on this branch* |
 
-## Verification actually performed
+Phase B (advanced retrieval, parsing, GraphRAG benchmark, SSO, SDK) has not started.
+
+## Verification performed on this branch
 
 | Check | Result |
 |---|---|
-| Backend tests, SQLite + embedded Qdrant | 108 passed (151 s). Real parsing, embeddings, reranker and vector store; only the language model is stubbed |
-| Backend tests, PostgreSQL 16 + Qdrant 1.21 server | 108 passed (179 s) |
-| Do the new tests test anything | With the fixes removed, 15 of the 16 tests of the last review fail (the 16th is an address Python already rejects). A similar check on the first audit's tests also showed them failing without their fixes |
-| Frontend | `tsc --noEmit`, `eslint` and `next build` clean (15 routes) |
-| Browser tests (Playwright, Edge) against the Docker stack | 9 passed: sign-in, redirect, upload, cited answer, refusal, search stages, user creation, viewer boundaries, password change, clean-up |
-| Docker stack from empty volumes | Ordered start (database and vector store healthy before the API, API before the UI), first sign-up, second organization refused, 12 sample files indexed on PostgreSQL. Done before the last review's fixes |
-| Docker stack rebuilt in place with the final code | Healthy, migration `e17a4c2b9f10` applied, data intact, 9 browser tests pass |
-| Failure and recovery | Stopping `qdrant` or `db` turns `/health` to 503 and back to 200 after start, without restarting the API. Data survives `up --build` and a full restart |
-| Backup and restore (final scripts) | Backup, change the live data, a cut-off backup is refused before anything is touched, real restore brings back all 12 documents and 28 chunks, and the table question is answered with its citation |
-| Proxy | A caller-supplied `X-Forwarded-For` is not recorded. A 3 MB body is refused with 413 both with and without a `Content-Length` |
-| Existing local database | Migrated in place at startup (7 users, 72 documents kept) |
-| Large and concurrent input | A 2,500-paragraph document (1,411 chunks) is indexed and searchable; 8 concurrent uploads all index and identical ones collapse; a failing job is retried, then reported, and recovers on re-index |
-| 5,183 documents (SciFact) | Indexed on PostgreSQL + Qdrant server with four workers; latency figures below |
-| Image captions (`VISION_MODEL=gemma3:27b`) | One image: correct caption in 98 s including model load. Verified to work, too slow on this machine to use at volume |
+| Backend tests, SQLite + embedded Qdrant + Redis | 129 passed (85 s) |
+| Backend tests, PostgreSQL 16 + Qdrant 1.21 server + Redis | 129 passed (92 s) |
+| Migrations on PostgreSQL | Upgrade from empty (5 steps), `alembic check` finds no drift, downgrade to the baseline, upgrade again; head `e19c4e6d8b32` |
+| Frontend | Type check, lint (0 errors) and production build on Next.js 16.5.3; `npm audit` 0 vulnerabilities |
+| Static and dependency scans | `bandit` 0 findings at medium or above; `pip-audit` reports only Pillow CVE-2026-137940, which has no fixed release |
+| Browser tests (Playwright, Edge) against the Docker stack | 9 passed, with the new security headers and CSP |
+| Smoke test (`deploy/test/smoke.sh`) | Passes: sign-in, upload, indexing by a worker, cited answer, `/metrics` not reachable from outside including through path tricks |
+| Worker failover | A worker killed while indexing a 6,000-paragraph file; the other worker finished the job on attempt 2 |
+| Two API replicas | A burst of 330 requests from one user at a limit of 300 per minute: 306 accepted, 24 refused, split 166/164 between the replicas |
+| Network split | From the proxy and the web UI containers, `db`, `redis` and `qdrant` do not resolve |
+| Monitoring | Both scrape targets up, 8 rules loaded, dashboard queries return data, an upload and its indexing job appear as one trace in Jaeger. Stopping the vector store raised `DependencyDown` in Alertmanager after 159 s; it cleared after restart |
+| TLS (`tls_check.sh`) | Certificate obtained over ACME from a local test authority, HTTP redirects to HTTPS, HSTS and CSP sent, TLS 1.1 refused, TLS 1.3 works, cookie `Secure` and `HttpOnly` |
+| Proxy chain (`proxy_check.sh`) | Behind one proxy and behind two, the API records each client's own address and ignores a forged `X-Forwarded-For` |
+| Backup drill (`backup_drill.sh`) | Three backups with the oldest pruned, an unfinished backup and a foreign folder left alone, a truncated backup refused before anything was replaced, document and index back after restore, old sessions refused, API keys kept with `KEEP_API_KEYS=1` and revoked without, both workers back. Restore took 27 s on a 1 MB backup |
+| Load and failure injection | `DEPLOYMENT.md`, *Capacity* |
+| Stalled request bodies | 24 unauthenticated requests with a body that never arrives: 6 searches sent meanwhile all returned 200 in 1.3 s; the API answers a stalled request with 408 after 10 s |
 
-## Security findings and what was done
+## Findings on this branch
+
+**Found by load testing** (before and after figures in `DEPLOYMENT.md`)
+
+| Finding | Fix |
+|---|---|
+| The embedding and reranking models used one thread per core: 5 times the CPU for no gain, and no benefit from more workers | `MODEL_THREADS`, default 4 |
+| The database pool (15) was smaller than the request threads (40): HTTP 500 after a 30 s wait under load | Pool sized to the threads |
+| Nothing bounded work in progress: above capacity every request took up to a minute | At most 8 searches and answers per API process; the excess gets 503 with `Retry-After` after at most 3 s |
+| With the vector store or the database stopped, requests hung or returned 500 | 503 at once; the vector store is not asked again for 5 s after a failed call |
+| Against a Qdrant server all vector queries of a process ran one after another | No lock against a server |
+| With Redis stopped, requests waited 4 to 8 s | No client retries, 0.5 s timeouts. One request per replica still waits about 4 s when Redis disappears, for name resolution |
+
+**Found by the backup drill**: after a restore, a session that had been revoked after the backup was taken could be valid again, because the restored version counter could land on its number. The restore now jumps to a value no session ever carried.
+
+**Found by an independent review of the branch** (a separate reviewer reading the diff): no critical finding.
+
+| Severity | Finding | What was done |
+|---|---|---|
+| High | An unauthenticated caller sending a request body one byte at a time could hold every place of the new limit on work in progress | The body is read first with a 10 s deadline (408), after the size check. Test, and checked on the running stack |
+| Medium | With several organizations, one could hold every place | An organization gets at most half of a process's places when there is more than one. Test |
+| Medium | If revoking sessions or keys failed during a restore, the stack started anyway | The restore stops with the stack down and says what to do |
+| Low | Callers could choose trace ids and have `baggage` forwarded to the model provider | The proxy removes `traceparent`, `tracestate`, `baggage` |
+| Low | The load-balancer example trusted all private addresses | Labelled as test-only; the guide says to list the balancer's address only |
+| Low | The Linux check's engine listened without TLS on the Docker network | Default TLS listener |
+| Low | CI: checkout token left in the workspace mounted into a third-party image; Pillow exception | Checkouts keep no token, the scanner is pinned by digest and mounted read-only; uploaded images reach only the decoders of accepted formats |
+| Low | Backup files readable by other users of the host | Written with owner-only permissions |
+| Low | Grafana comment claimed a forced password change | Corrected; the guide says to set `GRAFANA_PASSWORD` |
+| Low | The request metric's method label was caller-chosen | Fixed set |
+| Low | CSP allows inline scripts | Documented as a limit: Next.js emits inline scripts, a nonce-based policy is not built |
+| Note | A hung job renewed its lease forever | Past two hours its lease is left to expire. Test |
+| Note | Leases use each worker's clock; Redis has no password | Documented in `DEPLOYMENT.md`, *Limits*; the stores are on their own network |
+
+The reviewer checked and found clean: exposure of `/metrics` and the monitoring services, Redis key handling, bypasses of the limit by path variants, SQL in the new code, the session-version jump, the proxy's handling of `X-Forwarded-For`, CI permissions. It could not verify by reading alone: the slow-body scenario (then checked on the running stack), the encoded-path route to `/metrics` (now in the smoke test), what the Pillow advisory affects.
+
+**Found by the first CI run**: two lint errors under the upgraded lint rules, shell scripts committed without the executable bit, and a CI step whose failure was hidden by a pipe. Fixed.
+
+**Found by an automated review of the pull request** (Codex): a place in the limit on work in progress was released when the response body finished streaming, so a response whose headers could not be sent kept its place until a restart. Reproduced with a test that failed, then fixed: the place is held around the whole send and released however it ends.
+
+**Found by the Linux host check**: one run, made while another program on the machine was downloading from the model hub, ended with an indexing job failed for good. Every start asked the hub about model files it already had, and the library reports a failed fetch as an error type the job runner does not retry. Models are now loaded from the local cache without any network call when they are there (checked: all three models load in 1.7 s with the hub unreachable), and a fetch that fails is retried. The same run exposed two faults in the check itself (the stand-in model server had no restart policy; notes were kept in a folder the reboot clears), fixed.
+
+## Security findings of the earlier branches (merged in pull request 2)
 
 **The seven findings of the review** (commit `aa9c9e3`)
 
@@ -62,9 +110,7 @@ State on 2026-12-22. Branch `fix/security-review`, on top of the merged baseline
 | Low | Indexing errors showed exception text to the uploader | Only "bad file" messages are shown |
 | Low | `restore.sh` deleted live data before checking the backup; an older dump into a newer schema left extra tables | Checks first; restores into an empty database |
 
-Reported and left as documented limits: a same-named upload tells an editor that a file of that name exists in their workspace even if they cannot read it; a long answer stream or evaluation run keeps running after its user is deactivated; first-run takeover if the stack is exposed before anyone signs up (use `BOOTSTRAP_ADMIN_EMAIL`); a restore brings revoked keys back.
-
-Not covered by an automated test: the 30 s download deadline, withholding of SQL output, and blanking of agent tool output on document deletion (small changes, read but not exercised).
+Reported and left as documented limits: a same-named upload tells an editor that a file of that name exists in their workspace even if they cannot read it; a long answer stream or evaluation run keeps running after its user is deactivated; first-run takeover if the stack is exposed before anyone signs up (use `BOOTSTRAP_ADMIN_EMAIL`). (A restore bringing revoked keys back was on this list; it is fixed on this branch.)
 
 ## Benchmarks
 
@@ -99,9 +145,7 @@ What this says: on this dataset hybrid search is as good as dense alone, and nei
 
 **Latency at 5,183 documents** (after the fixes): paged document list 0.16 s (the full list is 0.6 s and 3 MB, which is what the page used to load), name search 12 ms, dashboard 0.1 to 0.2 s, hybrid search 0.4 to 0.5 s, default reranked search 1.1 to 1.4 s. A search makes 4 database round trips instead of about 13.
 
-**Indexing throughput**: 1.9 documents per second for SciFact with four workers while other jobs were using the CPU, so the real figure is higher. Single-threaded on PostgreSQL a small document takes about 0.53 s (0.63 s before progress commits were throttled).
-
-Concurrent-query throughput was not measured.
+Throughput under concurrent load, indexing throughput by number of workers and behaviour under injected failures are in `DEPLOYMENT.md`, section *Capacity*. The single-request latencies above were measured before the model thread count was fixed on this branch; a default reranked search is now about 0.5 s instead of 1.1 to 1.4 s.
 
 ## Known limitations
 
@@ -109,30 +153,37 @@ Concurrent-query throughput was not measured.
 
 - Docling parsing. PDF tables are extracted as text lines, not cells (DOCX, PPTX, XLSX, CSV, HTML and Markdown tables are structured).
 - Ragas. The metric families are implemented directly.
-- OpenTelemetry export. Spans are stored per request and shown in the UI.
-- Celery, Redis, object storage. Indexing runs in a thread pool inside the API process; files are on local disk. Rate limits and concurrency slots are per process, so one API replica only.
-- SSO, third-party connectors, an SDK, workspace-level membership (every member of an organization sees every workspace; document permissions do the fine-grained control).
 - SPLADE. Sparse retrieval is BM25.
+- SSO, third-party connectors, an SDK, workspace-level membership (every member of an organization sees every workspace; document permissions do the fine-grained control).
+- Object storage. Files are on a Docker volume shared by the API and the workers, which ties them to one host.
+- A nonce-based Content-Security-Policy, alert delivery to a person, continuous database archiving, an off-host copy of backups.
 
 **Built, with known limits**
 
+- Capacity is set by CPU: about 3 default (reranked) searches per second on the test laptop, about 40 per second without reranking. More API replicas help only while cores are free.
+- Model calls run one at a time inside a process.
+- Evaluation runs execute in the API replica that started them; a replica that restarts fails its unfinished runs.
 - Quotas are soft under concurrency: simultaneous requests at the limit can exceed it by a few.
 - Indexing workers are shared by all organizations: one organization uploading many large files delays the others.
+- With several organizations, two of them together can still hold every place for searches and answers of a replica.
 - The document list checks permissions in Python, so it reads every row of the workspace; fine at 5,000 documents, needs moving into SQL well before 100,000.
 - Analytics aggregates in Python and will need SQL roll-ups past roughly 100,000 traces.
+- Finished jobs are kept as history and never pruned.
 - GraphRAG works and is permission-tested, but is not benchmarked. Extraction is capped at 80 chunks per document.
 - Citation verification is lexical: it catches wrong numbers and unrelated citations, not subtle paraphrase errors.
 - Chunk text and table files are not encrypted at rest even when file encryption is on. Use disk encryption.
-- Answers stay in conversation history until the conversation is deleted or the retention period passes.
+- Pillow 13.0.0 has an open advisory (CVE-2026-137940) with no fixed release.
 
 **Not verified**
 
-- TLS certificate issuance, a Linux host, more than one machine, sustained load, a load balancer in front of the proxy.
-- Per-address limits with distinct real addresses (Docker Desktop shows every client as its gateway).
+- A certificate from a public authority for a real host name.
+- A long-lived server of your own (the Linux checks ran on GitHub's short-lived Ubuntu machines and on a clean engine on this laptop), and more than one host.
+- Load for longer than about 40 seconds per step, or from real users.
+- A restore of a large data set (the drill restores 1 MB in 27 s).
 - Vision captions beyond one image.
 
 ## Deployment readiness
 
-Ready for a controlled pilot on one machine with a known group of users: the compose stack runs PostgreSQL, a Qdrant server and a proxy, starts from documented steps, survives restarts, and can be backed up and restored. Before wider use: put it on a Linux host with a real host name so TLS can be checked, set `BOOTSTRAP_ADMIN_EMAIL` for the first start, load-test with the expected number of concurrent users, and decide whether the per-process limits (one API replica) are acceptable.
+Ready for a controlled production pilot on one Docker host: the stack starts from documented steps, scales its API and workers on that host, sheds overload instead of collapsing, survives the loss of a replica, a worker, Redis, the vector store or the database with the behaviour listed in `DEPLOYMENT.md`, and is monitored, backed up and restorable with scripts that are themselves tested. Before going beyond a pilot: run it on the real host with its real name so the certificate path is exercised, add an alert receiver and an off-host backup copy, and load-test for hours with the expected mix of questions on that hardware.
 
-Setup, configuration, backup and monitoring: `DEPLOYMENT.md`. Design and security model: `ARCHITECTURE.md`.
+Setup, configuration, scaling, backup, monitoring and measured capacity: `DEPLOYMENT.md`. Design and security model: `ARCHITECTURE.md`. Alerts: `docs/runbooks.md`.

@@ -21,22 +21,36 @@ def _threads() -> dict:
     return {"threads": settings.model_threads} if settings.model_threads > 0 else {}
 
 
+def _load(cls, name: str):
+    """A local model, from the cache without touching the network when it is there: starting must not depend on the
+    model hub answering. Found when a job failed for good during a hub hiccup: every start asked the hub about files it
+    already had, and fastembed reports a failed fetch as ValueError, which the job runner takes for a broken file and
+    does not retry. A fetch that fails is therefore raised as RuntimeError."""
+    try:
+        return cls(name, local_files_only=True, **_threads())
+    except Exception:
+        try:
+            return cls(name, **_threads())  # first use: download into the cache
+        except ValueError as e:
+            raise RuntimeError(f"could not fetch the model {name}: {e}") from e
+
+
 @lru_cache
 def _dense():
     from fastembed import TextEmbedding
-    return TextEmbedding(settings.embed_model, **_threads())
+    return _load(TextEmbedding, settings.embed_model)
 
 
 @lru_cache
 def _sparse():
     from fastembed import SparseTextEmbedding
-    return SparseTextEmbedding(settings.sparse_model, **_threads())
+    return _load(SparseTextEmbedding, settings.sparse_model)
 
 
 @lru_cache
 def _reranker():
     from fastembed.rerank.cross_encoder import TextCrossEncoder
-    return TextCrossEncoder(settings.rerank_model, **_threads())
+    return _load(TextCrossEncoder, settings.rerank_model)
 
 
 def _headers():
