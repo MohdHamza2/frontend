@@ -1,4 +1,5 @@
 """FastAPI entrypoint:  uvicorn app.main:app --port 8000   (run from backend/)"""
+import asyncio
 import logging
 import threading
 import time
@@ -8,7 +9,9 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from qdrant_client.http.exceptions import ResponseHandlingException
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
 from . import evals, ingest, providers, security, telemetry, vectorstore
 from .api import create_org, r as api_router
@@ -54,6 +57,55 @@ app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in settings.co
                    allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 
+BODY_SECONDS = 10  # for at most 2 MB
+METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+BUSY_ROUTES = {"/api/v1/search/explore", "/api/v1/chat/ask", "/api/v1/compare"}
+_busy = 0  # touched only on the event loop
+
+
+@app.middleware("http")
+async def admission(request: Request, call_next):
+    """Bounds the searches and answers in flight. Without it, load above capacity queued in the thread pool until every
+    request took a minute and other routes starved; now the excess is told to come back (503, Retry-After) within seconds.
+    Runs before authentication, so a waiting request holds no thread and no database connection.
+    Registered before body_limit, which therefore runs first: an oversized body is refused before it is read here."""
+    global _busy
+    if request.method != "POST" or request.url.path not in BUSY_ROUTES:
+        return await call_next(request)
+    try:  # the body first: a caller sending one byte every few seconds would otherwise hold a place without ever being authenticated
+        await asyncio.wait_for(request.body(), BODY_SECONDS)
+    except asyncio.TimeoutError:
+        return JSONResponse({"detail": "The request body did not arrive in time"}, 408)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + settings.busy_wait_seconds
+    while _busy >= settings.max_busy_requests:
+        if loop.time() >= deadline:
+            telemetry.BUSY.inc()
+            return JSONResponse({"detail": "The service is busy. Try again in a few seconds."}, 503, headers={"Retry-After": "2"})
+        await asyncio.sleep(0.05)
+    _busy += 1
+
+    def done():
+        global _busy
+        _busy -= 1
+
+    try:
+        response = await call_next(request)
+    except BaseException:
+        done()
+        raise
+
+    async def body(chunks):  # an answer is streamed after the handler returns: the place is held until the stream ends
+        try:
+            async for chunk in chunks:
+                yield chunk
+        finally:
+            done()
+
+    response.body_iterator = body(response.body_iterator)
+    return response
+
+
 @app.middleware("http")
 async def body_limit(request: Request, call_next):
     """FastAPI reads the whole body before authentication runs, so its size is refused here, from the header.
@@ -73,7 +125,8 @@ async def access_log(request: Request, call_next):
 
     def measured(status: int):
         route = getattr(request.scope.get("route"), "path", "unmatched")  # the template, not the URL: a bounded label
-        telemetry.HTTP.labels(request.method, route, str(status)).observe(time.perf_counter() - t)
+        method = request.method if request.method in METHODS else "OTHER"  # the caller chooses it: keep the label set fixed
+        telemetry.HTTP.labels(method, route, str(status)).observe(time.perf_counter() - t)
 
     try:
         response = await call_next(request)
@@ -86,6 +139,18 @@ async def access_log(request: Request, call_next):
         log.info("request", extra={"extra": {"rid": rid, "method": request.method, "path": request.url.path, "status": response.status_code,
                                              "ms": round((time.perf_counter() - t) * 1000)}})
     return response
+
+
+@app.exception_handler(OperationalError)
+@app.exception_handler(PoolTimeout)
+@app.exception_handler(ResponseHandlingException)
+@app.exception_handler(vectorstore.Unavailable)
+def dependency_down(request: Request, exc: Exception):
+    """The database or the vector store is not answering: that is 503 with a hint to retry, not an internal error."""
+    if isinstance(exc, ResponseHandlingException):
+        vectorstore.mark_down()
+    log.error("dependency unavailable: %s", type(exc).__name__, extra={"extra": {"path": request.url.path, "error": str(exc)[:300]}})
+    return JSONResponse({"detail": "Part of the service is not answering. Try again in a few seconds."}, 503, headers={"Retry-After": "5"})
 
 
 app.include_router(api_router, prefix="/api/v1")
@@ -115,8 +180,10 @@ def dependencies() -> dict:
         with vectorstore._lock:
             vectorstore.client().get_collection(vectorstore.COLLECTION)
         out["vector_store"] = True
-    except Exception:
+    except vectorstore.Unavailable:
         pass
+    except Exception:
+        vectorstore.mark_down()
     if settings.redis_url:  # reported, not required: without it rate limits fall back to per-process counters
         try:
             out["redis"] = bool(security.shared() and security.shared().ping())

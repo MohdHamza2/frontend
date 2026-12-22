@@ -89,7 +89,12 @@ def shared():
         return None
     if _redis["client"] is None:
         import redis
-        _redis["client"] = redis.Redis.from_url(settings.redis_url, socket_timeout=1, socket_connect_timeout=1, decode_responses=True)
+        from redis.backoff import NoBackoff
+        from redis.retry import Retry
+        # no retries and short timeouts: the library default retried three times with backoff, and with Redis stopped every
+        # request in flight waited 4 to 8 seconds before the fallback took over (measured)
+        _redis["client"] = redis.Redis.from_url(settings.redis_url, socket_timeout=0.5, socket_connect_timeout=0.5, retry=Retry(NoBackoff(), 0),
+                                                decode_responses=True)
     return _redis["client"]
 
 
@@ -130,14 +135,16 @@ _held: dict[str, list[float]] = defaultdict(list)
 _held_lock = threading.Lock()
 
 
-def hold(key: str, limit: int, ttl: int = 600):
+def hold(key: str, limit: int, ttl: int = 600, local: bool = False, who: str = "this account"):
     """Reserve one of `limit` slots for a long-running request and return the function that frees it, so one caller cannot
-    occupy every worker thread. A slot that is never freed (a stream nobody read) expires after `ttl` seconds."""
-    if (r := shared()) is not None:
+    occupy every worker thread. A slot that is never freed (a stream nobody read) expires after `ttl` seconds.
+    `local` counts in this process only, for limits that are a share of this process's own capacity."""
+    busy = HTTPException(429, f"Too many requests in progress for {who}, wait for one to finish")
+    if not local and (r := shared()) is not None:
         try:
             token = secrets.token_hex(8)
             if not r.eval(_HOLD, 1, f"hold:{key}", limit, ttl, token):
-                raise HTTPException(429, "Too many requests in progress for this account, wait for one to finish")
+                raise busy
 
             def release_shared():
                 try:
@@ -154,7 +161,7 @@ def hold(key: str, limit: int, ttl: int = 600):
     with _held_lock:
         live = _held[key] = [s for s in _held[key] if s > t - ttl]
         if len(live) >= limit:
-            raise HTTPException(429, "Too many requests in progress for this account, wait for one to finish")
+            raise busy
         live.append(t)
 
     def release():

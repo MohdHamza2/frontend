@@ -3,7 +3,9 @@
 Every query is filtered by org + workspace + ACL principals inside Qdrant, so permission checks happen
 at retrieval time, not after it.
 """
+import contextlib
 import threading
+import time
 from functools import lru_cache
 
 from qdrant_client import QdrantClient, models as qm
@@ -12,13 +14,29 @@ from . import providers
 from .config import settings
 
 COLLECTION = "chunks"
-_lock = threading.Lock()  # embedded (local) Qdrant is not thread-safe; harmless against a server
+# embedded (local) Qdrant is not thread-safe. A server is, and there the lock would run every search in the process one
+# after another and let one hanging call block them all, so it is a no-op.
+_lock = contextlib.nullcontext() if settings.qdrant_url else threading.Lock()
+_down_until = 0.0
+
+
+class Unavailable(RuntimeError):
+    """The vector store did not answer a moment ago."""
+
+
+def mark_down(seconds: float = 5):
+    """A call to a vector store that is gone takes seconds to fail (name lookup, connect). After one failure the next calls
+    fail at once for a few seconds instead of each occupying a request thread for that long."""
+    global _down_until
+    _down_until = time.monotonic() + seconds
 
 
 _init_lock = threading.Lock()
 
 
 def client() -> QdrantClient:
+    if time.monotonic() < _down_until:
+        raise Unavailable("The vector store is not answering")
     # lru_cache alone lets two first callers (startup warm-up and a request) both create the collection: a 409 from a server
     with _init_lock:
         return _client()

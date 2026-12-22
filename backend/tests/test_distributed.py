@@ -252,3 +252,140 @@ def test_job_carries_the_trace_of_the_request_that_queued_it(monkeypatch):
     spans = {s.name: s for s in exporter.get_finished_spans()}
     assert spans["search"].parent.span_id == request.get_span_context().span_id and dict(spans["search"].attributes) == {"top_k": 5}
     assert spans["job.ingest"].context.trace_id == request_trace
+
+
+def test_load_above_the_limit_is_refused_quickly_and_other_routes_stay_fast(admin, monkeypatch):
+    """Under load beyond capacity the API used to queue every search until each took a minute and sign-in starved."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app import main, rag, telemetry
+    from app.config import settings
+    real = rag.retrieve
+
+    def slow(*a, **k):
+        time.sleep(1.2)
+        return real(*a, **k)
+
+    monkeypatch.setattr(rag, "retrieve", slow)
+    monkeypatch.setattr(settings, "max_busy_requests", 2)
+    monkeypatch.setattr(settings, "busy_wait_seconds", 0.3)
+    before = telemetry.BUSY._value.get()
+
+    def search(_):
+        t = time.perf_counter()
+        r = admin.post("/search/explore", json={"query": "warranty period", "config": {"rerank": False}})
+        return r.status_code, time.perf_counter() - t, r.headers.get("retry-after")
+
+    with ThreadPoolExecutor(6) as pool:
+        futures = [pool.submit(search, i) for i in range(6)]
+        time.sleep(0.4)
+        t = time.perf_counter()
+        assert admin.get("/workspaces").status_code == 200  # not a limited route
+        assert time.perf_counter() - t < 1
+        results = [f.result() for f in futures]
+    codes = sorted(c for c, _, _ in results)
+    assert codes == [200, 200, 503, 503, 503, 503], codes
+    assert all(took < 1 and retry == "2" for c, took, retry in results if c == 503), results  # refused fast, with a hint
+    assert telemetry.BUSY._value.get() - before == 4
+    assert main._busy == 0  # every place was given back
+    monkeypatch.setattr(rag, "retrieve", real)
+    assert admin.post("/search/explore", json={"query": "warranty period", "config": {"rerank": False}}).status_code == 200
+
+
+def test_a_dependency_that_is_down_gives_503_and_the_vector_store_is_not_asked_again_at_once(admin, monkeypatch):
+    """Measured under load: with the vector store stopped every search hung for seconds and failed as a 500."""
+    import httpx
+    from qdrant_client.http.exceptions import ResponseHandlingException
+    from sqlalchemy.exc import OperationalError
+
+    from app import rag, vectorstore
+    calls = []
+
+    def vector_store_gone(*a, **k):
+        calls.append(1)
+        vectorstore.client()  # what a real search does first
+        raise ResponseHandlingException(httpx.ConnectError("name resolution failed"))
+
+    monkeypatch.setattr(rag, "retrieve", vector_store_gone)
+    q = {"query": "warranty period", "config": {"rerank": False}}
+    r = admin.post("/search/explore", json=q)
+    assert (r.status_code, r.headers["retry-after"]) == (503, "5") and "not answering" in r.json()["detail"]
+    with pytest.raises(vectorstore.Unavailable):  # the breaker is open: no second slow failure
+        vectorstore.client()
+    assert admin.post("/search/explore", json=q).status_code == 503
+    vectorstore._down_until = 0.0  # not monkeypatch: its undo would put the open breaker back for the next test
+    vectorstore.client()
+
+    def database_gone(*a, **k):
+        raise OperationalError("SELECT 1", {}, Exception("connection refused"))
+
+    monkeypatch.setattr(rag, "retrieve", database_gone)
+    r = admin.post("/search/explore", json=q)
+    assert r.status_code == 503 and "connection refused" not in r.text  # no internals in the answer
+
+
+# ---- findings of the review of this branch ----
+
+def test_a_body_that_does_not_arrive_gets_408_and_takes_no_place(monkeypatch):
+    """Eight unauthenticated connections sending one byte every few seconds could otherwise hold every place."""
+    import asyncio
+
+    from app import main
+    monkeypatch.setattr(main, "BODY_SECONDS", 0.2)
+
+    class Slow:
+        method = "POST"
+
+        class url:
+            path = "/api/v1/chat/ask"
+
+        async def body(self):
+            await asyncio.sleep(30)
+
+    async def handler(_):
+        raise AssertionError("the request reached the application")
+
+    r = asyncio.run(main.admission(Slow(), handler))
+    assert r.status_code == 408 and main._busy == 0
+
+
+def test_with_several_organizations_one_cannot_take_every_place(admin, monkeypatch):
+    from app import api
+    org = admin.get("/admin/org").json()["id"]
+    q = {"query": "warranty period", "config": {"rerank": False}}
+    monkeypatch.setattr(settings, "max_busy_requests", 2)  # the share of one organization is then one place
+    monkeypatch.setattr(api, "_orgs", {"n": 2, "at": time.monotonic()})
+    release = security.hold(f"busy:{org}", 1, local=True)  # a search of this organization is in progress
+    try:
+        r = admin.post("/search/explore", json=q)
+        assert r.status_code == 429 and "your organization" in r.json()["detail"]
+        r = admin.post("/chat/ask", json={"query": "What is the warranty period?"})
+        assert r.status_code == 429
+        assert admin.post("/chat/ask", json={"query": "What is the warranty period?"}).status_code == 429  # the user's own slot was given back
+    finally:
+        release()
+    assert admin.post("/search/explore", json=q).status_code == 200
+    monkeypatch.setattr(api, "_orgs", {"n": 1, "at": time.monotonic()})  # alone, it may use everything
+    held = [security.hold(f"busy:{org}", 1, local=True)]
+    try:
+        assert admin.post("/search/explore", json=q).status_code == 200
+    finally:
+        held[0]()
+
+
+def test_a_hung_job_stops_renewing_its_lease(admin, idle_workers, monkeypatch):
+    fresh, hung = make_jobs(admin, 2, status="running", locked_by=ingest.WORKER, locked_until=now() + timedelta(seconds=5))
+    monkeypatch.setattr(ingest, "_mine", {fresh: time.monotonic(), hung: time.monotonic() - settings.job_max_seconds - 1})
+    ingest._renew()
+    with SessionLocal() as db:
+        left = lambda j: (db.get(Job, j).locked_until.replace(tzinfo=None) - now().replace(tzinfo=None)).total_seconds()  # noqa: E731
+        assert left(fresh) > settings.job_lease_seconds - 10  # renewed
+        assert left(hung) < 6  # left to run out: another worker takes the job
+
+
+def test_the_method_label_of_request_metrics_is_a_fixed_set(client):
+    from app import telemetry
+    client.request("PROPFIND", "/health")
+    text = telemetry.generate_latest().decode()
+    assert 'method="OTHER"' in text and "PROPFIND" not in text

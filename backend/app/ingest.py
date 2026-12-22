@@ -31,7 +31,7 @@ from .security import looks_like_injection
 
 log = logging.getLogger("ingest")
 WORKER = f"{socket.gethostname()}-{os.getpid()}"  # a restarted container keeps this name, which is how it finds what it left behind
-_wake, _mine, _start_lock, _started = threading.Event(), set(), threading.Lock(), []
+_wake, _mine, _start_lock, _started = threading.Event(), {}, threading.Lock(), []  # _mine: job id -> when this process took it
 
 
 class Superseded(Exception):
@@ -312,26 +312,32 @@ def _work():
             _wake.wait(1 + random.random())  # polled: a job queued by another process is seen within two seconds
             _wake.clear()
             continue
-        _mine.add(jid)
+        _mine[jid] = time.monotonic()
         try:
             run_job(jid)
         except Exception:
             log.exception("job %s crashed outside its own error handling", jid)
         finally:
-            _mine.discard(jid)
+            _mine.pop(jid, None)
 
 
 def _heartbeat():
     while True:
         time.sleep(settings.job_lease_seconds / 4)
-        try:
-            if _mine:
-                with SessionLocal() as db:
-                    db.execute(update(Job).where(Job.id.in_(list(_mine)), Job.locked_by == WORKER).values(
-                        locked_until=now() + timedelta(seconds=settings.job_lease_seconds)))
-                    db.commit()
-        except Exception:
-            log.exception("could not renew job leases")
+        _renew()
+
+
+def _renew():
+    try:
+        # a job past job_max_seconds is hung (a parser or a model call that never returns): let its lease run out
+        alive = [j for j, t in list(_mine.items()) if time.monotonic() - t < settings.job_max_seconds]
+        if alive:
+            with SessionLocal() as db:
+                db.execute(update(Job).where(Job.id.in_(alive), Job.locked_by == WORKER).values(
+                    locked_until=now() + timedelta(seconds=settings.job_lease_seconds)))
+                db.commit()
+    except Exception:
+        log.exception("could not renew job leases")
 
 
 def start_workers():

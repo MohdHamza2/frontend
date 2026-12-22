@@ -17,22 +17,26 @@ from .config import settings
 _lock = threading.Lock()  # fastembed sessions are not re-entrant under concurrent ingest + query
 
 
+def _threads() -> dict:
+    return {"threads": settings.model_threads} if settings.model_threads > 0 else {}
+
+
 @lru_cache
 def _dense():
     from fastembed import TextEmbedding
-    return TextEmbedding(settings.embed_model)
+    return TextEmbedding(settings.embed_model, **_threads())
 
 
 @lru_cache
 def _sparse():
     from fastembed import SparseTextEmbedding
-    return SparseTextEmbedding(settings.sparse_model)
+    return SparseTextEmbedding(settings.sparse_model, **_threads())
 
 
 @lru_cache
 def _reranker():
     from fastembed.rerank.cross_encoder import TextCrossEncoder
-    return TextCrossEncoder(settings.rerank_model)
+    return TextCrossEncoder(settings.rerank_model, **_threads())
 
 
 def _headers():

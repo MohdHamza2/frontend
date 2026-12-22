@@ -44,8 +44,18 @@ class Settings(BaseSettings):
     trusted_proxy_hops: int = 0
     rate_limit_per_min: int = 300
     ingest_workers: int = 2
+    # Threads each local model uses for one call. The library default (one per core) was measured at 5x the CPU for no gain:
+    # reranking 30 passages took 523 ms and 10 s of CPU, against 493 ms and 2 s of CPU with 4. 0 = library default.
+    model_threads: int = 4
+    db_pool_size: int = 10  # with db_max_overflow: connections one process may hold; at least the request threads (40)
+    db_max_overflow: int = 30
+    # Searches and answers in flight per API process. Model calls run one at a time in a process, so more only queue;
+    # past this, a request waits up to busy_wait_seconds and is then refused with 503 instead of queueing without limit.
+    max_busy_requests: int = 8
+    busy_wait_seconds: float = 3
     # False when a separate `python -m app.worker` process runs the jobs (the compose stack); True runs them inside the API process.
     workers_inline: bool = True
+    job_max_seconds: int = 7200  # a job running longer than this is hung: its lease is no longer renewed and another worker takes it
     job_lease_seconds: int = 120  # a job whose worker has not renewed its lease for this long is taken over by another worker
     worker_metrics_port: int = 9100
     redis_url: str = ""  # shared rate limits and concurrency slots for more than one API replica; empty = kept in this process
