@@ -101,6 +101,41 @@ The sign-in page then shows a single sign-on button next to the password form. C
 
 `deploy/test/sso_check.py` runs the whole flow against Keycloak in Docker.
 
+## Identity: providers per organization, SAML, groups and SCIM
+
+Set `PUBLIC_URL`; everything here is then done by an organization's admin on the **Identity** page, without a restart. The environment's provider above keeps working beside it.
+
+**A sign-on provider.** Add it with its kind, and register at the provider the addresses the list then shows.
+
+| | OpenID Connect | SAML 2.0 |
+|---|---|---|
+| You enter | Issuer, client ID, client secret (optional with PKCE) | The provider's entity ID, its sign-in address (HTTP-Redirect), its signing certificate (PEM) |
+| You register there | Redirect URI `https://<host>/api/v1/auth/sso/callback` | Reply (ACS) URL and entity ID as shown; or import the metadata address |
+| Provider must | Publish a discovery document whose issuer is the one you entered | Sign the assertion or the response with RSA or ECDSA and SHA-256 or stronger; send the address as NameID (or name the attribute) |
+
+- **Entra ID**: issuer `https://login.microsoftonline.com/<tenant id>/v2.0` (the shared `/common` issuer is refused: its discovery document names a placeholder). Entra sends the address as `preferred_username` and no `email_verified` claim, so set the email claim to `preferred_username` and switch off "Require a verified email address". For groups add the groups claim to the app registration and set the groups claim to `groups`; Entra sends group object IDs, so map those IDs (or configure it to send names). A person in more than about 200 groups gets no groups claim; their groups and role are then left as they are. Use SCIM for such tenants.
+- **Google**: issuer `https://accounts.google.com`. Google has no groups claim; use SCIM or set roles by hand.
+- **Okta**: issuer `https://<org>.okta.com` (or a custom authorization server's issuer). Add a groups claim named `groups` to the ID token.
+- **Who gets in** works as for the environment's provider: the email domains you list may sign in, and new accounts are created only for them.
+- **Finding the provider.** A person types their address on the sign-in page and chooses "Use my company login"; the page offers the providers of the organization their account is in. Someone who has no account yet starts from the provider's start link shown in the list (`…/api/v1/auth/sso/login?provider=<id>`), or from the provider's own app launcher.
+- **Trust.** Whoever runs a provider can sign in as any person of the organization whose address it states, and with a group mapping can make them an admin.
+- **Where the provider may be.** A provider added on the Identity page is fetched like any foreign address: HTTPS, a public address, at most 1 MB and 30 seconds. A provider on the private network or on `localhost` is configured by the operator through the environment (`OIDC_ISSUER`); `SSO_LOCAL_PROVIDERS=1` lifts the rule for development.
+- **One organization per browser.** A sign-in that would replace the session of another organization is refused; the person signs out first.
+
+**Groups.** Under "What groups give", list a group with a role and optionally a department. Saving the list applies it at once to everyone who has groups, also to people who only use an API key; taking the last row away takes back what the rows gave. With a groups claim configured, a sign-in without that claim means the person is in no group (Entra ID leaves the claim out then), unless the provider marks that there were too many to list. From then on the directory decides: a person gets the highest role of their groups and viewer when none is listed. Use one source of groups per organization, the provider's claim or SCIM; the last one to report wins. A document can be restricted to a group ("One group" when uploading or under its permissions); the name is matched without regard to case.
+
+**SCIM 2.0.** Create a token on the Identity page and give the directory the tenant URL `https://<host>/api/v1/scim/v2` and the token as a bearer token (Entra ID: "Secret token"; Okta: "HTTP Header" authentication). The token is shown once; creating a new one ends the old.
+
+- The directory must send the person's email address as `userName` (the default in Entra ID and Okta) and say whether they are `active`.
+- Removing or deactivating a person in the directory ends their sessions and API keys here at once, as does an admin switching the account off. Their documents and audit trail stay. A person the directory sends again later gets the same account as a viewer without department and without password.
+- The directory can rename accounts it created and accounts that have signed in through a provider. An account with a password of its own that has not yet signed in through a provider keeps its address.
+- Limits: 50,000 accounts and 2,000 groups per organization, 100 operations per PATCH, 1,000 members per request, 200 results per page. Group names are unique without regard to case.
+- Accounts created by SCIM have no password; people sign in through the provider.
+- Supported: Users and Groups; create, read, replace, PATCH, delete, `/Users/.search` and `/Groups/.search`; filters of the form `attribute eq "value"`; paging; `attributes` and `excludedAttributes`. Not supported: bulk, sorting, ETags, password sync, other filter operators.
+- An organization's last active admin cannot be deactivated or demoted by the directory.
+
+Checks: `deploy/test/identity_check.py` (SAML and an organization's own OpenID Connect provider against Keycloak in Docker), `deploy/test/oidc_discovery_check.py` (the published metadata of Google and of an Entra ID tenant, read with the app's rules; pass an Okta organization's issuer to include it), and the SCIM protocol checks of `scim2-tester` in `tests/test_identity.py`.
+
 ## PDF tables without ruling lines
 
 The default table reader only finds tables drawn with lines. For reports whose tables are aligned with whitespace, install Docling next to the application (`pip install -r backend/requirements-docling.txt`, about 1.6 GB with CPU-only PyTorch) and set `PDF_TABLES=docling`. Expect seconds per page instead of milliseconds on CPU, so re-index only the documents that need it. In Docker, build the backend image with Docling in it and switch it on in the environment file:
@@ -296,6 +331,9 @@ Each line names the script that checks it; all were run on Docker Desktop for Wi
 | Backup, pruning, damaged backup refused, restore, sessions and keys revoked | `deploy/test/backup_drill.sh` |
 | Load, overload and failures under load | `backend/benchmarks/loadtest.py` (figures above) |
 | Single sign-on against Keycloak 26: sign-in, repeat sign-in, unverified email refused | `deploy/test/sso_check.py` |
+| SAML 2.0 and an organization's own OpenID Connect provider against Keycloak 26: group roles, a copied answer and an altered answer refused | `deploy/test/identity_check.py` |
+| Discovery documents and signing keys of Google and of a Microsoft Entra ID tenant accepted by the app's rules | `deploy/test/oidc_discovery_check.py` |
+| SCIM 2.0 protocol behaviour (third-party `scim2-tester`: no errors, no deviations) | `tests/test_identity.py` |
 | Connector sign-in (authorization code, PKCE, refresh token) against Keycloak 26 | `deploy/test/connector_oauth_check.py` |
 | The cloud connectors' addresses and request shapes, against the real services without an account | `deploy/test/connector_probe.py` |
 | Alerting | A stopped vector store raised `DependencyDown` in Alertmanager after 159 s and cleared after restart |

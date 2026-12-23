@@ -124,7 +124,7 @@ def register(body: RegisterIn, request: Request, response: Response, db: Session
     rate_limit(f"reg:{_ip(request)}", 10)
     if not _registration_open(db):
         raise HTTPException(403, "Sign-up is closed on this server. Ask an administrator for an account.")
-    if not EMAIL.match(body.email):
+    if len(body.email) > 254 or not EMAIL.match(body.email):
         raise HTTPException(422, "Enter a valid email address")
     _check_password(body.password)
     if db.query(User).filter_by(email=body.email.lower()).first():
@@ -256,7 +256,7 @@ def delete_workspace(ws_id: int, request: Request, ctx: Ctx = Depends(require("a
 
 
 # ------------------------------------------------------------------ documents
-def _acl(ctx: Ctx, visibility: str, department: str, owner: int | None = None) -> list[str]:
+def _acl(ctx: Ctx, visibility: str, department: str, owner: int | None = None, group: str = "") -> list[str]:
     me_ = f"user:{owner or ctx.user.id}"  # the uploader keeps access even when an admin changes the visibility
     if visibility == "private":
         return [me_]
@@ -265,9 +265,14 @@ def _acl(ctx: Ctx, visibility: str, department: str, owner: int | None = None) -
         if not dept:  # "dept:" would match every user who has no department
             raise HTTPException(422, "Choose a department for department-only documents")
         return [f"dept:{dept}", me_]
+    if visibility == "group":  # a group from the sign-on provider or from SCIM; the name may also arrive in the department field (one input in the UI)
+        name = (group or department or "").strip().lower()
+        if not name or len(name) > 200:
+            raise HTTPException(422, "Name the group for group-only documents")
+        return [f"group:{name}", me_]
     if visibility == "org":
         return ["org"]
-    raise HTTPException(422, "visibility must be org, department or private")
+    raise HTTPException(422, "visibility must be org, department, group or private")
 
 
 def _create_document(db: Session, ctx: Ctx, ws: Workspace, filename: str, data: bytes, acl: list[str], chunking: dict, request: Request) -> dict:
@@ -307,7 +312,7 @@ def _create_document(db: Session, ctx: Ctx, ws: Workspace, filename: str, data: 
 
 
 @r.post("/documents/upload-doc")
-async def upload(request: Request, file: UploadFile = File(...), workspace_id: int | None = Form(None), visibility: str = Form("org"), department: str = Form(""),
+async def upload(request: Request, file: UploadFile = File(...), workspace_id: int | None = Form(None), visibility: str = Form("org"), department: str = Form(""), group: str = Form(""),
                  chunk_strategy: str | None = Form(None), chunk_size: int | None = Form(None), chunk_overlap: int | None = Form(None),
                  ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     limit = settings.max_upload_mb * 1024 * 1024
@@ -315,7 +320,7 @@ async def upload(request: Request, file: UploadFile = File(...), workspace_id: i
     if len(data) > limit:
         raise HTTPException(413, f"File is larger than {settings.max_upload_mb} MB")
     chunking = _clean_settings({k: v for k, v in {"chunk_strategy": chunk_strategy, "chunk_size": chunk_size, "chunk_overlap": chunk_overlap}.items() if v is not None})
-    return _create_document(db, ctx, get_ws(db, ctx, workspace_id), file.filename or "upload", data, _acl(ctx, visibility, department), chunking, request)
+    return _create_document(db, ctx, get_ws(db, ctx, workspace_id), file.filename or "upload", data, _acl(ctx, visibility, department, group=group), chunking, request)
 
 
 class UrlIn(BaseModel):
@@ -323,6 +328,7 @@ class UrlIn(BaseModel):
     workspace_id: int | None = None
     visibility: str = "org"
     department: str = ""
+    group: str = ""
 
 
 # NAT64, 6to4 and Teredo addresses are "global" but carry an IPv4 address the gateway forwards to, private ones included
@@ -346,8 +352,8 @@ def _public_addr(url: str) -> str:
     return sorted(addrs, key=lambda a: ":" in a)[0]  # prefer IPv4
 
 
-def fetch_public(url: str, limit: int) -> tuple[bytes, str, str]:
-    """GET a public URL -> (body, content-type, final URL). The connection goes to the address that passed the guard;
+def fetch_public(url: str, limit: int, form: dict | None = None) -> tuple[bytes, str, str]:
+    """GET a public URL (or POST a form to it) -> (body, content-type, final URL). The connection goes to the address that passed the guard;
     the hostname is only sent as Host header and TLS server name. Redirects are followed by hand so each hop is checked."""
     deadline = time.monotonic() + 30  # the timeout below is per read: a server dripping bytes would otherwise hold a worker for hours
     try:
@@ -355,8 +361,9 @@ def fetch_public(url: str, limit: int) -> tuple[bytes, str, str]:
             for _ in range(4):
                 u = httpx.URL(url)
                 pinned = u.copy_with(host=_public_addr(url))
-                with http.stream("GET", pinned, extensions={"sni_hostname": u.host}, headers={"Host": u.netloc.decode(), "User-Agent": "rag-platform-importer"}) as resp:
-                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                with http.stream("GET" if form is None else "POST", pinned, data=form, extensions={"sni_hostname": u.host},
+                                 headers={"Host": u.netloc.decode(), "User-Agent": "rag-platform-importer"}) as resp:
+                    if form is None and resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):  # a form is not sent on to wherever a redirect says
                         url = str(u.join(resp.headers["location"]))
                         continue
                     if resp.status_code != 200:
@@ -376,7 +383,7 @@ def fetch_public(url: str, limit: int) -> tuple[bytes, str, str]:
 
 @r.post("/documents/import-url")
 def import_url(body: UrlIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
-    ws, acl = get_ws(db, ctx, body.workspace_id), _acl(ctx, body.visibility, body.department)  # validate before any network call
+    ws, acl = get_ws(db, ctx, body.workspace_id), _acl(ctx, body.visibility, body.department, group=body.group)  # validate before any network call
     release = hold(f"fetch:{ctx.user.id}", 2)
     try:
         data, ctype, final = fetch_public(body.url, settings.max_upload_mb * 1024 * 1024)
@@ -523,13 +530,14 @@ def build_graph(doc_id: int, request: Request, ctx: Ctx = Depends(require("write
 class AclIn(BaseModel):
     visibility: str
     department: str = ""
+    group: str = ""
 
 
 @r.patch("/documents/{doc_id}")
 def set_permissions(doc_id: int, body: AclIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     d = get_doc(db, ctx, doc_id)
     _owner_or_admin(ctx, [d], "change permissions on")
-    d.acl = _acl(ctx, body.visibility, body.department, d.uploaded_by)
+    d.acl = _acl(ctx, body.visibility, body.department, d.uploaded_by, body.group)
     db.commit()
     vectorstore.set_acl(d.id, d.acl)
     audit(db, ctx, "document.permissions", d.filename, request, doc_id=d.id, acl=d.acl)
@@ -963,7 +971,7 @@ def users(ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
 
 @r.post("/admin/users")
 def create_user(body: UserIn, request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
-    if not EMAIL.match(body.email) or body.role not in ROLE_SCOPES:
+    if len(body.email) > 254 or not EMAIL.match(body.email) or body.role not in ROLE_SCOPES:
         raise HTTPException(422, "Invalid email or role")
     _check_password(body.password)
     if db.query(User).filter_by(email=body.email.lower()).first():
@@ -994,6 +1002,9 @@ def update_user(uid: int, body: UserPatch, request: Request, ctx: Ctx = Depends(
         if k != "password_reset":
             setattr(u, k, v.strip().lower() if k == "department" else v)
     db.commit()
+    if body.active is False:  # switched off: nothing issued to the person works again, also not after the account is switched back on
+        from . import identity
+        identity.deprovision(db, u, request, "admin")
     audit(db, ctx, "user.update", u.email, request, **changes)
     return _user_out(u)
 
@@ -1015,7 +1026,7 @@ class OrgPatch(BaseModel):
 
 @r.get("/admin/org")
 def org(ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
-    return {**db.get(Org, ctx.user.org_id).dict(), "quotas_editable": not settings.allow_registration}
+    return {**{k: v for k, v in db.get(Org, ctx.user.org_id).dict().items() if k != "identity"}, "quotas_editable": not settings.allow_registration}
 
 
 @r.patch("/admin/org")

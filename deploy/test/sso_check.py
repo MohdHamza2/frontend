@@ -66,7 +66,8 @@ def main():
                "BOOTSTRAP_ADMIN_EMAIL": "admin@example.test", "BOOTSTRAP_ADMIN_PASSWORD": secrets.token_urlsafe(12), "DATABASE_URL": "", "QDRANT_URL": "", "REDIS_URL": ""}
         api = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:app", "--port", "8012", "--log-level", "warning"], cwd=ROOT / "backend", env=env)
         wait(API + "/health", 120, "the API")
-        assert httpx.get(API + "/api/v1/auth/sso/config").json() == {"enabled": True, "label": "Sign in with SSO"}
+        cfg = httpx.get(API + "/api/v1/auth/sso/config").json()
+        assert cfg["enabled"] is True and cfg["label"] == "Sign in with SSO", cfg
 
         c = sign_in("verified", password)
         said = " ".join(re.sub(r"<[^>]+>", " ", c.last.text).split())[:300]

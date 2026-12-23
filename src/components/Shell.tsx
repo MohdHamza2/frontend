@@ -1,5 +1,5 @@
 "use client";
-import { Activity, BarChart3, Bot, FlaskConical, GitCompare, KeyRound, LayoutDashboard, Library, LogOut, MessageSquare, Plug, Search, Settings, ShieldCheck, Telescope } from "lucide-react";
+import { Activity, BarChart3, Bot, FlaskConical, GitCompare, Fingerprint, KeyRound, LayoutDashboard, Library, LogOut, MessageSquare, Plug, Search, Settings, ShieldCheck, Telescope } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { api } from "@/lib/api";
@@ -10,7 +10,7 @@ const NAV = [
   ["Overview", [["/", "Dashboard", LayoutDashboard], ["/knowledge", "Knowledge base", Library]]],
   ["Ask", [["/chat", "Chat", MessageSquare], ["/research", "Research", Telescope], ["/compare", "Compare", GitCompare], ["/search", "Search explorer", Search]]],
   ["Quality", [["/evals", "Evaluation studio", FlaskConical], ["/analytics", "Analytics", BarChart3], ["/traces", "Traces", Activity]]],
-  ["Manage", [["/settings", "Models & retrieval", Settings], ["/integrations", "Integrations", KeyRound], ["/connectors", "Connectors", Plug, "admin"], ["/admin", "Admin & security", ShieldCheck, "admin"]]],
+  ["Manage", [["/settings", "Models & retrieval", Settings], ["/integrations", "Integrations", KeyRound], ["/connectors", "Connectors", Plug, "admin"], ["/identity", "Identity", Fingerprint, "admin"], ["/admin", "Admin & security", ShieldCheck, "admin"]]],
 ] as const;
 
 export function Shell({ children }: { children: React.ReactNode }) {

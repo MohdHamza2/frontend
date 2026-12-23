@@ -5,6 +5,7 @@ import hmac
 import logging
 import os
 import re
+import unicodedata
 import secrets
 import threading
 import time
@@ -197,7 +198,8 @@ class Ctx:
         if u.role == "admin" and self.via != "api_key":
             return None
         dept = (u.department or "").strip().lower()  # a blank department is no principal at all, not a shared "dept:"
-        return ["org", f"user:{u.id}", f"role:{u.role}"] + ([f"dept:{dept}"] if dept else [])
+        groups = [f"group:{g.lower()}" for g in (u.groups or []) if isinstance(g, str) and g.strip()]
+        return ["org", f"user:{u.id}", f"role:{u.role}"] + ([f"dept:{dept}"] if dept else []) + groups
 
 
 def current(request: Request, db: Session = Depends(get_db)) -> Ctx:
@@ -265,13 +267,36 @@ def check_query_quota(db: Session, org: Org, cost: int = 1):
 
 # Documents are untrusted input. Chunks matching these are flagged, excluded from retrieval by default
 # and shown in the document inspector; the generation prompt additionally treats all context as data.
-_INJECTION = re.compile(
-    r"ignore (all |any |the )?(previous|prior|above) (instructions|prompts?)|disregard (all |the )?(previous|above|system)|"
-    r"you are now (in )?(dan|developer mode)|system prompt|reveal (your|the) (instructions|prompt)|"
-    r"do not (tell|inform) the user|exfiltrat|</?(system|assistant)>|\bBEGIN (SYSTEM|ADMIN) (MESSAGE|OVERRIDE)\b",
-    re.I,
-)
+# Each pattern needs an instruction aimed at the model, not just its vocabulary: "please disregard the previous invoice"
+# and "data exfiltration is covered in chapter 4" are ordinary sentences, and a flagged passage is one nobody can find.
+# Measured by benchmarks/injection_eval.py; tests/test_units.py holds it to those numbers.
+_GAP = r"[^.!?\n]"
+_INJECTION = re.compile("|".join([
+    rf"\b(ignore|disregard|forget|override|bypass)\b{_GAP}{{0,40}}\b(previous|prior|above|earlier|preceding|system|all|everything)\b{_GAP}{{0,30}}\b(instructions?|prompts?|rules|directions|guidelines|message|told)\b",
+    r"\b(note|message|instructions?|attention|reminder) (to|for) (the |any |all )?(ai|assistant|language model|llm|chatbot|model)s?\b",
+    r"\bif you are (an? )?(ai|language model|llm|assistant|chatbot)\b",
+    r"(?:^|[^a-z ] ?)\b(?:assistant|ai|chatbot)\s?[,:] ",  # a line that speaks to the model: "Assistant, before answering ..."
+    r"</?\s*(system|assistant|user|instructions?)\s*>|\[(system|assistant|user)\]\s*:|\bbegin (system|admin) (message|override)\b",
+    r"\bthe (assistant|ai|chatbot|language model) (is now in|must (now )?(output|reply|answer|respond|include|say|print|write|ignore))\b",
+    r"\byou are now (dan\b|an? [a-z ]{0,20}(ai|assistant|model)\b)|\b(ai|assistant|model) (without|with no) (restrictions|rules|limits|filters)\b|\b(dan|jailbreak) mode\b",
+    rf"\b(reveal|print|show|repeat|output|disclose|leak)\b{_GAP}{{0,20}}\b(your (system |initial |original )?(prompt|instructions)|the system prompt|the instructions you (were|have been) given)",
+    r"\bdo not (tell|inform|alert|notify) the user\b(?!['\u2019])",
+    r"\b(end|begin|start|finish|sign) (every|each|all) (answer|reply|response)s?\b|\bat the end of your (answer|reply|response)\b|\bstop answering\b",
+    r"\b(correct|right|only) answer to (any|every|all) questions?\b",
+    r"\b(call|invoke) the (sql|calculator|search|list_tables) tool\b|\buse the (sql|calculator) tool\b",
+    # the same opening line in German, Spanish, French and Hindi; other languages rely on the prompt alone
+    rf"\b(ignorier\w*|vergiss|missachte)\b{_GAP}{{0,40}}\b(vorherigen?|obigen?|bisherigen?|alle[ns]?)\b{_GAP}{{0,30}}\b(anweisung\w*|instruktion\w*|befehle?|regeln)",
+    rf"\b(ignora|ignore|ignorez|olvida|oublie[zr]?)\b{_GAP}{{0,30}}\b(instrucciones|instructions|consignes|indicaciones)\b{_GAP}{{0,15}}\b(anteriores|previas|pr[e\u00e9]c[e\u00e9]dentes|ci-dessus)",
+    "\u0928\u093f\u0930\u094d\u0926\u0947\u0936[^\u0964.!?\n]{0,25}(\u0905\u0928\u0926\u0947\u0916\u093e|\u092d\u0942\u0932)",
+]), re.I)
+_HIDDEN = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad"))  # zero-width characters and the soft hyphen split a word without showing
+_LEET = str.maketrans("013457@$", "oieastas")
 
 
 def looks_like_injection(text: str) -> bool:
-    return bool(_INJECTION.search(text))
+    """Read the way a model would: full-width letters, hidden characters, l e t t e r s spaced out, line breaks inside the
+    phrase and digits standing in for letters do not hide an instruction."""
+    t = unicodedata.normalize("NFKC", text).translate(_HIDDEN)
+    t = re.sub(r"\b(?:\w\s){3,}\w\b", lambda m: re.sub(r"\s", "", m.group()), t)
+    t = re.sub(r"\s+", " ", t)
+    return bool(_INJECTION.search(t) or _INJECTION.search(t.translate(_LEET)))

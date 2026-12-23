@@ -66,6 +66,8 @@ class Settings(BaseSettings):
     # Threads each local model uses for one call. The library default (one per core) was measured at 5x the CPU for no gain:
     # reranking 30 passages took 523 ms and 10 s of CPU, against 493 ms and 2 s of CPU with 4. 0 = library default.
     model_threads: int = 4
+    sso_local_providers: bool = False  # development only: a provider an organization adds may also be on this machine (http://localhost) or a private address
+    agent_budget_seconds: int = 120  # an agent run takes no new step after this long (it also has at most 5 tool steps, and SQL stops after 5 s)
     graph_builds_per_hour: int = 20  # per organization: a graph costs one model call per chunk and does not count against the query quota
     pdf_tables: str = "ruled"  # off | ruled (tables drawn with lines, cheap) | docling (also tables without lines: needs requirements-docling.txt, seconds per page)
     db_pool_size: int = 10  # with db_max_overflow: connections one process may hold; at least the request threads (40)
@@ -119,6 +121,7 @@ DEFAULT_RETRIEVAL = {
     "graph": False,
     "visual": True,  # also search pictures by what they show; only where VISUAL_SEARCH is on
     "graph_two_hop": False,  # also follow the entities the first step leads to (multi-hop questions)
+    "graph_resolve": True,  # treat "Dr. Ines Varga", "I. Varga" and "Varga, Ines" as one entity (app/graph.py)
     "min_score": 0.002,  # rerank probability below which evidence is dropped (calibrated on benchmarks/, see docs)
     "exclude_suspicious": True,
     "chunk_strategy": "auto",  # auto | recursive | fixed | semantic | section | page

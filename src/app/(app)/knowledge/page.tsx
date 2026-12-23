@@ -7,7 +7,7 @@ import { api, fmtBytes, fmtDate, J, useLoad } from "@/lib/api";
 import { useApp } from "@/lib/app";
 
 const busyDoc = (d: J) => ["queued", "processing"].includes(d.status) || ["queued", "running"].includes(d.job?.status);
-export const visibility = (acl: string[]) => (acl.includes("org") ? "Everyone" : acl.find((a) => a.startsWith("dept:"))?.replace("dept:", "Dept: ") || "Private");
+export const visibility = (acl: string[]) => (acl.includes("org") ? "Everyone" : acl.find((a) => a.startsWith("dept:"))?.replace("dept:", "Dept: ") || acl.find((a) => a.startsWith("group:"))?.replace("group:", "Group: ") || "Private");
 
 export default function Knowledge() {
   const { ws, can, user } = useApp();
@@ -59,8 +59,8 @@ export default function Knowledge() {
         <Card title="Add documents">
           <div className="grid md:grid-cols-4 gap-4 items-end">
             <Field label="Who can read it"><Select value={opts.visibility} onChange={(e) => setOpts({ ...opts, visibility: e.target.value })}>
-              <option value="org">Everyone in the organization</option><option value="department">One department</option><option value="private">Only me</option></Select></Field>
-            <Field label="Department"><Input value={opts.department} disabled={opts.visibility !== "department"} onChange={(e) => setOpts({ ...opts, department: e.target.value })} /></Field>
+              <option value="org">Everyone in the organization</option><option value="department">One department</option><option value="group">One group</option><option value="private">Only me</option></Select></Field>
+            <Field label="Department or group"><Input value={opts.department} disabled={opts.visibility !== "department" && opts.visibility !== "group"} onChange={(e) => setOpts({ ...opts, department: e.target.value })} /></Field>
             <Field label="Chunking"><Select value={opts.chunk_strategy} onChange={(e) => setOpts({ ...opts, chunk_strategy: e.target.value })}>
               <option value="">Workspace default ({ws.settings.chunk_strategy})</option>
               {["auto", "recursive", "semantic", "section", "page", "fixed"].map((s) => <option key={s}>{s}</option>)}</Select></Field>
