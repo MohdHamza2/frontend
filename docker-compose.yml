@@ -21,6 +21,7 @@ x-app: &app
     OIDC_LABEL: ${OIDC_LABEL:-Sign in with SSO}
     OIDC_SCOPES: ${OIDC_SCOPES:-openid email profile}
     PDF_TABLES: ${PDF_TABLES:-ruled}
+    VISUAL_SEARCH: ${VISUAL_SEARCH:-false}
     WORKERS_INLINE: "false"  # jobs run in the worker service
     LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
     LLM_MODEL: ${LLM_MODEL:-qwen3:8b}
@@ -84,7 +85,10 @@ services:
     restart: unless-stopped
   backend:
     <<: *app
-    build: ./backend
+    build:
+      context: ./backend
+      args:
+        WITH_DOCLING: ${WITH_DOCLING:-0}  # 1 adds Docling for PDF_TABLES=docling
     deploy: { replicas: "${BACKEND_REPLICAS:-1}" }
     healthcheck:  # healthy only when the database and the vector store both answer
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
