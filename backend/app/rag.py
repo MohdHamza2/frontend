@@ -174,7 +174,7 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
         from .graph import graph_search
         with tr.span("graph") as s:
             ids, out["facts"] = graph_search(db, ws.id, q, {d.id for d in readable_docs(db, ctx, ws.id)} if doc_ids is None else set(doc_ids),
-                                             hops=2 if cfg.get("graph_two_hop") else 1)
+                                             hops=2 if cfg.get("graph_two_hop") else 1, resolve_names=bool(cfg.get("graph_resolve", True)))
             have, linked_ids = {h["chunk_id"] for h in fused}, set(ids)
             fused += [{"chunk_id": i, "score": 0.0, "via": "graph"} for i in ids if i not in have]
             s["entities_hit"], s["added"] = len(out["facts"]), len(ids)

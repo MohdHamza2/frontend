@@ -15,6 +15,7 @@ const FLAGS: [string, string, string][] = [
   ["parent_child", "Parent-child chunks", "Match on small chunks, send the larger parent section to the model."],
   ["graph", "Knowledge-graph retrieval", "Adds chunks linked to entities in the question (needs a built graph)."],
   ["graph_two_hop", "Graph: follow a second step", "Also follows the entities the first step leads to, for questions that join two documents (the lead of a project, then where that person works)."],
+  ["graph_resolve", "Graph: match name variants", "Treats a title, an initial, a surname alone or an acronym as the full name it points to, when only one full name fits."],
   ["exclude_suspicious", "Quarantine suspicious chunks", "Keeps chunks that look like prompt injection out of the context."],
 ];
 

@@ -65,7 +65,8 @@ def main():
         while any(c.get(f"/documents/task/{t}").json()["status"] == "PROGRESS" for t in tasks):
             time.sleep(3)
         CONFIGS.append(("default + knowledge graph", {**CONFIGS[-1][1], "graph": True}))
-        CONFIGS.append(("default + knowledge graph, two steps", {**CONFIGS[-1][1], "graph_two_hop": True}))
+        CONFIGS.append(("default + knowledge graph, two steps, names matched literally", {**CONFIGS[-1][1], "graph_two_hop": True, "graph_resolve": False}))
+        CONFIGS.append(("default + knowledge graph, two steps", {**CONFIGS[-1][1], "graph_resolve": True}))
         print("graph:", sum((d["meta"].get("graph") or {}).get("triples", 0) for d in c.get("/documents").json()), "relations")
     ds = c.post("/evals/datasets", json={"name": "benchmark", "items": items}).json()
 

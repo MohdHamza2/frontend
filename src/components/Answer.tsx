@@ -5,7 +5,7 @@ import React, { useCallback, useRef, useState } from "react";
 import { api, J, stream } from "@/lib/api";
 import { Badge, cx } from "./ui";
 
-export type Turn = { role: "user" | "assistant"; content: string; meta?: J; status?: string; plan?: string[]; tools?: J[]; error?: string };
+export type Turn = { role: "user" | "assistant"; content: string; meta?: J; status?: string; plan?: string[]; conflicts?: J[]; tools?: J[]; error?: string };
 
 /** Drives one streamed request (chat / research / agent / compare) and folds its NDJSON events into a Turn. */
 export function useStream() {
@@ -19,6 +19,7 @@ export function useStream() {
         if (e.type === "session") onSession?.(e.session_id);
         else if (e.type === "status") update((t) => ({ ...t, status: e.stage }));
         else if (e.type === "plan") update((t) => ({ ...t, plan: e.questions }));
+        else if (e.type === "conflicts") update((t) => ({ ...t, conflicts: e.conflicts }));
         else if (e.type === "tool") update((t) => ({ ...t, tools: [...(t.tools || []), e] }));
         else if (e.type === "sources") update((t) => ({ ...t, meta: { ...t.meta, sources: e.sources, images: e.images, query: e.query, query_class: e.query_class } }));
         else if (e.type === "content") update((t) => ({ ...t, content: t.content + e.content }));
@@ -130,6 +131,16 @@ export function Answer({ turn }: { turn: Turn }) {
         <div className="text-xs bg-neutral-950/60 border border-neutral-800 rounded-lg p-3">
           <div className="text-neutral-500 mb-1">Research plan</div>
           <ol className="list-decimal pl-4 space-y-0.5 text-neutral-300">{turn.plan.map((q) => <li key={q}>{q}</li>)}</ol>
+        </div>
+      )}
+      {(turn.conflicts ?? turn.meta?.conflicts)?.length > 0 && (
+        <div className="text-xs bg-amber-500/5 border border-amber-500/30 rounded-lg p-3" role="note" aria-label="Sources that disagree">
+          <div className="text-amber-300 mb-1">Sources that disagree</div>
+          <ul className="space-y-1 text-neutral-300">
+            {(turn.conflicts ?? turn.meta?.conflicts).map((c: J, i: number) => (
+              <li key={i}><span className="text-neutral-400">{c.topic}:</span> [{c.a}] {c.a_file} says <q>{c.a_value}</q>; [{c.b}] {c.b_file} says <q>{c.b_value}</q></li>
+            ))}
+          </ul>
         </div>
       )}
       {turn.tools?.map((t, i) => (
