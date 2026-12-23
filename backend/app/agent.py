@@ -178,7 +178,7 @@ def _chat(db, ctx, ws, tr, query, history, cfg, doc_ids, session):
     if not results:  # abstain without spending an LLM call
         answer = rag.ABSTAIN + " No passage in the documents you can access was relevant enough."
         yield _ev(type="content", content=answer)
-        yield _finish(db, ctx, ws, tr, "chat", query, answer, [], cfg, session)
+        yield _finish(db, ctx, ws, tr, "chat", query, answer, [], cfg, session, {"images": r["images"]} if r["images"] else None)  # pictures may be all that matched
         return
     yield _ev(type="status", stage="Writing a grounded answer")
     parts = []
