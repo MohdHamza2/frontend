@@ -32,6 +32,7 @@ The browser only ever talks to the Next.js origin. Next proxies `/api/v1/*` to t
 | `rag.py` | Query classification, rewrite / expand / decompose / HyDE, retrieval, rerank, dynamic top-K, parent expansion, prompt, citation verification, confidence, tracing |
 | `agent.py` | Chat, research, agent (tool loop) and compare flows as NDJSON event streams; calculator and read-only SQL tools |
 | `graph.py` | Optional entity-relation extraction and graph-assisted retrieval |
+| `connectors.py` | Sources outside the platform (website, PostgreSQL, Google Drive, OneDrive, SharePoint, Dropbox, Notion, Confluence): listing, incremental sync, permission copy, deletion, encrypted credentials, OAuth sign-in, the sync loop |
 | `evals.py` | Retrieval metrics, answer metrics, LLM judge, evaluation runs |
 | `api.py` | HTTP routes under `/api/v1` |
 | `main.py` | App wiring: lifespan, middleware, `/health`, `/metrics` |
@@ -48,6 +49,19 @@ Upload → validate (extension allow-list, magic bytes, size, quota) → store o
 - **PDF tables** (`parsing._PdfTables`): pages with drawn lines are searched for tables with pdfplumber; a table becomes one Markdown-table chunk per page, named after its caption or the page's title, and the text above and below it stays prose. A table that continues on the next page (same columns, at the top of the page, with or without a repeated header) is stitched into one table for the SQL store while each page keeps its own chunk and citation. `PDF_TABLES=docling` swaps in Docling's layout model for tables without lines; any failure falls back to page text with a parser warning. Measurements: `backend/benchmarks/RESULTS_TABLES.md`.
 - **Pictures** (optional, `VISUAL_SEARCH`): image files and the raster images inside PDF pages are reduced to 448-pixel thumbnails and embedded with CLIP ViT-B/32 into a second Qdrant collection, `images`, carrying the same payload as text chunks. A picture with no readable text still gets a chunk, marked so that it is shown but never ranked as text or handed to the model.
 - **Prompt-injection defence**: chunks matching instruction-like patterns are flagged `suspicious` and excluded from retrieval by default.
+
+## Connectors
+
+A connector belongs to one workspace and is set up by an admin. A sync is one pass over the source's listing:
+
+1. **Claim.** One `UPDATE` sets the connector to `syncing` with a 30-minute lease, renewed while the sync works; another process leaves it alone until the lease runs out. A sync that runs past two hours is stopped.
+2. **List everything**, fetch only what is new or changed (compared by the source's revision: a checksum, an eTag, a version number, or the hash of the page). Each item becomes an ordinary document through the same path as an upload, so parsing, chunking, quotas, versioning and the injection checks all apply.
+3. **Permissions.** Without permission copy every document gets the connector's own visibility. With it (the three drives), a document is readable by the accounts whose email the source names, by the accounts of a domain it is shared with, by the connector's own audience when it is open to anyone with the link, and otherwise by admins only. Every stored version of an item is updated before anything is fetched, so an unshare holds even when the new version cannot be read.
+4. **Delete** what the source no longer lists, index included. Three guards: a listing that fails deletes nothing; a pass in which anything could not be read deletes nothing; and losing more than half of more than ten documents is refused until an admin runs the sync with deleting allowed.
+
+Credentials are encrypted with a key derived from `SECRETS_KEY` and are never returned by the API; the settings a credential is bound to (a database's host, port and user, a wiki's address) cannot change without entering it again. Outbound addresses are either fixed in the code (the cloud services), public and pinned to the checked IP (websites, databases), or listed by the operator as `host:port`. The drives sign in with OAuth 2 authorization code and PKCE; the start is a POST, and the callback needs the signed state, the browser's encrypted cookie and the same admin's session.
+
+The sync loop runs in every process that runs jobs and takes due connectors one at a time. shortcut: one long sync delays the others that process would have taken; another process picks them up, and a per-organization limit would be the next step.
 
 ## Query path
 

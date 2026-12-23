@@ -28,6 +28,8 @@ x-app: &app
     LLM_API_KEY: ${LLM_API_KEY:-ollama}
     JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET to a long random string}
     STORAGE_ENCRYPTION_KEY: ${STORAGE_ENCRYPTION_KEY:-}
+    SECRETS_KEY: ${SECRETS_KEY:-}  # encrypts connector passwords and tokens; empty = derived from JWT_SECRET
+    CONNECTOR_ALLOWED_HOSTS: ${CONNECTOR_ALLOWED_HOSTS:-}  # internal hosts connectors may reach (a database, a self-hosted wiki), comma separated
     COOKIE_SECURE: ${COOKIE_SECURE:-false}
     ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-false}
     BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}

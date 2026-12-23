@@ -13,6 +13,7 @@ See `ARCHITECTURE.md` for how it works, `PROJECT_AUDIT.md` for where it started,
 | Area | What it does |
 |---|---|
 | Documents | PDF (scanned pages are OCR'd, tables drawn with ruling lines are read as tables, across page breaks), DOCX, PPTX, XLSX, CSV, HTML, Markdown, text, source code, images. URL import. Versioning, re-indexing with different chunking, complete deletion, retention |
+| Connectors | A workspace kept in step with a website, a PostgreSQL database, Google Drive, OneDrive, SharePoint, Dropbox, Notion or Confluence: only what changed is fetched, what was deleted at the source is removed, and for the drives the readers of each file can be copied |
 | Pictures | Optional image search (`VISUAL_SEARCH`): photos, charts and diagrams are found by what they show, from a question in words or from another picture, and shown with the answer |
 | Inspection | Per-page preview next to the extracted chunks, parser warnings, table list, version history |
 | Retrieval | Dense + BM25 hybrid with RRF, cross-encoder reranking, dynamic top-K, query rewrite / expansion / decomposition / HyDE, parent-child chunks, optional knowledge graph with one or two steps |
@@ -70,6 +71,8 @@ All settings are environment variables (or `backend/.env`); `backend/.env.exampl
 | `JOB_MAX_SECONDS` | `7200` | A job running longer is treated as hung and handed to another worker |
 | `PDF_TABLES` | `ruled` | How tables in PDFs are read: `ruled` (tables with drawn lines, about 30 ms a page), `docling` (also tables without lines, seconds a page, needs `requirements-docling.txt` or the image built with `WITH_DOCLING=1`), `off` (page text only) |
 | `VISUAL_SEARCH` | `false` | Also index pictures by what they show (CLIP, about 600 MB of models on first use, about 50 ms a picture). Changing it affects documents indexed afterwards |
+| `SECRETS_KEY` | derived | Encrypts connector passwords and tokens in the database. Empty = derived from the session secret; changing either means entering them again |
+| `CONNECTOR_ALLOWED_HOSTS` | empty | Internal services connectors may reach, as `host:port`, comma separated (a database, a self-hosted Confluence). Everything else must be a public address |
 | `GRAPH_BUILDS_PER_HOUR` | `20` | Knowledge-graph extractions one organization may start in an hour (each costs a model call per chunk) |
 | `PUBLIC_URL`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | empty | Single sign-on; see `DEPLOYMENT.md` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | off | Send OpenTelemetry traces to this collector |

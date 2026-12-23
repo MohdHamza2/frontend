@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 from . import providers, telemetry, vectorstore
 from .chunking import chunk
 from .config import DEFAULT_RETRIEVAL, settings
-from .db import (ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, SessionLocal, Trace, Triple, Workspace,
+from .db import (ChatSession, Chunk, Connector, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, SessionLocal, Trace, Triple, Workspace,
                  now, only_one)
 from .parsing import VISUAL_ONLY, parse
 from .security import looks_like_injection
@@ -146,6 +146,7 @@ def purge_workspace(db: Session, ws: Workspace):
     """Everything that belongs to a workspace: documents, conversations, evaluation data and traces."""
     for doc in db.query(Document).filter_by(workspace_id=ws.id).all():
         purge_document(db, doc)
+    db.query(Connector).filter_by(workspace_id=ws.id).delete()
     sids = [s.id for s in db.query(ChatSession.id).filter_by(workspace_id=ws.id)]
     tids = [t.id for t in db.query(Trace.id).filter_by(workspace_id=ws.id)]
     dids = [d.id for d in db.query(EvalDataset.id).filter_by(workspace_id=ws.id)]
@@ -375,6 +376,8 @@ def resume_pending() -> int:
     with SessionLocal() as db:
         n = db.query(Job).filter(_free(now())).count()
     start_workers()
+    from . import connectors  # imports the API module, which imports this one
+    connectors.start()
     _wake.set()
     return n
 
