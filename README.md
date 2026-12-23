@@ -13,6 +13,7 @@ See `ARCHITECTURE.md` for how it works, `PROJECT_AUDIT.md` for where it started,
 | Area | What it does |
 |---|---|
 | Documents | PDF (scanned pages are OCR'd, tables drawn with ruling lines are read as tables, across page breaks), DOCX, PPTX, XLSX, CSV, HTML, Markdown, text, source code, images. URL import. Versioning, re-indexing with different chunking, complete deletion, retention |
+| Pictures | Optional image search (`VISUAL_SEARCH`): photos, charts and diagrams are found by what they show, from a question in words or from another picture, and shown with the answer |
 | Inspection | Per-page preview next to the extracted chunks, parser warnings, table list, version history |
 | Retrieval | Dense + BM25 hybrid with RRF, cross-encoder reranking, dynamic top-K, query rewrite / expansion / decomposition / HyDE, parent-child chunks, optional knowledge graph with one or two steps |
 | Answers | Streaming, numbered citations with evidence cards and page images, citation verification, confidence, abstention when evidence is insufficient |
@@ -67,7 +68,8 @@ All settings are environment variables (or `backend/.env`); `backend/.env.exampl
 | `MODEL_THREADS` | `4` | CPU threads one embedding or reranking call uses |
 | `MAX_BUSY_REQUESTS` | `8` | Searches and answers one API process works on at once; the excess gets 503 with `Retry-After` |
 | `JOB_MAX_SECONDS` | `7200` | A job running longer is treated as hung and handed to another worker |
-| `PDF_TABLES` | `ruled` | How tables in PDFs are read: `ruled` (tables with drawn lines, about 30 ms a page), `docling` (also tables without lines, seconds a page, needs `requirements-docling.txt`), `off` (page text only) |
+| `PDF_TABLES` | `ruled` | How tables in PDFs are read: `ruled` (tables with drawn lines, about 30 ms a page), `docling` (also tables without lines, seconds a page, needs `requirements-docling.txt` or the image built with `WITH_DOCLING=1`), `off` (page text only) |
+| `VISUAL_SEARCH` | `false` | Also index pictures by what they show (CLIP, about 600 MB of models on first use, about 50 ms a picture). Changing it affects documents indexed afterwards |
 | `GRAPH_BUILDS_PER_HOUR` | `20` | Knowledge-graph extractions one organization may start in an hour (each costs a model call per chunk) |
 | `PUBLIC_URL`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | empty | Single sign-on; see `DEPLOYMENT.md` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | off | Send OpenTelemetry traces to this collector |

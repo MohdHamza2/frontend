@@ -2,6 +2,21 @@
 
 State on 2026-12-23. Phase A is branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`; phase B is branch `feat/advanced-rag`, on top of phase A. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
 
+## Phase C: remaining advanced capabilities
+
+Branches stacked on `RAG-PDF` at `e32a8a9`, one pull request each. State on 2026-12-24.
+
+| Item | Status | Evidence |
+|---|---|---|
+| Image search | Done, off by default | Pictures in image files and PDF pages are embedded with CLIP into a second collection under the same permission filter; a question returns matching pictures beside the sources, and a picture can be used as the query. `tests/test_visual.py` (deletion, permissions, department changes, tenant isolation). Benchmarks on Flickr30k and InfoVQA in `benchmarks/RESULTS_VISUAL.md` |
+| Docling in Docker | Done | `WITH_DOCLING=1` builds a 3.7 GB backend image. Scored inside the container: 99.5% of table cells on the embedded-font benchmark, borderless tables 100% (`benchmarks/RESULTS_TABLES.md`) |
+
+### Findings in phase C
+
+- **The backend image had no fonts.** A PDF that names Helvetica, Times or Courier without embedding it was drawn in a fallback face. Page previews looked different from a desktop reader, and Docling read tables separated by horizontal rules as running text (0.26 of their cells; 1.0 with `fonts-liberation`). The font package is now in the standard image too.
+- **Image search does not help with text-heavy pictures.** On 120 infographics OCR text finds the right one for 75% of questions and image search adds 3 points. On photographs it reaches recall@5 of 0.83. It is therefore off by default and described as a feature for pictures without text.
+- **A similarity score does not say "no match".** The scores of true matches and of unrelated questions overlap; the default threshold keeps 82% of matches and shows a picture for 6% of unrelated questions. Pictures are shown to the person and never passed to the model.
+
 ## Phase A: production readiness
 
 | Item | Status | Evidence |
@@ -205,8 +220,7 @@ Throughput under concurrent load, indexing throughput by number of workers and b
 
 - Ragas. The metric families are implemented directly, and the judge is checked by `benchmarks/judge_check.py`.
 - SPLADE. Measured and left out (`RESULTS_SPARSE.md`); sparse retrieval is BM25.
-- Image-embedding retrieval, third-party connectors, SAML, SCIM, workspace-level membership (every member of an organization sees every workspace; document permissions do the fine-grained control).
-- A Docker image with Docling. The Docling engine was run from a local install only.
+- Third-party connectors, SAML, SCIM, a page-image retrieval model for charts (image search uses CLIP, which cannot read a page), workspace-level membership (every member of an organization sees every workspace; document permissions do the fine-grained control).
 - Object storage. Files are on a Docker volume shared by the API and the workers, which ties them to one host.
 - A nonce-based Content-Security-Policy, alert delivery to a person, continuous database archiving, an off-host copy of backups.
 
@@ -222,7 +236,7 @@ Throughput under concurrent load, indexing throughput by number of workers and b
 - Analytics aggregates in Python and will need SQL roll-ups past roughly 100,000 traces.
 - Finished jobs are kept as history and never pruned.
 - The knowledge graph is benchmarked on a synthetic corpus only. It matches entity names literally (no entity resolution), extraction is capped at 80 chunks per document, and with it on, up to three linked chunks reach the model even when they look unrelated, so abstention relies more on the model.
-- PDF tables without drawn lines are read as page text unless Docling is installed. Tables inside scanned pages are OCR text.
+- PDF tables without drawn lines are read as page text unless Docling is switched on. With Docling, a borderless table in a PDF that does not embed its fonts depends on the fonts of the machine (0.29 of cells in the container, 1.0 with fonts embedded). Tables inside scanned pages are OCR text.
 - Single sign-on serves one organization and one provider. Accounts are not removed when a person leaves the provider; their next sign-in fails, an open session lasts until it expires or an admin deactivates the user.
 - Citation verification is lexical: it catches wrong numbers and unrelated citations, not subtle paraphrase errors.
 - Chunk text and table files are not encrypted at rest even when file encryption is on. Use disk encryption.

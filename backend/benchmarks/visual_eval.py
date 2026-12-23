@@ -64,6 +64,7 @@ def flickr():
 
 def infovqa(n: int):
     import pyarrow.parquet as pq
+    from PIL import Image
     from huggingface_hub import hf_hub_download
     os.environ.update(DATA_DIR=tempfile.mkdtemp(prefix="rag-visual-"), VISUAL_SEARCH="1", RATE_LIMIT_PER_MIN="1000000", VISION_MODEL="",
                       BOOTSTRAP_ADMIN_EMAIL="bench@example.test", BOOTSTRAP_ADMIN_PASSWORD="bench-password-123", WORKERS_INLINE="1")
@@ -72,21 +73,28 @@ def infovqa(n: int):
     t = pq.read_table(hf_hub_download("vidore/infovqa_test_subsampled", "data/test-00000-of-00001.parquet", repo_type="dataset", local_dir=DATA / "infovqa"),
                       columns=["query", "image", "image_filename"]).slice(0, n).to_pylist()
     with TestClient(app) as c:
-        tok = c.post("/api/v1/auth/login", json={"email": "bench@example.test", "password": "bench-password-123"}).json()["access_token"]
+        tok = c.post("/api/v1/auth/login", data={"username": "bench@example.test", "password": "bench-password-123"}).json()["access_token"]
         h = {"Authorization": f"Bearer {tok}"}
         c.patch("/api/v1/admin/org", headers=h, json={"quotas": {"max_docs": 100000, "max_storage_mb": 100000, "daily_queries": 1000000}})
-        docs, t0 = {}, time.perf_counter()
+        docs, refused, t0 = {}, [], time.perf_counter()
         for row in t:
             name = Path(row["image_filename"]).name
             if name in docs:
                 continue
-            r = c.post("/api/v1/documents/upload-doc", headers=h, files={"file": (name, row["image"]["bytes"])}).json()
+            # the dataset's file names do not always say what the bytes are (JPEG under .png, query strings): name each by its real format
+            real = f"{len(docs):04d}.{Image.open(io.BytesIO(row['image']['bytes'])).format.lower().replace('jpeg', 'jpg')}"
+            r = c.post("/api/v1/documents/upload-doc", headers=h, files={"file": (real, row["image"]["bytes"])}).json()
+            if "document_id" not in r:  # refused at upload (size limit, type): not a retrieval miss
+                refused.append(str(r.get("detail"))[:80])
+                docs[name] = None
+                continue
             docs[name] = r["document_id"]
             while c.get(f"/api/v1/documents/task/{r['task_id']}", headers=h).json()["status"] == "PROGRESS":
                 time.sleep(0.3)
         index_s = time.perf_counter() - t0
         hit = {"text": 0, "pictures": 0, "either": 0}
         ms = []
+        t = [row for row in t if docs[Path(row["image_filename"]).name]]
         for row in t:
             want = docs[Path(row["image_filename"]).name]
             t0 = time.perf_counter()
@@ -96,8 +104,8 @@ def infovqa(n: int):
             hit["text"] += a
             hit["pictures"] += b
             hit["either"] += a or b
-    return {"questions": len(t), "infographics": len(docs), "found_in_top_5": {k: round(v / len(t), 3) for k, v in hit.items()},
-            "index_seconds_per_image": round(index_s / len(docs), 1), "search_ms_p50": pct(ms, .5)}
+    return {"questions": len(t), "infographics": len([d for d in docs.values() if d]), "refused_at_upload": refused, "found_in_top_5": {k: round(v / len(t), 3) for k, v in hit.items()},
+            "index_seconds_per_image": round(index_s / max(1, len(docs)), 1), "search_ms_p50": pct(ms, .5)}
 
 
 if __name__ == "__main__":

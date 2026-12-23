@@ -46,6 +46,7 @@ Upload → validate (extension allow-list, magic bytes, size, quota) → store o
 - **Contextual embedding**: each chunk is embedded as `"{filename} | {section}\n{text}"` so a fragment keeps its document context. The stored text shown to users is unchanged.
 - **Tables** are also loaded into a per-document SQLite file so the agent can query them exactly.
 - **PDF tables** (`parsing._PdfTables`): pages with drawn lines are searched for tables with pdfplumber; a table becomes one Markdown-table chunk per page, named after its caption or the page's title, and the text above and below it stays prose. A table that continues on the next page (same columns, at the top of the page, with or without a repeated header) is stitched into one table for the SQL store while each page keeps its own chunk and citation. `PDF_TABLES=docling` swaps in Docling's layout model for tables without lines; any failure falls back to page text with a parser warning. Measurements: `backend/benchmarks/RESULTS_TABLES.md`.
+- **Pictures** (optional, `VISUAL_SEARCH`): image files and the raster images inside PDF pages are reduced to 448-pixel thumbnails and embedded with CLIP ViT-B/32 into a second Qdrant collection, `images`, carrying the same payload as text chunks. A picture with no readable text still gets a chunk, marked so that it is shown but never ranked as text or handed to the model.
 - **Prompt-injection defence**: chunks matching instruction-like patterns are flagged `suspicious` and excluded from retrieval by default.
 
 ## Query path
@@ -59,7 +60,8 @@ Upload → validate (extension allow-list, magic bytes, size, quota) → store o
 7. Expand children to parent sections, deduplicate.
 8. Generate with numbered sources; the system prompt marks sources as untrusted data and fixes the abstention phrase.
 9. Verify: each cited sentence is checked lexically against its sources (content-word overlap and every number present). Unsupported and uncited claims are reported with the answer.
-10. Save a `Trace` (spans, tokens, cost, latency, abstained, confidence).
+10. With image search on, the question is also embedded with CLIP's text model and searched against `images` under the same filter; pictures above `visual_min_score` are returned beside the sources. `POST /search/image` does the same from an uploaded picture.
+11. Save a `Trace` (spans, tokens, cost, latency, abstained, confidence).
 
 **Knowledge graph** (optional, per workspace): entities named in the question pull in the chunks their relations were extracted from, plus those relations as facts for the prompt. With *follow a second step* the entities found that way are followed once more, skipping any that more than six of the fetched relations mention (a hub joins everything to everything), and the second step gets up to half of the added chunks. Only documents the caller may read contribute. Measurements: `backend/benchmarks/RESULTS_MULTIHOP.md`.
 
