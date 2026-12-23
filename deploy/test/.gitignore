@@ -1,0 +1,4 @@
+.pebble-ca.pem
+.ca/
+.*.env
+.drill-backups/

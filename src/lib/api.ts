@@ -55,24 +55,24 @@ export async function stream(path: string, body: unknown, onEvent: (e: J) => voi
 export function useLoad<T = any>(path: string | null, every = 0, poll: (d: T) => boolean = () => true) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState("");
-  const [loading, setLoading] = useState(!!path);
+  const [loaded, setLoaded] = useState<string | null>(null);  // the path whose first answer has arrived
+  const loading = !!path && loaded !== path;
   const pollRef = useRef(poll);
-  pollRef.current = poll;
-  const reload = useCallback(async () => {
-    if (!path) return;
-    try {
-      setData(await api<T>(path));
-      setError("");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setLoading(false);
-    }
+  useEffect(() => {
+    pollRef.current = poll;
+  });
+  const reload = useCallback(() => {
+    if (!path) return Promise.resolve();
+    return api<T>(path)
+      .then((d) => {
+        setData(d);
+        setError("");
+      }, (e) => setError((e as Error).message))
+      .finally(() => setLoaded(path));
   }, [path]);
   useEffect(() => {
-    setLoading(!!path);
     reload();
-  }, [reload, path]);
+  }, [reload]);
   useEffect(() => {
     if (!every || !data || !pollRef.current(data)) return;
     const t = setTimeout(reload, every);

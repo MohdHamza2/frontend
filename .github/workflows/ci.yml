@@ -1,0 +1,173 @@
+name: CI
+on:
+  push:
+    branches: [RAG-PDF]
+  pull_request:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash  # with pipefail: a failing command in front of `| tee` fails the step
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend tests (${{ matrix.store }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [sqlite, postgres]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_PASSWORD: ci, POSTGRES_DB: ragtest }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 20
+      qdrant:
+        image: qdrant/qdrant:v1.21.0
+        ports: ["6333:6333"]
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 20
+    defaults:
+      run: { working-directory: backend }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip, cache-dependency-path: backend/requirements.txt }
+      - name: System libraries for OCR
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+      - run: pip install -r requirements.txt
+      - name: Retrieval models
+        uses: actions/cache@v4
+        with: { path: ~/models, key: "models-${{ hashFiles('backend/app/config.py') }}" }
+      - name: Wait for Qdrant
+        if: matrix.store == 'postgres'
+        run: timeout 60 sh -c 'until curl -sf http://localhost:6333/readyz >/dev/null; do sleep 1; done'
+      # SQLite + embedded Qdrant + in-process limits is the default install; PostgreSQL + Qdrant server + Redis is the compose stack
+      - name: Tests
+        env:
+          FASTEMBED_CACHE_PATH: /home/runner/models
+          TEST_DATABASE_URL: ${{ matrix.store == 'postgres' && 'postgresql+psycopg://postgres:ci@localhost:5432/ragtest' || '' }}
+          TEST_QDRANT_URL: ${{ matrix.store == 'postgres' && 'http://localhost:6333' || '' }}
+          TEST_REDIS_URL: ${{ matrix.store == 'postgres' && 'redis://localhost:6379/0' || '' }}
+        run: python -m pytest tests -q -p no:logging
+
+  migrations:
+    name: Migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: { POSTGRES_PASSWORD: ci, POSTGRES_DB: rag }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 20
+    defaults:
+      run: { working-directory: backend }
+    env:
+      DATABASE_URL: postgresql+psycopg://postgres:ci@localhost:5432/rag
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip, cache-dependency-path: backend/requirements.txt }
+      - run: pip install -r requirements.txt
+      - name: Empty database to newest schema
+        run: alembic upgrade head
+      - name: Models and migrations agree
+        run: alembic check
+      - name: Down to the baseline and up again
+        run: alembic downgrade e15b7970f052 && alembic upgrade head
+      - name: Same on SQLite
+        env: { DATABASE_URL: "sqlite:///ci.db" }
+        run: alembic upgrade head && alembic check
+
+  frontend:
+    name: Frontend (types, lint, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run lint
+      - run: npm run build
+
+  security:
+    name: Security scans
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11", cache: pip, cache-dependency-path: backend/requirements.txt }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - name: Known vulnerabilities in Python dependencies
+        working-directory: backend
+        # CVE-2026-137940 (pillow): no fixed release existed on 2026-12-23; remove this exception when one does
+        run: |
+          pip install -r requirements.txt pip-audit bandit
+          pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
+      - name: Static analysis of the backend
+        working-directory: backend
+        run: bandit -r app -ll -q
+      - name: Known vulnerabilities in JavaScript dependencies
+        run: npm ci --ignore-scripts && npm audit --audit-level=high
+      - name: Secrets in the history
+        # v8.21.2, pinned by digest; the checkout keeps no token and the mount is read-only
+        run: docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks@sha256:0e99e8821643ea5b235718642b93bb32486af9c8162c8b8731f7cbdc951a7f46 detect --source /repo --redact --no-banner
+
+  stack:
+    name: Compose stack on Linux (deploy, browser tests, restart)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMPOSE: docker compose --env-file ci.env -f docker-compose.yml -f deploy/test/compose.ci.yml
+      BASE: http://localhost:3000
+      EMAIL: ci-admin@example.test
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Secrets for this run
+        run: |
+          echo "PASSWORD=$(openssl rand -hex 12)" >> "$GITHUB_ENV"
+          printf 'JWT_SECRET=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 16)" > ci.env
+      - name: Build and start from empty volumes
+        run: |
+          printf 'BOOTSTRAP_ADMIN_EMAIL=%s\nBOOTSTRAP_ADMIN_PASSWORD=%s\nWORKER_REPLICAS=2\n' "$EMAIL" "$PASSWORD" >> ci.env
+          $COMPOSE up -d --build --wait --wait-timeout 900
+      - name: Smoke test
+        run: KEEP_DOC=1 sh deploy/test/smoke.sh | tee smoke.log
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - name: Browser tests
+        env: { E2E_BASE_URL: "http://localhost:3000" }
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          E2E_EMAIL="$EMAIL" E2E_PASSWORD="$PASSWORD" npm run e2e
+      - name: Data survives a full restart
+        run: |
+          $COMPOSE down
+          $COMPOSE up -d --wait --wait-timeout 600
+          EXPECT_DOC="$(sed -n 's/^kept: //p' smoke.log)" sh deploy/test/smoke.sh
+      - name: A job is finished by another worker when its worker is killed
+        run: sh deploy/test/worker_failover.sh
+      - name: Logs when something failed
+        if: failure()
+        run: $COMPOSE ps && $COMPOSE logs --tail 150 backend worker proxy
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: { name: playwright, path: test-results, if-no-files-found: ignore }

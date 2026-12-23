@@ -2,7 +2,9 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, create_engine
+from contextlib import contextmanager
+
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from .config import settings
@@ -112,11 +114,15 @@ class Job(Base):
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=uid)
     doc_id: Mapped[int] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
     kind: Mapped[str] = mapped_column(String(20), default="ingest")  # ingest | graph
-    status: Mapped[str] = mapped_column(String(20), default="queued")  # queued|running|done|failed
+    # indexed: workers look for open jobs every second or two, and finished jobs are kept, so the table is mostly history
+    status: Mapped[str] = mapped_column(String(20), default="queued", index=True)  # queued|running|done|failed
     stage: Mapped[str] = mapped_column(String(200), default="Queued")
     progress: Mapped[float] = mapped_column(Float, default=0)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     error: Mapped[str] = mapped_column(Text, default="")
+    locked_by: Mapped[str] = mapped_column(String(80), default="", server_default="")  # the worker running it
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # its lease, renewed while it works
+    traceparent: Mapped[str] = mapped_column(String(64), default="", server_default="")  # trace of the request that queued it
     created: Mapped[datetime] = ts()
     updated: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
@@ -227,6 +233,8 @@ class EvalRun(Base):
     metrics: Mapped[dict] = mapped_column(JSON, default=dict)
     results: Mapped[list] = mapped_column(JSON, default=list)
     error: Mapped[str] = mapped_column(Text, default="")
+    worker: Mapped[str] = mapped_column(String(80), default="", server_default="")  # the process running it
+    updated: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=now, onupdate=now, nullable=True)  # heartbeat: saved per question
     created: Mapped[datetime] = ts()
 
 
@@ -246,7 +254,10 @@ class Triple(Base):
 Index("ix_doc_ws_name", Document.workspace_id, Document.filename)
 
 _sqlite = settings.db_url.startswith("sqlite")
-engine = create_engine(settings.db_url, connect_args={"check_same_thread": False} if _sqlite else {}, pool_pre_ping=True)
+# A request holds its connection until it ends, so the pool must cover the request threads: with the library default of 15,
+# 40 busy threads waited 30 s for a connection and failed with 500 (measured under load).
+engine = create_engine(settings.db_url, pool_pre_ping=True, **({"connect_args": {"check_same_thread": False}} if _sqlite else
+                                                                {"pool_size": settings.db_pool_size, "max_overflow": settings.db_max_overflow}))
 if _sqlite:
     from sqlalchemy import event
 
@@ -273,10 +284,33 @@ def init_db():
     root = Path(__file__).resolve().parents[1]
     cfg = Config(str(root / "alembic.ini"))
     cfg.set_main_option("script_location", str(root / "migrations"))
-    tables = set(inspect(engine).get_table_names())
-    if "orgs" in tables and "alembic_version" not in tables:
-        command.stamp(cfg, BASELINE)
-    command.upgrade(cfg, "head")
+    with engine.connect() as lock:
+        if not _sqlite:  # replicas and workers starting together: one migrates, the others wait and then find nothing to do
+            lock.execute(text("SELECT pg_advisory_lock(741100)"))
+        try:
+            tables = set(inspect(engine).get_table_names())
+            if "orgs" in tables and "alembic_version" not in tables:
+                command.stamp(cfg, BASELINE)
+            command.upgrade(cfg, "head")
+        finally:
+            if not _sqlite:
+                lock.execute(text("SELECT pg_advisory_unlock(741100)"))
+
+
+@contextmanager
+def only_one(key: int):
+    """Yields True in one process at a time (a PostgreSQL advisory lock), for periodic work that must not run twice at once.
+    Always True on SQLite, which has a single process."""
+    if _sqlite:
+        yield True
+        return
+    with engine.connect() as c:
+        got = c.scalar(text("SELECT pg_try_advisory_lock(:k)"), {"k": key})
+        try:
+            yield got
+        finally:
+            if got:
+                c.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
 
 
 def get_db():

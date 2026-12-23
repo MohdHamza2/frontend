@@ -18,10 +18,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from . import agent, evals, graph, ingest, parsing, providers, rag, vectorstore
+from . import agent, evals, graph, ingest, parsing, providers, rag, telemetry, vectorstore
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ApiKey, AuditLog, ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, Trace, User, Workspace,
-                 get_db, now)
+                 SessionLocal, get_db, now)
 from .security import (DUMMY_HASH, ROLE_SCOPES, Ctx, audit, check_query_quota, check_upload_quota, client_ip, current, hash_pw, hold, looks_like_injection, make_token, new_api_key,
                        rate_limit, require, revoke, session_claims, verify_pw)
 
@@ -30,8 +30,27 @@ EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 NDJSON = "application/x-ndjson"
 
 
+_orgs = {"n": 0, "at": -1e9}
+
+
+def org_place(ctx: Ctx):
+    """With several organizations, one of them may hold at most half of this process's places for searches and answers
+    (settings.max_busy_requests), so its users cannot leave the others with 503s. A single organization may use them all."""
+    if time.monotonic() - _orgs["at"] > 60:
+        with SessionLocal() as db:
+            _orgs.update(n=db.query(Org).count(), at=time.monotonic())
+    if _orgs["n"] < 2:
+        return lambda: None
+    return hold(f"busy:{ctx.user.org_id}", max(1, settings.max_busy_requests // 2), local=True, who="your organization")
+
+
 def ndjson(gen, ctx: Ctx):
     release = hold(f"stream:{ctx.user.id}", 4)  # refused with 429 here, before the response starts
+    try:
+        release_org = org_place(ctx)
+    except HTTPException:
+        release()
+        raise
 
     def lines():
         try:
@@ -39,6 +58,7 @@ def ndjson(gen, ctx: Ctx):
                 yield json.dumps(e, default=str) + "\n"
         finally:
             release()
+            release_org()
 
     return StreamingResponse(lines(), media_type=NDJSON, headers={"X-Accel-Buffering": "no", "Cache-Control": "no-store"})
 
@@ -278,7 +298,7 @@ def _create_document(db: Session, ctx: Ctx, ws: Workspace, filename: str, data: 
     db.add(doc)
     db.flush()
     ingest.store_file(doc, data)
-    job = Job(doc_id=doc.id)
+    job = Job(doc_id=doc.id, traceparent=telemetry.traceparent())
     db.add(job)
     db.commit()
     ingest.enqueue(job.id)
@@ -468,7 +488,7 @@ def _owner_or_admin(ctx: Ctx, docs: list[Document], what: str):
 def _start_job(db: Session, doc: Document, kind: str) -> Job:
     if db.query(Job).filter(Job.doc_id == doc.id, Job.status.in_(["queued", "running"])).first():
         raise HTTPException(409, "A job is already running for this document")
-    job = Job(doc_id=doc.id, kind=kind)
+    job = Job(doc_id=doc.id, kind=kind, traceparent=telemetry.traceparent())
     db.add(job)
     db.commit()
     ingest.enqueue(job.id)
@@ -650,7 +670,11 @@ def explore(body: ExploreIn, ctx: Ctx = Depends(require("query")), db: Session =
     ws, tr = get_ws(db, ctx, body.workspace_id), rag.Tracer()
     check_query_quota(db, db.get(Org, ctx.user.org_id))
     cfg = rag.ws_config(ws, _overrides(ctx, ws, body.config))
-    out = rag.retrieve(db, ctx, ws, body.query, cfg, tr, _readable_ids(db, ctx, ws, body.doc_ids), explore=True)
+    release = org_place(ctx)
+    try:
+        out = rag.retrieve(db, ctx, ws, body.query, cfg, tr, _readable_ids(db, ctx, ws, body.doc_ids), explore=True)
+    finally:
+        release()
     trim = lambda xs: [{k: v for k, v in x.items() if k not in ("context", "parent_id")} for x in xs]  # noqa: E731
     trace_id = tr.save(db, ctx, "search", ws.id, body.query, cfg=cfg, abstained=not out["results"])
     return {"query": out["query"], "class": out["class"], "queries": out["queries"], "facts": out["facts"], "config": cfg, "spans": tr.spans, "trace_id": trace_id,

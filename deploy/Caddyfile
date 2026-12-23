@@ -1,9 +1,22 @@
 # Entry point of the compose stack. SITE_ADDRESS=:80 serves plain HTTP; set it to a public host name
-# (and publish ports 80 and 443) and Caddy obtains and renews a TLS certificate for it.
+# (and publish ports 80 and 443) and Caddy obtains and renews a TLS certificate for it and redirects HTTP to HTTPS.
 # Caddy replaces any X-Forwarded-For a client sends with the address it actually saw, which is what
 # the API's rate limits and audit log rely on (TRUSTED_PROXY_HOPS=1).
+# Keep this file free of a global options block: deployments that need one (a load balancer in front, another
+# certificate authority) put it in their own file and import this one, as deploy/test/ does.
 {$SITE_ADDRESS::80} {
 	encode zstd gzip
+	header {
+		# browsers act on this only over HTTPS
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		# the UI is served from this origin and talks only to it; Next.js needs inline scripts and styles
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+		-Server
+	}
 	# The API refuses large bodies from their Content-Length; this also stops one sent without that header.
 	@upload path /api/v1/documents/upload-doc
 	@rest not path /api/v1/documents/upload-doc
@@ -15,7 +28,18 @@
 	}
 	@api path /api/v1/* /health
 	handle @api {
-		reverse_proxy backend:8000 {
+		# a caller must not pick the trace id or sampling of our traces, nor have its baggage forwarded to the model provider
+		request_header -traceparent
+		request_header -tracestate
+		request_header -baggage
+		reverse_proxy {
+			# every API replica, re-resolved as they come and go (docker compose --scale backend=N)
+			dynamic a backend 8000 {
+				refresh 5s
+			}
+			lb_policy least_conn
+			lb_try_duration 5s
+			fail_duration 10s # a replica that refuses connections is skipped for this long
 			flush_interval -1 # answers stream as NDJSON
 		}
 	}

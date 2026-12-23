@@ -29,7 +29,8 @@ def _check_zip(data: bytes):
 def _check_image(data: bytes):
     from PIL import Image
     try:
-        w, h = Image.open(io.BytesIO(data)).size  # header only, nothing is decoded yet
+        # header only, nothing is decoded yet; formats: Pillow's other decoders are never offered uploaded bytes
+        w, h = Image.open(io.BytesIO(data), formats=IMAGE_FORMATS).size
     except Image.DecompressionBombError:  # Pillow's own hard limit, far above ours
         w = h = MAX_PIXELS
     except Exception:
@@ -44,6 +45,7 @@ def _render(page, scale: float):
 
 CODE_EXT = {"py", "js", "ts", "tsx", "jsx", "java", "go", "rs", "c", "cpp", "h", "cs", "rb", "php", "sql", "sh", "yaml", "yml", "json"}
 IMAGE_EXT = {"png", "jpg", "jpeg", "webp", "bmp", "tiff"}
+IMAGE_FORMATS = ["PNG", "JPEG", "WEBP", "BMP", "TIFF", "GIF", "MPO"]  # the above plus what office files embed
 SUPPORTED = {"pdf", "docx", "pptx", "xlsx", "csv", "html", "htm", "txt", "md"} | CODE_EXT | IMAGE_EXT
 # magic bytes for the binary formats; a renamed .exe must not pass as a .pdf
 MAGIC = {"pdf": b"%PDF", "docx": b"PK", "pptx": b"PK", "xlsx": b"PK", "png": b"\x89PNG", "jpg": b"\xff\xd8", "jpeg": b"\xff\xd8"}

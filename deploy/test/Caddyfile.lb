@@ -1,0 +1,4 @@
+# Test only: stands in for a load balancer in front of the stack's own proxy.
+:80 {
+	reverse_proxy proxy:80
+}

@@ -1,0 +1,10 @@
+# For the proxy-chain test, and the shape of a real deployment behind a load balancer: tell Caddy which upstream addresses
+# are proxies it may believe, import the shipped file, and set TRUSTED_PROXY_HOPS=2 on the API.
+# The test trusts all private ranges because its balancer gets a random Docker address. IN PRODUCTION LIST ONLY THE
+# BALANCER'S OWN ADDRESS: anything else in a trusted range that can reach this proxy can forge the client address.
+{
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+import /etc/caddy/Caddyfile.shipped

@@ -1,20 +1,26 @@
 # Deployment
 
-This describes the compose stack in this repository: what it runs, how to operate it, and what was actually verified. It is sized for a controlled pilot on one machine, not for a multi-node production service.
+This describes the compose stack in this repository: what it runs, how to operate it, and what was actually verified. It runs on one Docker host; the API and the workers can be scaled within that host. Running it across several hosts is not covered (see *Verified, and not*).
 
 ## What runs
 
 | Service | Image | Role | Data |
 |---|---|---|---|
-| `proxy` | `caddy:2-alpine` | The only published port. Sends `/api/v1/*` and `/health` to the API and everything else to the web UI. Overwrites `X-Forwarded-For` | `caddy-data` (certificates) |
+| `proxy` | `caddy:2-alpine` | The only published port. TLS, security headers, request-size limits. Sends `/api/v1/*` and `/health` to the API replicas and everything else to the web UI. Overwrites `X-Forwarded-For` | `caddy-data` (certificates) |
 | `frontend` | built from `Dockerfile` | Next.js web UI | none |
-| `backend` | built from `backend/Dockerfile` | API, indexing workers, retrieval models | `backend-data`: stored files, table files, model cache |
-| `db` | `postgres:16-alpine` | Users, documents, chunks, conversations, traces, audit log | `db-data` |
+| `backend` | built from `backend/Dockerfile` | API. Any number of replicas | `backend-data` (shared with the workers) |
+| `worker` | same image as `backend` | Indexing and graph jobs, taken from the `jobs` table. Any number of replicas | `backend-data`: stored files, table files, model cache |
+| `db` | `postgres:16-alpine` | Users, documents, chunks, jobs, conversations, traces, audit log | `db-data` |
 | `qdrant` | `qdrant/qdrant:v1.21.0` | Dense and sparse vectors | `qdrant-data` |
+| `redis` | `redis:7-alpine` | Rate limits and per-user slots shared by the API replicas. Holds nothing that must survive a restart | none |
 
-`backend` waits for `db` and `qdrant` to be healthy, applies database migrations, then reports healthy itself; `frontend` waits for `backend`. Redis and Celery are not part of this system: indexing jobs are rows in PostgreSQL, run by a thread pool inside the API process.
+Start order: `db`, `qdrant` and `redis` must be healthy before `backend` and `worker` start; those apply database migrations (under a lock, so replicas starting together do it once) and then report healthy; `frontend` waits for `backend`.
 
 The language model is not in the stack. The API calls an OpenAI-compatible endpoint (`LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`); the default is Ollama on the Docker host.
+
+Two networks: the proxy and the web UI are on the default one with the API; `db`, `qdrant`, `redis` and the monitoring services are on `data`, which only the API and the workers also join. A compromised proxy or UI container cannot open a connection to the stores.
+
+With `--profile monitoring` four more services run, all bound to 127.0.0.1: `prometheus`, `alertmanager`, `grafana`, `jaeger` (see *Monitoring*).
 
 ## Configuration
 
@@ -25,38 +31,101 @@ Put these in an env file that is not committed and pass it with `docker compose 
 | `JWT_SECRET` | yes | Long random string. Changing it signs everyone out |
 | `POSTGRES_PASSWORD` | yes | Letters and digits only (it is placed in a URL). Fixed when the database volume is first created |
 | `STORAGE_ENCRYPTION_KEY` | recommended | Encrypts stored originals. Losing it makes them unreadable; changing it later does not re-encrypt existing files |
-| `COOKIE_SECURE` | with TLS | `true` once the site is served over HTTPS |
-| `SITE_ADDRESS` | for TLS | Public host name. Caddy then obtains and renews a certificate; publish ports 80 and 443 on `proxy` instead of `FRONTEND_PORT` |
-| `FRONTEND_PORT` | no | Published HTTP port, default 3000 |
+| `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD` | first start | Creates the admin at startup so sign-up is never open (see *First start*) |
+| `SITE_ADDRESS`, `HTTP_PORT`, `HTTPS_PORT`, `COOKIE_SECURE` | for TLS | See *TLS* |
+| `FRONTEND_PORT` | no | Published HTTP port when TLS is not used, default 3000 |
+| `BACKEND_REPLICAS`, `WORKER_REPLICAS` | no | Default 1 each. Kept across restarts, backups and restores, unlike `--scale` |
+| `MODEL_THREADS` | no | CPU threads one embedding or reranking call uses, default 4. Keep (API replicas + workers) x this at or below the number of cores |
+| `INGEST_WORKERS` | no | Job threads per worker container, default 2 |
 | `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | no | Answer model endpoint |
 | `ALLOW_REGISTRATION` | no | Leave `false` unless strangers should be able to create organizations |
-| `TRUSTED_PROXY_HOPS` | no | 1 for this stack. With a load balancer in front of `proxy`, set it to 2 **and** list the balancer under `trusted_proxies` in `deploy/Caddyfile`, so Caddy appends to `X-Forwarded-For` instead of replacing it (not tested here). Too high a value lets callers fake their address; too low makes every caller share one rate-limit bucket |
+| `TRUSTED_PROXY_HOPS` | no | 1 for this stack. See *Behind a load balancer* |
+| `RATE_LIMIT_PER_MIN` | no | Requests per user per minute, default 300 |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | no | Where traces are sent, e.g. `http://jaeger:4318` with the monitoring profile. Empty: no traces are exported |
+| `GRAFANA_PASSWORD` | with monitoring | Grafana admin password. Set it; the default is `admin` |
 
 Chunk text, table files and the vector index are not encrypted by the application; use an encrypted disk for the Docker volumes if that is required.
 
 ## First start
 
 ```bash
-docker compose --env-file prod.env up --build -d
-docker compose --env-file prod.env ps        # every service should be "healthy" or "running"
+docker compose --env-file prod.env up --build -d --wait
+docker compose --env-file prod.env ps        # every service "healthy" or "running"
+BASE=http://localhost:3000 EMAIL=<admin> PASSWORD=<password> deploy/test/smoke.sh
 ```
 
-Open the site and sign up: the first account creates the organization and is its admin. Sign-up then closes; add people under *Administration*. The first start downloads about 250 MB of retrieval models into `backend-data`.
+Set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` in the env file for the first start: the admin account is created at startup and sign-up is closed from the beginning. The two variables can be removed afterwards (change the password under *Settings*). Without them the first person to open the site creates the organization and is its admin.
 
-On a host that is reachable before you are, do not leave that to whoever arrives first: set `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` in the env file for the first start. The admin account is created at startup, sign-up is closed from the beginning, and the two variables can be removed afterwards (change the password under *Settings*).
+The first start downloads about 250 MB of retrieval models from the Hugging Face hub into `backend-data`; later starts load them from there and need no internet access for it. `smoke.sh` signs in, uploads a file, waits for a worker to index it, asks a question and checks the cited answer; it needs only `sh` and `curl`.
 
-After editing `deploy/Caddyfile`, run `docker compose --env-file prod.env restart proxy`; the proxy does not pick up the file on its own. If you replace Caddy with another proxy, give it the same request-size limits: the API only checks sizes that are declared in a `Content-Length` header.
+After editing `deploy/Caddyfile`, run `docker compose --env-file prod.env restart proxy`; the proxy does not pick up the file on its own. If you replace Caddy with another proxy, give it the same request-size limits and security headers: the API only checks sizes that are declared in a `Content-Length` header.
+
+## TLS
+
+```
+SITE_ADDRESS=rag.example.com
+HTTP_PORT=80
+HTTPS_PORT=443
+COOKIE_SECURE=true
+```
+
+With a host name in `SITE_ADDRESS`, Caddy obtains a certificate over ACME (Let's Encrypt by default), renews it, redirects HTTP to HTTPS and sends HSTS. Ports 80 and 443 must be reachable from the internet for the challenge. `COOKIE_SECURE=true` marks the session cookie `Secure`.
+
+`deploy/test/tls_check.sh` verifies this path without a public host name: it starts the stack with a local ACME test authority (Pebble), lets the proxy obtain a certificate for `rag.test` over HTTP-01, and checks the certificate chain, the redirect, HSTS and the other headers, that TLS 1.1 is refused and TLS 1.3 works, and that the cookie is `Secure` and `HttpOnly`. What it cannot show is issuance by Let's Encrypt itself for your host name and your firewall.
+
+The proxy sends: `Strict-Transport-Security`, `Content-Security-Policy` (scripts, styles, images, fonts and connections from this origin only; inline scripts and styles are allowed because Next.js emits them), `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, and no `Server` header. Because inline scripts are allowed, the policy does not stop a script injected into a page; it does stop framing, loading code from other sites and sending data to them. The proxy also removes `traceparent`, `tracestate` and `baggage` from incoming requests, so callers cannot choose trace ids or have their baggage forwarded to the model provider.
+
+### Behind a load balancer
+
+The API takes the client address (used for sign-in limits and the audit log) from `X-Forwarded-For`, trusting as many hops as it is told. With only this stack's proxy: `TRUSTED_PROXY_HOPS=1`, and Caddy overwrites the header, so a caller cannot forge it. With a load balancer in front: mount a Caddyfile that names the balancer under `trusted_proxies` and imports the shipped one, and set `TRUSTED_PROXY_HOPS=2`. `deploy/test/Caddyfile.behind-lb` shows the shape, but it trusts every private address because the test's balancer gets a random one; list only your balancer's own address, since anything else in a trusted range that can reach the proxy could forge client addresses. Too high a value lets callers fake their address; too low makes every caller share one bucket. `deploy/test/proxy_check.sh` checks both arrangements with clients on distinct addresses.
+
+## Scaling on one host
+
+```
+BACKEND_REPLICAS=2
+WORKER_REPLICAS=3
+```
+
+- **API replicas** share rate limits and per-user slots through Redis. The proxy finds replicas by DNS every 5 seconds, sends each request to the replica with the fewest open connections, and retries on another replica when one does not answer.
+- **Workers** take jobs from the `jobs` table. A job whose worker dies is taken over by another when its lease (120 s) runs out; a worker stopped cleanly hands its jobs back at once.
+- **Model calls run one at a time inside a process**, so capacity for reranked search and for indexing grows with the number of containers, as long as CPU cores are free. One reranked search costs about half a second of one container's time.
+- **Overload**: each API replica works on at most 8 searches and answers at a time (`MAX_BUSY_REQUESTS`). A further request waits up to 3 seconds and is then refused with 503 and `Retry-After`, instead of queueing without limit. When there is more than one organization, one organization can hold at most half of a replica's places (its users then get 429), so it cannot leave the others with 503s. A request body that does not arrive within 10 seconds is answered with 408 and never takes a place. When the database or the vector store is down the API also answers 503 at once.
+- **If Redis is down**, each replica counts limits on its own until Redis answers again; nobody is refused because of it.
+
+Measured figures are in *Capacity* below.
 
 ## Backup and restore
 
 ```bash
-ENV_FILE=prod.env deploy/backup.sh backups/2026-12-22      # stops the API for about a minute
-ENV_FILE=prod.env deploy/restore.sh backups/2026-12-22     # replaces the stack's data with the backup
+ENV_FILE=prod.env deploy/backup.sh                       # into backups/<date>-<time>
+ENV_FILE=prod.env deploy/restore.sh backups/20261223-023000
 ```
 
-A backup is three files that belong together: `db.dump` (PostgreSQL, custom format), `qdrant.tgz` (vector index) and `files.tgz` (stored originals and table files). Store the env file with it: a restore needs the same `JWT_SECRET`, `POSTGRES_PASSWORD` and `STORAGE_ENCRYPTION_KEY`.
+A backup is three files that belong together, plus a marker: `db.dump` (PostgreSQL, custom format), `qdrant.tgz` (vector index), `files.tgz` (stored originals and table files) and `complete`, written last. The proxy, UI, API, workers and vector store are stopped for the copy so the three parts agree; on a small data set that is about half a minute. Store the env file with the backup: a restore needs the same `JWT_SECRET`, `POSTGRES_PASSWORD` and `STORAGE_ENCRYPTION_KEY`.
 
-`restore.sh` checks that the three files are present and readable before it deletes anything, and restores the database into an empty one. A restore brings accounts, passwords and API keys back as they were at backup time, so anything revoked or deactivated since then is active again: review *Administration* and *Integrations* afterwards.
+**Schedule** it from cron on the host; `BACKUP_KEEP` prunes all but the newest N finished backups in the same folder (only folders this script named and marked `complete` are ever removed):
+
+```
+30 2 * * *  cd /srv/rag && ENV_FILE=prod.env BACKUP_KEEP=14 deploy/backup.sh >> /var/log/rag-backup.log 2>&1
+```
+
+Copy the folder off the host afterwards; a backup on the same disk does not survive losing the disk. Nothing in this repository does that copy or alerts when a nightly backup is missing: add both to your own monitoring.
+
+**Restore** checks that the three files are present and readable before it replaces anything, and restores the database into an empty one. A backup does not know what was revoked after it was taken, so by default a restore:
+
+- ends every session (everyone signs in again), including sessions that were issued or revoked after the backup;
+- revokes every API key (issue new ones). `KEEP_API_KEYS=1` keeps them, for a move to a new host where nothing was revoked since.
+
+If either revocation fails, the script stops with the stack down and says what to do, instead of starting a stack in which old access still works.
+
+What a restore cannot undo, because it puts the older state back: a password changed after the backup has its older value again; a user who was deactivated, deleted or demoted is back with the older role; document permissions that were tightened are loose again; documents and conversations deleted after the backup exist again. Review *Administration* and the affected documents afterwards.
+
+Backup files are written readable by their owner only. The database dump contains password and key hashes, and whoever has both a backup and `JWT_SECRET` can sign a session for any user in it: keep the two apart from people who should not have that.
+
+**Recovery objectives**, from `deploy/test/backup_drill.sh` (it takes three backups, loses a document, restores twice, and checks all of the above):
+
+- Recovery point: the time of the last backup. Everything after it is lost; there is no continuous archiving.
+- Recovery time: 29 s from starting `restore.sh` to a healthy stack, measured on a data set of a few documents (a 1 MB backup). It grows with data size; measure it on your own data before relying on it.
 
 If only the vector index is lost, it can be rebuilt without a backup: start with an empty `qdrant-data` volume and use *Re-index* on each document; the text and files are in PostgreSQL and `backend-data`.
 
@@ -64,25 +133,102 @@ Deleting a document removes its file, chunks, vectors, table files and its quote
 
 ## Monitoring
 
-- `GET /health` returns 200 with `{"status": "ok"}` when the database and the vector store answer, and 503 with the failing part marked `false` otherwise. `llm` reports whether the model endpoint is reachable; it does not affect the status code, because search still works without it.
-- Logs are one JSON object per line on stdout (`docker compose logs backend`), with a request id, method, path, status and duration. The same id is in the `X-Request-ID` response header.
-- Every question, search and indexing job is stored as a trace with per-stage timings, token counts and errors (*Traces* and *Analytics* in the UI, `/api/v1/traces` for export). There is no OpenTelemetry export.
-- A failed request shows the user a short reference; an admin finds the full error under that reference in *Traces*.
-- Indexing jobs that fail are retried up to `INGEST_MAX_ATTEMPTS` times, then marked failed with the reason on the document. Jobs interrupted by a restart resume on the next start.
+```bash
+docker compose --env-file prod.env --profile monitoring up -d
+```
 
-## Sizing and limits
+| Service | Address (localhost only) | Use |
+|---|---|---|
+| Grafana | `127.0.0.1:3200` | Dashboard *Knowledge platform overview*: traffic, errors, latency by stage, model provider, job queue, dependencies |
+| Prometheus | `127.0.0.1:9390` | Metrics and alert rules (`deploy/monitoring/alerts.yml`) |
+| Alertmanager | `127.0.0.1:9393` | Receives alerts. **It notifies nobody until you add a receiver** in `deploy/monitoring/alertmanager.yml` |
+| Jaeger | `127.0.0.1:16686` | Traces, when `OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318` |
 
-- One `backend` container. The rate limiter and the indexing pool live in its memory, so running several replicas needs a shared limiter and a job queue first.
-- Indexing is CPU-bound on the embedding model. `INGEST_WORKERS` (default 2) sets how many documents are processed in parallel; measured figures are in `PROGRESS.md`.
-- Reranking costs roughly a second per question on CPU.
+These have no authentication of their own beyond Grafana's password, which is why they listen on localhost only: reach them through an SSH tunnel or put your own authenticated proxy in front. Jaeger here keeps traces in memory; it is for looking at recent requests, not an archive.
+
+- **Metrics**: `/metrics` on each API replica and port 9100 on each worker, inside the compose network only; the proxy does not route them.
+- **Alerts** (eight, each with a section in `docs/runbooks.md`): API down, error rate, dependency down, model provider failing, job queue stuck, jobs failing, search slow, shared limits unavailable.
+- **Health**: `GET /health` returns 200 when the database and the vector store answer and 503 otherwise, with each part marked. `llm` and `redis` are reported but do not change the status code, because search works without the model and limits fall back without Redis.
+- **Logs**: one JSON object per line on stdout (`docker compose logs backend worker`) with the process, request id (`X-Request-ID` in the response) and trace id.
+- **Per-question traces** (what was retrieved, cited, how long each stage took, tokens, errors) are stored in the database and shown under *Traces* and *Analytics*. A failed request shows the user a short reference; an admin finds the full error under that reference.
+- **Jobs** that fail are retried up to `INGEST_MAX_ATTEMPTS` times, then marked failed with the reason on the document.
+
+## Capacity
+
+Measured on one laptop (20 logical cores, 32 GB; Docker Desktop with 15 GB), everything on the same machine including the load generator and the model server, 5,113 documents (17,500 chunks) indexed, PostgreSQL + Qdrant server + Redis, `MODEL_THREADS=4`. The load generator is open loop (`backend/benchmarks/loadtest.py`): requests are sent on schedule whether or not earlier ones have returned, and latency counts from when a request was due, so queueing shows up in the figures. Each step ran 30 to 40 seconds: these are short runs on a shared machine, good for the shape and the order of magnitude, not a sizing guarantee.
+
+**Search without reranking** (hybrid dense + BM25), 2 API replicas:
+
+| Offered per second | Served per second | p50 | p95 | p99 | Refused (503) |
+|---|---|---|---|---|---|
+| 20 | 20.0 | 80 ms | 108 ms | 133 ms | 0 |
+| 40 | 40.0 | 62 ms | 107 ms | 133 ms | 0 |
+| 80 | 75.8 | 204 ms | 1.9 s | 3.0 s | 2% |
+| 120 | 62 | 2.0 s | 8.4 s | 12.9 s | overloaded: the load generator itself could not keep up |
+
+**Search with the default configuration** (hybrid + cross-encoder reranking of 30 candidates):
+
+| API replicas | Offered per second | Served per second | p50 | p95 | Refused (503) |
+|---|---|---|---|---|---|
+| 2 | 2 | 2.0 | 527 ms | 642 ms | 0 |
+| 2 | 3 | 3.0 | 618 ms | 865 ms | 0 |
+| 2 | 4 | 3.5 | 3.0 s | 6.2 s | 1 of 160 |
+| 2 | 8 | 3.5 | 5.1 s | 8.7 s | 48% |
+| 4 | 3 | 3.0 | 647 ms | 757 ms | 0 |
+| 4 | 4 | 3.9 | 1.9 s | 2.8 s | 0 |
+| 4 | 8 | 4.3 | 7.8 s | 11.6 s | 35% |
+
+Reading: reranking is what a search costs. Without it two replicas serve 40 searches a second at about 100 ms; with it they serve 3 a second, and doubling the replicas added only about 20% on this machine because the CPU was already the limit. Past capacity the excess is refused with 503 while the accepted requests slow down to several seconds; nothing fails with 500 and latency does not grow without bound.
+
+**Answers** (retrieval, reranking and generation by `qwen3:8b` on the same machine's GPU), one question every 5 seconds for a minute: 12 of 12 answered, p50 2.8 s, slowest 13.8 s (the first, which loaded the model). Answer throughput is set by the model server, not by this stack, and was not pushed further.
+
+**Indexing** (SciFact abstracts, 3.5 chunks each; queue filled first, then workers started):
+
+| Worker containers | Documents per second | CPU per worker |
+|---|---|---|
+| 1 | 8.6 | about 4 cores |
+| 3 | 20.1 | about 4 cores |
+| 5 | 17.6 (a 68-second run that includes the workers' start-up) | about 3.5 cores |
+
+No job failed in any run (3,700 documents). Memory: 400 to 520 MB per API or worker container, 130 MB PostgreSQL, 155 MB Qdrant, 4 MB Redis.
+
+**What the tuning in this stack changed**, same test before and after (2,413 documents): before, each model call used one thread per core, the database pool was smaller than the request threads, and nothing bounded the work in progress. Search without reranking at 40 per second went from 53% answered with p95 61 s and HTTP 500s to 100% answered with p95 103 ms; default search at 1 per second from p50 11.6 s to p50 0.5 s; indexing with three workers from 3.0 to 20.1 documents per second.
+
+**Failures injected under a steady 8 searches per second** (2 replicas, 20-second windows):
+
+| Failure | Effect on requests |
+|---|---|
+| One of two API replicas killed | None failed. One request took 3.3 s (retried on the other replica) |
+| Redis stopped | None failed. The slowest 1% waited about 4 s once, then limits were counted per replica |
+| Vector store stopped | 158 of 160 refused with 503 within milliseconds; normal again within seconds of its restart, without restarting the API |
+| Database stopped | 157 of 160 refused with 503, one timed out; normal again after its restart (4 more 503s in the first seconds) |
+| A worker killed while indexing | Its job was finished by the other worker on the second attempt (`deploy/test/worker_failover.sh`) |
+
+## Limits
+
 - Organization quotas (documents, storage, questions per day) are soft under concurrency: simultaneous requests at the limit can exceed it by a few.
 - Request bodies are limited to 2 MB (the upload route: `MAX_UPLOAD_MB`, default 50). The proxy enforces the same for bodies sent without a length; raise `MAX_UPLOAD_BODY` (default `60MB`) together with `MAX_UPLOAD_MB`.
-- One account can have four answers streaming and two URL imports running at a time; further ones get HTTP 429. The API has 40 worker threads, so about ten people can stream at their personal maximum at once.
-- Sign-in is limited to 10 attempts a minute per address and account and 60 per address. Behind network address translation (an office gateway, Docker Desktop) everyone shares the per-address figure.
+- One account can have four answers streaming and two URL imports running at a time; further ones get HTTP 429.
+- Sign-in is limited to 10 attempts a minute per address and account and 60 per address.
 - OCR stops after 300 pages or images of one document; the rest of a larger scan is indexed without text and the document shows a warning.
+- Finished jobs are kept in the `jobs` table as history; nothing prunes them.
+- A job that runs for more than two hours (`JOB_MAX_SECONDS`) is treated as hung: its lease is left to run out and another worker starts it again.
+- Job leases are compared with each worker's own clock. On one host that is one clock; across hosts the clocks would have to agree to well within the lease (120 s).
+- Redis has no password; it is reachable only from the API and worker containers and holds only counters.
 
 ## Verified, and not
 
-Verified on Docker Desktop for Windows (details and numbers in `PROGRESS.md`): build and start from empty volumes; migrations on PostgreSQL; sign-up, indexing, cited answers and refusals through the proxy; a caller-supplied `X-Forwarded-For` is ignored; stopping and starting `qdrant` and `db` degrades and recovers `/health` without restarting the API; data survives a full restart; backup, wipe of all volumes, restore, and a correct cited answer afterwards.
+Each line names the script that checks it; all were run on Docker Desktop for Windows on one laptop, and the first and third lines also run in CI on GitHub's Ubuntu machines (results in `PROGRESS.md`).
 
-Not verified: TLS issuance (needs a public host name), a Linux host, more than one machine, sustained load, and operation without Docker Desktop's network translation (there every client appears as the Docker gateway address, so per-address limits were exercised but not with distinct real addresses).
+| What | How |
+|---|---|
+| Build and start from empty volumes, health checks, migrations, cited answer | `deploy/test/smoke.sh`, `deploy/test/linux_host_check.sh` |
+| A clean Linux Docker engine, a crashed API container, a host reboot | `deploy/test/linux_host_check.sh` |
+| A worker killed while indexing | `deploy/test/worker_failover.sh` |
+| TLS by ACME, redirect, headers, protocol versions, cookie flags | `deploy/test/tls_check.sh` |
+| Client address behind one proxy and behind two | `deploy/test/proxy_check.sh` |
+| Backup, pruning, damaged backup refused, restore, sessions and keys revoked | `deploy/test/backup_drill.sh` |
+| Load, overload and failures under load | `backend/benchmarks/loadtest.py` (figures above) |
+| Alerting | A stopped vector store raised `DependencyDown` in Alertmanager after 159 s and cleared after restart |
+
+Not verified: certificate issuance by a public authority for a real host name; a long-lived server of your own (the stack was deployed on GitHub's Ubuntu machines by CI and on a clean Linux engine on a laptop); more than one host; load for longer than a few minutes or from real users; delivery of alerts to a person; a restore of a large data set.
