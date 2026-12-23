@@ -174,7 +174,7 @@ def _chat(db, ctx, ws, tr, query, history, cfg, doc_ids, session):
         yield _ev(type="content", content=answer)
         yield _finish(db, ctx, ws, tr, "chat", query, answer, [], cfg, session, abstained=False, conf=1.0)
         return
-    yield _ev(type="sources", sources=rag.public_sources(results), query=r["query"], query_class=r["class"])
+    yield _ev(type="sources", sources=rag.public_sources(results), query=r["query"], query_class=r["class"], images=r["images"])
     if not results:  # abstain without spending an LLM call
         answer = rag.ABSTAIN + " No passage in the documents you can access was relevant enough."
         yield _ev(type="content", content=answer)
@@ -186,7 +186,7 @@ def _chat(db, ctx, ws, tr, query, history, cfg, doc_ids, session):
         for delta in providers.chat_stream(rag.build_messages(r["query"], results, history, r["facts"]), cfg.get("llm_model") or "", usage=tr.usage):
             parts.append(delta)
             yield _ev(type="content", content=delta)
-    yield _finish(db, ctx, ws, tr, "chat", query, "".join(parts).strip(), results, cfg, session)
+    yield _finish(db, ctx, ws, tr, "chat", query, "".join(parts).strip(), results, cfg, session, {"images": r["images"]} if r["images"] else None)
 
 
 def _research(db, ctx, ws, tr, query, history, cfg, doc_ids, session):

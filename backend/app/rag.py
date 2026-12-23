@@ -10,7 +10,8 @@ from contextlib import contextmanager
 from sqlalchemy.orm import Session
 
 from . import providers, telemetry, vectorstore
-from .config import DEFAULT_RETRIEVAL
+from .config import DEFAULT_RETRIEVAL, settings
+from .parsing import VISUAL_ONLY
 from .db import Chunk, Document, Trace, Workspace
 from .security import Ctx
 
@@ -121,7 +122,7 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
              history: list[dict] | None = None, explore: bool = False) -> dict:
     """Permission-aware retrieval. With explore=True every intermediate stage is returned for the Search Explorer."""
     model, cls = cfg.get("llm_model") or "", classify(query)
-    out = {"query": query, "class": cls, "queries": [query], "results": [], "facts": [], "stages": {}}
+    out = {"query": query, "class": cls, "queries": [query], "results": [], "facts": [], "images": [], "stages": {}}
     if cls == "chitchat" and not explore:
         return out
     q = query
@@ -159,6 +160,15 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
             else vectorstore.search(cfg["mode"], dense[0], sparse[0], flt, n)
         s["hits"] = len(fused)
 
+    visual: dict[str, float] = {}  # pictures that look like the question, by chunk
+    if cfg.get("visual") and settings.visual_search:
+        with tr.span("visual") as s:
+            hits = vectorstore.search_images(providers.embed_image_query(q), flt, 8)
+            visual = {h["chunk_id"]: h["score"] for h in hits if h["score"] >= settings.visual_min_score}
+            have = {h["chunk_id"] for h in fused}
+            fused += [{"chunk_id": i, "score": sc, "via": "visual"} for i, sc in visual.items() if i not in have]
+            s["hits"] = len(visual)
+
     linked_ids: set[str] = set()  # chunks the knowledge graph points to, whether or not the search also found them
     if cfg["graph"]:
         from .graph import graph_search
@@ -177,12 +187,18 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
         c = chunks.get(h["chunk_id"])
         if not c or c.doc_id not in docs or not can_read(ctx, docs[c.doc_id]):  # defence in depth on top of the Qdrant filter
             continue
+        if c.id in visual:
+            out["images"].append({"chunk_id": c.id, "doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "page": c.page,
+                                  "score": round(visual[c.id], 4), "text": "" if c.text == VISUAL_ONLY else c.text[:300]})
+        if c.text == VISUAL_ONLY:  # shown as a picture; there is no text to rank, ground an answer on or cite
+            continue
         key = _norm(c.text)
         if key in seen:
             continue
         seen.add(key)
         cands.append({"chunk_id": c.id, "doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "page": c.page, "section": c.section,
                       "kind": c.kind, "text": c.text, "parent_id": c.parent_id, "score": round(h["score"], 4), "via": h.get("via", cfg["mode"])})
+    out["images"].sort(key=lambda x: -x["score"])
     if explore:
         out["stages"]["fused"] = [dict(x) for x in cands]
         for k in ("dense", "sparse"):  # same database permission re-check as the final results: the index payload alone is not trusted
@@ -323,6 +339,17 @@ def confidence(results: list[dict], ver: dict) -> float:
     top = results[0].get("rerank", 0.5)
     cc = ver["citation_correctness"]
     return round(top * (0.4 if cc is None else 0.5 + 0.5 * cc), 2)
+
+
+def similar_images(db: Session, ctx: Ctx, ws: Workspace, image: bytes, limit: int = 12) -> list[dict]:
+    """Pictures that look like the given one, with the text read from them. Same permission filter and re-check as retrieve."""
+    flt = vectorstore.build_filter(ctx.user.org_id, ws.id, ctx.principals)
+    hits = vectorstore.search_images(providers.embed_images([image])[0], flt, limit)
+    chunks = {c.id: c for c in db.query(Chunk).filter(Chunk.id.in_({h["chunk_id"] for h in hits}))} if hits else {}
+    docs = {d.id: d for d in db.query(Document).filter(Document.id.in_({c.doc_id for c in chunks.values()}))} if chunks else {}
+    return [{"chunk_id": c.id, "doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "page": c.page, "score": round(h["score"], 4),
+             "text": "" if c.text == VISUAL_ONLY else c.text[:300]}
+            for h in hits if (c := chunks.get(h["chunk_id"])) and c.doc_id in docs and can_read(ctx, docs[c.doc_id])]
 
 
 def public_sources(results: list[dict]) -> list[dict]:

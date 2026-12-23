@@ -678,7 +678,30 @@ def explore(body: ExploreIn, ctx: Ctx = Depends(require("query")), db: Session =
     trim = lambda xs: [{k: v for k, v in x.items() if k not in ("context", "parent_id")} for x in xs]  # noqa: E731
     trace_id = tr.save(db, ctx, "search", ws.id, body.query, cfg=cfg, abstained=not out["results"])
     return {"query": out["query"], "class": out["class"], "queries": out["queries"], "facts": out["facts"], "config": cfg, "spans": tr.spans, "trace_id": trace_id,
-            "stages": {k: trim(v) for k, v in out["stages"].items()}, "final": trim(out["results"])}
+            "stages": {k: trim(v) for k, v in out["stages"].items()}, "final": trim(out["results"]), "images": out["images"]}
+
+
+@r.post("/search/image")
+def search_by_image(file: UploadFile = File(...), workspace_id: int | None = Form(None), ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
+    """Pictures in the knowledge base that look like the uploaded one."""
+    if not settings.visual_search:
+        raise HTTPException(404, "Image search is not switched on (VISUAL_SEARCH)")
+    ws = get_ws(db, ctx, workspace_id)
+    check_query_quota(db, db.get(Org, ctx.user.org_id))
+    data = file.file.read(settings.max_upload_mb * 1024 * 1024 + 1)
+    if len(data) > settings.max_upload_mb * 1024 * 1024:
+        raise HTTPException(413, "The image is too large")
+    try:
+        parsing._check_image(data)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    tr, release = rag.Tracer(), org_place(ctx)
+    try:
+        with tr.span("visual"):
+            images = rag.similar_images(db, ctx, ws, data)
+    finally:
+        release()
+    return {"images": images, "trace_id": tr.save(db, ctx, "search", ws.id, f"[image] {file.filename or ''}"[:200], abstained=not images)}
 
 
 class CompareIn(BaseModel):

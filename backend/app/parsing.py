@@ -60,6 +60,7 @@ class Element:
     kind: str = "text"  # text | table | code | image
     rows: list | None = None  # raw rows for tables that also go to the structured (SQL) store
     name: str = ""
+    image: bytes | None = None  # a small PNG of the picture, when image search is on
 
 
 @dataclass
@@ -69,8 +70,11 @@ class Parsed:
     warnings: list[str] = field(default_factory=list)
     parser: str = ""
     ocr_runs: int = 0
+    pictures: int = 0
 
 
+MAX_PICTURES = 200  # per document, for the image index
+VISUAL_ONLY = "[Image without readable text]"  # the text of a picture that has no OCR text and no caption: found by its looks only
 MAX_OCR = 300  # per document: a scanned book is fine, a file built to keep an indexing worker busy for hours is not
 
 
@@ -108,6 +112,42 @@ _HEAD = re.compile(r"^(\d+(\.\d+)*\.?\s+\S.{0,70}|[A-Z][A-Z0-9 &/,\-]{3,60})$")
 
 def _is_heading(line: str) -> bool:
     return bool(_HEAD.match(line)) and not line.endswith((".", ",", ";", ":"))
+
+
+def _thumb(pil_or_bytes, out: Parsed) -> bytes | None:
+    """A picture for the image index: small (the model looks at 224 px) and counted against the document's limit."""
+    if not settings.visual_search or out.pictures >= MAX_PICTURES:
+        return None
+    from PIL import Image
+    try:
+        pil = Image.open(io.BytesIO(pil_or_bytes), formats=IMAGE_FORMATS) if isinstance(pil_or_bytes, bytes) else pil_or_bytes
+        pil = pil.convert("RGB")
+        pil.thumbnail((448, 448))
+    except Exception:
+        return None
+    out.pictures += 1
+    return _png(pil)
+
+
+def _page_pictures(page, out: Parsed, limit: int = 4) -> list[bytes]:
+    """The raster pictures placed on a PDF page (photos, scanned figures, screenshots). Drawn charts are vector paths, not pictures."""
+    import pypdfium2.raw as raw
+    found = []
+    if not settings.visual_search:
+        return found
+    for obj in page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE], max_depth=2):
+        if len(found) >= limit:
+            break
+        try:
+            pil = obj.get_bitmap(render=True).to_pil()
+        except Exception:
+            continue
+        if min(pil.size) < 64:  # rules, icons, bullets
+            continue
+        t = _thumb(pil, out)
+        if t:
+            found.append(t)
+    return found
 
 
 def _png(pil) -> bytes:
@@ -304,12 +344,14 @@ def _pdf(data: bytes, out: Parsed):
             if not pieces and len(text) >= 100:
                 tables.open = None
             if has_image:  # charts / diagrams / screenshots: caption with the VLM so they become retrievable
+                pics = _page_pictures(page, out)
                 try:
                     cap = providers.describe_image(_png(_render(page, 1.5)), f"(page {i + 1})")
                     if cap:
-                        out.elements.append(Element(f"[Figure on page {i + 1}] {cap}", i + 1, section, "image"))
+                        out.elements.append(Element(f"[Figure on page {i + 1}] {cap}", i + 1, section, "image", image=pics.pop(0) if pics else None))
                 except Exception as e:
                     out.warnings.append(f"page {i + 1}: image captioning failed ({e})")
+                out.elements += [Element(VISUAL_ONLY, i + 1, section, "image", image=p) for p in pics]
     finally:
         tables.close()
         pdf.close()
@@ -462,10 +504,11 @@ def _image(data: bytes, out: Parsed, page: int = 1, section: str = ""):
             parts.append("Description: " + cap)
     except Exception as e:
         out.warnings.append(f"image captioning failed ({e})")
-    if parts:
-        out.elements.append(Element("\n".join(parts), page, section, "image"))
+    thumb = _thumb(data, out)
+    if parts or thumb:
+        out.elements.append(Element("\n".join(parts) or VISUAL_ONLY, page, section, "image", image=thumb))
     else:
-        out.warnings.append("image produced no text (no OCR text and no VISION_MODEL configured)")
+        out.warnings.append("image produced no text (no OCR text, no VISION_MODEL and VISUAL_SEARCH is off)")
 
 
 def parse(data: bytes, ext: str) -> Parsed:

@@ -20,7 +20,7 @@ export function useStream() {
         else if (e.type === "status") update((t) => ({ ...t, status: e.stage }));
         else if (e.type === "plan") update((t) => ({ ...t, plan: e.questions }));
         else if (e.type === "tool") update((t) => ({ ...t, tools: [...(t.tools || []), e] }));
-        else if (e.type === "sources") update((t) => ({ ...t, meta: { ...t.meta, sources: e.sources, query: e.query, query_class: e.query_class } }));
+        else if (e.type === "sources") update((t) => ({ ...t, meta: { ...t.meta, sources: e.sources, images: e.images, query: e.query, query_class: e.query_class } }));
         else if (e.type === "content") update((t) => ({ ...t, content: t.content + e.content }));
         else if (e.type === "final") update((t) => ({ ...t, status: undefined, meta: { ...t.meta, ...e } }));
         else if (e.type === "error") update((t) => ({ ...t, status: undefined, error: e.content }));
@@ -89,6 +89,27 @@ function SourceCard({ s, open, onToggle }: { s: J; open: boolean; onToggle: () =
   );
 }
 
+/** Pictures found by what they show (image search). Each opens its document; the score is the picture-to-question similarity. */
+export function Pictures({ images }: { images?: J[] }) {
+  if (!images?.length) return null;
+  return (
+    <div className="space-y-1.5">
+      <div className="text-[11px] uppercase tracking-wider text-neutral-500">Related pictures ({images.length})</div>
+      <ul className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        {images.map((im) => (
+          <li key={im.chunk_id}>
+            <a href={`/documents/${im.doc_id}`} className="block border border-neutral-800 rounded-lg overflow-hidden hover:border-indigo-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src={`/api/v1/documents/${im.doc_id}/pages/${im.page || 1}`} alt={im.text || `Picture from ${im.filename}`} loading="lazy" className="w-full h-28 object-cover bg-white" />
+              <div className="px-2 py-1 text-[11px] text-neutral-400 truncate">{im.filename}{im.page ? ` · p.${im.page}` : ""} · {im.score?.toFixed(2)}</div>
+            </a>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 export function Answer({ turn }: { turn: Turn }) {
   const [open, setOpen] = useState<number | null>(null);
   const [rating, setRating] = useState(0);
@@ -146,6 +167,7 @@ export function Answer({ turn }: { turn: Turn }) {
           <ul className="list-disc pl-4 space-y-0.5">{ver.unsupported.map((u: string) => <li key={u}>{u}</li>)}</ul>
         </div>
       )}
+      <Pictures images={m.images} />
       {sources.length > 0 && (
         <div className="space-y-1.5">
           <div className="text-[11px] uppercase tracking-wider text-neutral-500">Sources ({sources.length})</div>

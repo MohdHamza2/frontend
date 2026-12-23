@@ -50,6 +50,12 @@ class Settings(BaseSettings):
     sparse_model: str = "Qdrant/bm25"
     rerank_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
 
+    # Image search (app/providers.py embed_images): pictures get a CLIP vector of their own, so a question can find a photo,
+    # chart or diagram that has no readable text. Off by default: two more models (about 600 MB) and about 0.1 s a picture.
+    visual_search: bool = False
+    clip_text_model: str = "Qdrant/clip-ViT-B-32-text"
+    clip_vision_model: str = "Qdrant/clip-ViT-B-32-vision"
+    visual_min_score: float = 0.28  # question-to-picture similarity below which a picture is not shown: keeps 82% of true matches, shows a picture for 6% of unrelated questions (benchmarks/RESULTS_VISUAL.md)
     max_upload_mb: int = 50
     # Reverse proxies between the client and this API (the bundled frontend counts as one). 0 = clients connect directly.
     trusted_proxy_hops: int = 0
@@ -109,6 +115,7 @@ DEFAULT_RETRIEVAL = {
     "dynamic_k": True,
     "parent_child": True,
     "graph": False,
+    "visual": True,  # also search pictures by what they show; only where VISUAL_SEARCH is on
     "graph_two_hop": False,  # also follow the entities the first step leads to (multi-hop questions)
     "min_score": 0.002,  # rerank probability below which evidence is dropped (calibrated on benchmarks/, see docs)
     "exclude_suspicious": True,

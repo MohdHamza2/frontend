@@ -26,7 +26,7 @@ from .chunking import chunk
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, SessionLocal, Trace, Triple, Workspace,
                  now, only_one)
-from .parsing import parse
+from .parsing import VISUAL_ONLY, parse
 from .security import looks_like_injection
 
 log = logging.getLogger("ingest")
@@ -188,7 +188,9 @@ def _ingest(db: Session, job: Job, doc: Document):
     db.commit()
     B, written = 32, []
     for s in range(0, len(rows), B):
-        batch = rows[s:s + B]
+        batch = [c for c in rows[s:s + B] if c.text != VISUAL_ONLY]  # a picture without words has nothing for the text index
+        if not batch:
+            continue
         # contextual header: embedding and BM25 both see which document / section the chunk came from
         texts = [f"{doc.filename} | {c.section}\n{c.text}" if c.section else f"{doc.filename}\n{c.text}" for c in batch]
         dense, sparse = providers.embed_dense(texts), providers.embed_sparse(texts)
@@ -198,10 +200,20 @@ def _ingest(db: Session, job: Job, doc: Document):
             "chunk_id": c.id, "org_id": str(doc.org_id), "workspace_id": doc.workspace_id, "doc_id": doc.id, "filename": doc.filename,
             "page": c.page, "kind": c.kind, "acl": doc.acl, "suspicious": c.suspicious}} for c, d, sp in zip(batch, dense, sparse)])
         _progress(db, job, f"Embedding and indexing ({min(s + B, len(rows))}/{len(rows)} chunks)", 0.3 + 0.65 * min(s + B, len(rows)) / len(rows))
+    pics = [(rows[i], k.image) for i, k in enumerate(kids) if k.image]
+    for s in range(0, len(pics), 16):
+        part = pics[s:s + 16]
+        vecs = providers.embed_images([img for _, img in part])
+        db.refresh(doc, ["acl"])
+        written.append(list(doc.acl))
+        vectorstore.upsert_images([{"id": c.id, "vector": v, "payload": {
+            "chunk_id": c.id, "org_id": str(doc.org_id), "workspace_id": doc.workspace_id, "doc_id": doc.id, "filename": doc.filename,
+            "page": c.page, "kind": c.kind, "acl": doc.acl, "suspicious": c.suspicious}} for (c, _), v in zip(part, vecs)])
+        _progress(db, job, f"Indexing pictures ({min(s + 16, len(pics))}/{len(pics)})", 0.96)
     kinds: dict[str, int] = {}
     for k in kids:
         kinds[k.kind] = kinds.get(k.kind, 0) + 1
-    doc.meta = {**doc.meta, "parser": parsed.parser, "warnings": parsed.warnings, "kinds": kinds, "suspicious_chunks": flagged,
+    doc.meta = {**doc.meta, "parser": parsed.parser, "warnings": parsed.warnings, "kinds": kinds, "suspicious_chunks": flagged, "pictures": len(pics),
                 "tables": _store_tables(doc, parsed.elements),
                 "chunking": {"chunk_strategy": cfg["chunk_strategy"], "chunk_size": cfg["chunk_size"], "chunk_overlap": cfg["chunk_overlap"], "parent_child": cfg["parent_child"]}}
     db.refresh(doc, ["acl"])
