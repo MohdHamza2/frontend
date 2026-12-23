@@ -29,7 +29,7 @@ export default function Connectors() {
   const backErr = back.get("error") ? OAUTH_ERRORS[back.get("error")!] || "The sign-in did not complete." : "";
   const backNote = back.get("connected") ? "Connected. Run a sync to bring the documents in." : "";
   // a running sync changes on its own: keep the list fresh while one is going
-  const syncing = (list.data || []).some((c) => c.status === "syncing");
+  const syncing = (list.data || []).some((c) => c.status === "syncing" || c.status === "queued");
   const reload = list.reload;
   useEffect(() => {
     if (!syncing) return;
@@ -73,14 +73,14 @@ export default function Connectors() {
         {list.loading ? <Spinner /> : (
           <Table head={["Name", "Source", "Status", "Last sync", "Result", ""]} rows={(list.data || []).map((c) => [
             c.name, (kinds.data || []).find((k) => k.kind === c.kind)?.label || c.kind,
-            <div key="s" className="space-y-1"><Badge tone={c.connected ? statusTone(c.status === "idle" ? "ok" : c.status === "syncing" ? "processing" : "error") : "amber"}>{c.connected ? c.status : "not connected"}</Badge>
+            <div key="s" className="space-y-1"><Badge tone={c.connected ? statusTone(c.status === "idle" ? "ok" : c.status === "error" ? "error" : "processing") : "amber"}>{c.connected ? c.status : "not connected"}</Badge>
               {c.error && <div className="text-[11px] text-red-300 max-w-xs">{c.error}</div>}</div>,
             fmtDate(c.last_sync),
             <div key="r" className="text-xs text-neutral-400">{c.stats?.listed !== undefined ? `${c.stats.added} new, ${c.stats.updated} changed, ${c.stats.deleted} removed, ${c.stats.failed} failed` : "Never synced"}
               {c.stats?.errors?.length > 0 && <details className="mt-1"><summary className="cursor-pointer text-amber-300">{c.stats.errors.length} problem(s)</summary><ul className="list-disc pl-4">{c.stats.errors.map((x: string) => <li key={x}>{x}</li>)}</ul></details>}</div>,
             <div key="a" className="flex gap-2 justify-end">
               {c.oauth && <Button small variant="ghost" onClick={() => guard(async () => { window.location.assign((await api(`/connectors/${c.id}/oauth/start`, { method: "POST" })).url); })}><Link2 className="w-3.5 h-3.5" />{c.connected ? "Reconnect" : "Connect"}</Button>}
-              <Button small variant="ghost" disabled={!c.connected || c.status === "syncing"} onClick={() => guard(() => api(`/connectors/${c.id}/sync`, { method: "POST" }))}><RefreshCw className="w-3.5 h-3.5" />Sync</Button>
+              <Button small variant="ghost" disabled={!c.connected || c.status === "syncing" || c.status === "queued"} onClick={() => guard(() => api(`/connectors/${c.id}/sync`, { method: "POST" }))}><RefreshCw className="w-3.5 h-3.5" />Sync</Button>
               {c.error?.includes("Nothing was deleted") && <Button small variant="danger" onClick={() => window.confirm("Sync and delete the documents the source no longer lists? This cannot be undone.") && guard(() => api(`/connectors/${c.id}/sync?allow_mass_delete=true`, { method: "POST" }))}>Sync and delete</Button>}
               <Button small variant="danger" aria-label={`Delete ${c.name}`} onClick={() => window.confirm(`Delete ${c.name} and every document it brought in? This cannot be undone.`) && guard(() => api(`/connectors/${c.id}`, { method: "DELETE" }))}><Trash2 className="w-3.5 h-3.5" /></Button>
             </div>,

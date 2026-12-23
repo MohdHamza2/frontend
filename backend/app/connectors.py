@@ -703,7 +703,7 @@ def sync_now(cid: int, request: Request, allow_mass_delete: bool = False, ctx: C
     c = _get(db, ctx, cid)
     if c.status == "syncing" and _held(c):
         raise HTTPException(409, "A sync is already running")
-    c.next_sync, c.stats = now(), {**(c.stats or {}), "allow_mass_delete": allow_mass_delete}
+    c.next_sync, c.status, c.stats = now(), "queued", {**(c.stats or {}), "allow_mass_delete": allow_mass_delete}  # queued until a process takes it
     db.commit()
     audit(db, ctx, "connector.sync_requested", c.name, request, connector_id=c.id, allow_mass_delete=allow_mass_delete)
     _wake.set()
