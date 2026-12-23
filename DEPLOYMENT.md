@@ -79,6 +79,32 @@ The proxy sends: `Strict-Transport-Security`, `Content-Security-Policy` (scripts
 
 The API takes the client address (used for sign-in limits and the audit log) from `X-Forwarded-For`, trusting as many hops as it is told. With only this stack's proxy: `TRUSTED_PROXY_HOPS=1`, and Caddy overwrites the header, so a caller cannot forge it. With a load balancer in front: mount a Caddyfile that names the balancer under `trusted_proxies` and imports the shipped one, and set `TRUSTED_PROXY_HOPS=2`. `deploy/test/Caddyfile.behind-lb` shows the shape, but it trusts every private address because the test's balancer gets a random one; list only your balancer's own address, since anything else in a trusted range that can reach the proxy could forge client addresses. Too high a value lets callers fake their address; too low makes every caller share one bucket. `deploy/test/proxy_check.sh` checks both arrangements with clients on distinct addresses.
 
+## Single sign-on
+
+Any OpenID Connect provider (Keycloak, Entra ID, Okta, Google Workspace, Auth0). Register a web application there with the redirect address `https://<your host>/api/v1/auth/sso/callback`, then set in the environment file:
+
+```
+PUBLIC_URL=https://rag.example.com          # the address people open
+OIDC_ISSUER=https://idp.example.com/realms/acme
+OIDC_CLIENT_ID=rag
+OIDC_CLIENT_SECRET=...                      # leave empty for a public client; PKCE is used either way
+OIDC_ALLOWED_DOMAINS=acme.com               # who may sign in and get an account; see below
+OIDC_DEFAULT_ROLE=viewer                    # or editor; admins are made by an admin under Admin > Users
+```
+
+The sign-in page then shows a single sign-on button next to the password form. Create the organization and its first admin first (bootstrap admin or sign-up): single sign-on serves one organization, the first one, and never creates admins.
+
+- **Who gets in.** `OIDC_ALLOWED_DOMAINS` lists the email domains that may sign in; people from them get a viewer account at their first sign-in, with no department, so they see only what the whole organization may read. Left empty, nobody new is admitted: only accounts an admin has already created can sign in. This is the default because a public provider (Google, Microsoft personal accounts) vouches for anybody's address. `*` admits any address and is only right for a provider that holds your own people and nobody else. `OIDC_AUTO_PROVISION=false` never creates accounts.
+- **Whose account.** People are matched by the email address the provider has verified, so only connect a provider whose email addresses you trust: it can sign in as any member, admins included. At its first single sign-on an account is tied to the provider's subject id; if the address later passes to another person there, that person is refused until an admin sorts it out.
+- **Transport.** The provider must be reached over HTTPS (a provider on `localhost` is the only exception), and `PUBLIC_URL` should be the HTTPS address.
+- Password sign-in keeps working for accounts that have a password. Removing someone at the provider stops new sign-ins; to end a session that is already open, deactivate the user under Admin > Users.
+
+`deploy/test/sso_check.py` runs the whole flow against Keycloak in Docker.
+
+## PDF tables without ruling lines
+
+The default table reader only finds tables drawn with lines. For reports whose tables are aligned with whitespace, install Docling next to the application (`pip install -r backend/requirements-docling.txt`, about 1.6 GB with CPU-only PyTorch) and set `PDF_TABLES=docling`. Expect seconds per page instead of milliseconds on CPU, so re-index only the documents that need it. This was measured with a local install; the Docker image does not include Docling and no image with it has been built.
+
 ## Scaling on one host
 
 ```
@@ -229,6 +255,7 @@ Each line names the script that checks it; all were run on Docker Desktop for Wi
 | Client address behind one proxy and behind two | `deploy/test/proxy_check.sh` |
 | Backup, pruning, damaged backup refused, restore, sessions and keys revoked | `deploy/test/backup_drill.sh` |
 | Load, overload and failures under load | `backend/benchmarks/loadtest.py` (figures above) |
+| Single sign-on against Keycloak 26: sign-in, repeat sign-in, unverified email refused | `deploy/test/sso_check.py` |
 | Alerting | A stopped vector store raised `DependencyDown` in Alertmanager after 159 s and cleared after restart |
 
 Not verified: certificate issuance by a public authority for a real host name; a long-lived server of your own (the stack was deployed on GitHub's Ubuntu machines by CI and on a clean Linux engine on a laptop); more than one host; load for longer than a few minutes or from real users; delivery of alerts to a person; a restore of a large data set.

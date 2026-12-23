@@ -1,0 +1,4 @@
+# Optional: PDF_TABLES=docling reads tables that have no ruling lines (layout and table models; about 3 s a page on a CPU).
+# Install on top of requirements.txt. The extra index keeps PyTorch to its CPU build (the default Linux wheel carries CUDA, several GB).
+--extra-index-url https://download.pytorch.org/whl/cpu
+docling>=2.150

@@ -1,6 +1,6 @@
 # Progress
 
-State on 2026-12-23. Branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
+State on 2026-12-23. Phase A is branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`; phase B is branch `feat/advanced-rag`, on top of phase A. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
 
 ## Phase A: production readiness
 
@@ -16,9 +16,61 @@ State on 2026-12-23. Branch `feat/production-readiness` (pull request 3), on top
 | 8. Backups, restore, revocation | Done | `deploy/test/backup_drill.sh` passes. Scheduling is a documented cron line, not something this repository runs |
 | 9. Fix what was found | Done | See *Findings on this branch* |
 
-Phase B (advanced retrieval, parsing, GraphRAG benchmark, SSO, SDK) has not started.
+## Phase B: advanced capabilities
 
-## Verification performed on this branch
+Each item was first measured or audited against what already existed; things were added only where a measurement showed a gap.
+
+| Item | Outcome | Evidence |
+|---|---|---|
+| PDF tables | Added: cells of ruled tables are read, tables are stitched across page breaks and named after their caption. Answers with the expected value went from 0.764 to 1.000 on the table benchmark | `backend/benchmarks/RESULTS_TABLES.md` |
+| Docling | Added as an optional engine (`PDF_TABLES=docling`) for tables without lines: 1.000 extraction against 0.805, at about 3.7 s a page against 30 ms. Not the default, not in the Docker image | same file |
+| SPLADE | Measured, not adopted: +0.007 nDCG@10 over BM25 when fused with the dense model, at a thousandth of the indexing speed | `RESULTS_SPARSE.md` |
+| Knowledge graph, multi-hop | Benchmarked for the first time. As shipped it changed nothing (its chunks were cut by the reranker). Fixed, and a second step added: 0 of 40 two-document answers without the graph, 40 of 40 with it | `RESULTS_MULTIHOP.md` |
+| Evaluation | Ragas not added. Added instead: a model-free "expected answer present" metric, a check that the judging model separates supported from contradicted answers, and two regression gates that run with the tests | `RESULTS_JUDGE.md`, `tests/test_api.py::test_retrieval_quality_has_not_regressed`, `tests/test_units.py::test_pdf_table_benchmark_has_not_regressed` |
+| Single sign-on | Added: OpenID Connect with PKCE. Verified against Keycloak 26 in Docker. Independently reviewed; findings below | `backend/app/sso.py`, `deploy/test/sso_check.py`, 25 tests |
+| Python SDK | Added: one file over the existing HTTP API | `sdk/python/rag_client.py`, `tests/test_sdk.py` |
+| Chunking, hybrid fusion, reranking, query rewriting, agents, citations, abstention, multi-tenant permissions | Audited, already present and benchmarked on earlier branches; unchanged | `RESULTS.md`, `RESULTS_SCIFACT.md` |
+| Visual retrieval (image embeddings) | Not done. Images are still found through captions and OCR text only | |
+| Third-party connectors | Not done | |
+
+### Findings in phase B
+
+| Finding | How it was found | Fix |
+|---|---|---|
+| The knowledge graph had no effect on answers: every chunk it added was removed by the relevance cut | Multi-hop benchmark, first run | Up to three graph-linked chunks are kept and hold their places in the result |
+| The citation check failed 22% of correct table answers | Table benchmark | It now counts the section heading shown to the model with each source |
+| A table without a heading was named "Table on page 1" and lost to look-alike tables (right table first for 72% of questions) | Table benchmark | Named after its caption or the page title |
+| Single sign-on could open an account of the same address in another organization, which anyone may have created there | Independent review | Bound to the first organization |
+| Any person a public identity provider vouches for got an account | Independent review | Accounts are created only for email domains the operator names; new accounts have no department |
+| The provider could be configured or discovered over plain HTTP | Independent review | HTTPS required except on localhost |
+| Accounts were matched by email only, so a reassigned address took over the account | Independent review | Tied to the provider's issuer and subject at first sign-in |
+| `OIDC_AUTO_PROVISION=false` was not passed into the containers and was silently ignored | Independent review | Passed through |
+| A link could put arbitrary text on the sign-in page as a single sign-on error | Independent review | Fixed codes; the page shows its own wording |
+| Provider outages, malformed answers and non-ASCII parameters ended in a 500 and left the one-time cookie | Independent review | Handled; the cookie is always cleared; a failed provider is not asked again for 15 s |
+| The container's access log recorded sign-in codes in query strings | Independent review | uvicorn's access log is off; the app's own request log records paths only |
+| Smaller: multi-audience tokens, addresses with non-ASCII look-alike characters, the one-time cookie's Secure flag | Independent review | Fixed, with tests |
+
+Not changed after the review: behind a proxy chain whose hop count is misconfigured all single sign-on attempts share one rate-limit bucket (set `TRUSTED_PROXY_HOPS` as `DEPLOYMENT.md` describes).
+
+The judging model (`qwen3:8b`) scores a supported answer 1.0 and a contradicted one 0.0 in all 20 cases, but gives 0.8 to an answer in which one of two claims is unsupported: it under-penalises additions, so faithfulness figures are upper bounds.
+
+## Verification performed on the phase B branch
+
+| Check | Result |
+|---|---|
+| Backend tests, SQLite + embedded Qdrant + Redis | 169 passed (101 s) |
+| Backend tests, PostgreSQL 16 + Qdrant 1.21 server + Redis | 169 passed (111 s) |
+| Migrations on PostgreSQL | Upgrade from empty (6 steps), `alembic check` finds no drift, downgrade to the baseline, upgrade again; head `e20d5f7a9c43` |
+| Migration on a populated database | The running compose stack (313 users, about 5,100 documents) upgraded in place at restart |
+| Frontend | Type check, lint (0 errors) and production build |
+| Static and dependency scans | `bandit` 0 findings at medium or above over the backend and the SDK; `pip-audit` clean apart from the known Pillow advisory |
+| Docker stack rebuilt with this branch | `deploy/test/smoke.sh` passed, 9 browser tests passed, no error lines in the API and worker logs |
+| Single sign-on against Keycloak 26 | `deploy/test/sso_check.py` passed after the review fixes |
+| Benchmarks | Tables, multi-hop, sparse comparison and judge check, each run on this branch; files named in the phase B table |
+
+Not re-run on this branch: the Linux host check, TLS, proxy, backup and load checks of phase A (the code they exercise is unchanged apart from the container's start command). CI on GitHub passed all six jobs on commit `e5f08f0` of this branch, including the compose stack deployed from nothing on Ubuntu.
+
+## Verification performed on the phase A branch
 
 | Check | Result |
 |---|---|
@@ -151,10 +203,10 @@ Throughput under concurrent load, indexing throughput by number of workers and b
 
 **Not built**
 
-- Docling parsing. PDF tables are extracted as text lines, not cells (DOCX, PPTX, XLSX, CSV, HTML and Markdown tables are structured).
-- Ragas. The metric families are implemented directly.
-- SPLADE. Sparse retrieval is BM25.
-- SSO, third-party connectors, an SDK, workspace-level membership (every member of an organization sees every workspace; document permissions do the fine-grained control).
+- Ragas. The metric families are implemented directly, and the judge is checked by `benchmarks/judge_check.py`.
+- SPLADE. Measured and left out (`RESULTS_SPARSE.md`); sparse retrieval is BM25.
+- Image-embedding retrieval, third-party connectors, SAML, SCIM, workspace-level membership (every member of an organization sees every workspace; document permissions do the fine-grained control).
+- A Docker image with Docling. The Docling engine was run from a local install only.
 - Object storage. Files are on a Docker volume shared by the API and the workers, which ties them to one host.
 - A nonce-based Content-Security-Policy, alert delivery to a person, continuous database archiving, an off-host copy of backups.
 
@@ -169,7 +221,9 @@ Throughput under concurrent load, indexing throughput by number of workers and b
 - The document list checks permissions in Python, so it reads every row of the workspace; fine at 5,000 documents, needs moving into SQL well before 100,000.
 - Analytics aggregates in Python and will need SQL roll-ups past roughly 100,000 traces.
 - Finished jobs are kept as history and never pruned.
-- GraphRAG works and is permission-tested, but is not benchmarked. Extraction is capped at 80 chunks per document.
+- The knowledge graph is benchmarked on a synthetic corpus only. It matches entity names literally (no entity resolution), extraction is capped at 80 chunks per document, and with it on, up to three linked chunks reach the model even when they look unrelated, so abstention relies more on the model.
+- PDF tables without drawn lines are read as page text unless Docling is installed. Tables inside scanned pages are OCR text.
+- Single sign-on serves one organization and one provider. Accounts are not removed when a person leaves the provider; their next sign-in fails, an open session lasts until it expires or an admin deactivates the user.
 - Citation verification is lexical: it catches wrong numbers and unrelated citations, not subtle paraphrase errors.
 - Chunk text and table files are not encrypted at rest even when file encryption is on. Use disk encryption.
 - Pillow 13.0.0 has an open advisory (CVE-2026-137940) with no fixed release.

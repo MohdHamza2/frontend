@@ -48,6 +48,13 @@ def token_f1(pred: str, ref: str) -> float:
     return 0.0 if not tp else 2 * (tp / len(p)) * (tp / len(r)) / (tp / len(p) + tp / len(r))
 
 
+def contains_expected(answer: str, expected: str) -> float:
+    """1 when the expected answer appears in the answer as written (case, spacing and thousands separators aside).
+    A check without a model, meant for short expected answers such as a table cell; long ones rarely appear verbatim."""
+    flat = lambda t: re.sub(r"(?<=\d),(?=\d{3})", "", " ".join(t.lower().split()))  # noqa: E731
+    return float(bool(re.search(rf"(?<![\w.]){re.escape(flat(expected))}(?![\w]|\.\d)", flat(answer))))
+
+
 JUDGE = """You are grading a RAG answer. Reply as JSON with numbers between 0 and 1:
 {"faithfulness": share of the answer's factual claims that are directly supported by the CONTEXT,
  "answer_relevance": how directly the answer addresses the QUESTION,
@@ -119,7 +126,8 @@ def run_eval(run_id: int, user_id: int, scopes: set[str], via: str):
                 answer = providers.chat(rag.build_messages(r["query"], results), cfg.get("llm_model") or "", usage=tr.usage)
                 ver = rag.verify(answer, results)
                 row.update(answer=answer, generation_ms=round((time.perf_counter() - t1) * 1000), abstained=rag.ABSTAIN[:40] in answer,
-                           citation_correctness=ver["citation_correctness"], answer_f1=token_f1(answer, item.get("expected", "")) if item.get("expected") else None)
+                           citation_correctness=ver["citation_correctness"], answer_f1=token_f1(answer, item.get("expected", "")) if item.get("expected") else None,
+                           answer_exact=contains_expected(answer, item["expected"]) if item.get("expected") else None)
                 if gold and ver["sources_used"]:  # did the answer cite the evidence that is actually gold?
                     row["citation_precision"] = sum(any(_match(results[n - 1], g) for g in gold) for n in ver["sources_used"]) / len(ver["sources_used"])
                 if use_judge and not row["abstained"]:
@@ -131,7 +139,7 @@ def run_eval(run_id: int, user_id: int, scopes: set[str], via: str):
             rows.append(row)
             run.progress, run.results = (i + 1) / len(ds.items), list(rows)
             tr.save(db, ctx, "eval", ws.id, item["question"], abstained=row["abstained"])  # commits; counts towards the daily query quota
-        keys = [f"{m}@{k}" for m in ("recall", "precision", "ndcg") for k in K_VALUES] + ["mrr", "citation_correctness", "citation_precision", "answer_f1",
+        keys = [f"{m}@{k}" for m in ("recall", "precision", "ndcg") for k in K_VALUES] + ["mrr", "citation_correctness", "citation_precision", "answer_f1", "answer_exact",
                                                                                           "faithfulness", "answer_relevance", "correctness"]
         ans = [x for x in rows if x["answerable"]]
         metrics = {k: _mean([x.get(k) for x in ans]) for k in keys}
@@ -145,7 +153,8 @@ def run_eval(run_id: int, user_id: int, scopes: set[str], via: str):
                        generation_ms_avg=_mean([x.get("generation_ms") for x in rows]), tokens_in=usage.get("in", 0), tokens_out=usage.get("out", 0),
                        cost_usd=round(cost, 6), cost_per_successful_answer=round(cost / ok, 6) if ok else None,
                        by_type={t: {"n": len(g), "recall@5": _mean([x.get("recall@5") for x in g if x["answerable"]]), "mrr": _mean([x.get("mrr") for x in g if x["answerable"]]),
-                                    "abstention_accuracy": _mean([float(x["abstain_correct"]) for x in g])}
+                                    "abstention_accuracy": _mean([float(x["abstain_correct"]) for x in g]),
+                                    **({"answer_exact": _mean([x.get("answer_exact", 0.0) for x in g if x["answerable"]])} if gen else {})}
                                 for t in sorted({x["qtype"] for x in rows}) for g in [[x for x in rows if x["qtype"] == t]]})
         run.metrics, run.status, run.progress = {k: v for k, v in metrics.items() if v is not None}, "done", 1.0
         db.commit()

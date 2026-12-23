@@ -142,3 +142,124 @@ def test_client_address_only_trusts_the_configured_proxies(monkeypatch, hops, xf
     monkeypatch.setattr(security.settings, "trusted_proxy_hops", hops)
     request = SimpleNamespace(headers={"x-forwarded-for": xff} if xff else {}, client=SimpleNamespace(host="10.0.0.9"))
     assert security.client_ip(request) == expected
+
+
+# ---- PDF tables ----
+
+def _table_pdf(*blocks, repeat=1) -> bytes:
+    """A PDF from blocks: a string is a paragraph, a list of rows is a ruled table."""
+    import io
+
+    from reportlab.lib import colors
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Table, TableStyle
+    body, buf = getSampleStyleSheet()["BodyText"], io.BytesIO()
+    grid = TableStyle([("GRID", (0, 0), (-1, -1), 0.5, colors.black)])
+    SimpleDocTemplate(buf).build([Paragraph(b, body) if isinstance(b, str) else Table(b, repeatRows=repeat, style=grid) for b in blocks])
+    return buf.getvalue()
+
+
+PROSE = "The figures below were agreed in the last review and replace the ones circulated earlier. " * 3
+HEAD = ["Region", "Units", "Revenue", "Owner"]
+
+
+def test_pdf_table_cells_keep_their_columns_when_a_cell_is_empty(monkeypatch):
+    from app import parsing
+    rows = [HEAD, ["North", "", "5400", "Ines Varga"], ["South", "120", "", "Tomas Reuter"]]
+    parsed = parsing.parse(_table_pdf(PROSE, rows, PROSE), "pdf")
+    table = [e for e in parsed.elements if e.kind == "table"]
+    assert len(table) == 1 and table[0].rows == rows and "tables" in parsed.parser
+    assert "| North |  | 5400 | Ines Varga |" in table[0].text  # 5400 is revenue, not units
+    text = " ".join(e.text for e in parsed.elements if e.kind == "text")
+    assert "agreed in the last review" in text and "Ines Varga" not in text  # the prose is kept, the table is not indexed twice
+    monkeypatch.setattr(parsing.settings, "pdf_tables", "off")
+    plain = parsing.parse(_table_pdf(PROSE, rows, PROSE), "pdf")
+    assert not [e for e in plain.elements if e.kind == "table"] and "North 5400 Ines Varga" in " ".join(e.text for e in plain.elements)
+
+
+@pytest.mark.parametrize("repeat", [1, 0])
+def test_a_pdf_table_continued_on_the_next_page_keeps_its_header(repeat):
+    from app import parsing
+    rows = [HEAD] + [[f"Zone {i}", str(i), str(i * 10), "Mei Okafor"] for i in range(1, 61)]
+    parsed = parsing.parse(_table_pdf(rows, repeat=repeat), "pdf")
+    tables = [e for e in parsed.elements if e.kind == "table"]
+    assert len(tables) == 2 and [t.page for t in tables] == [1, 2]  # one chunk source per page, so citations name the right page
+    assert tables[0].rows == rows and tables[1].rows is None  # one structured table for the SQL tool
+    assert tables[1].text.startswith("| Region | Units | Revenue | Owner |") and "| Zone 60 | 60 | 600 | Mei Okafor |" in tables[1].text
+    assert tables[1].text.count("Region") == 1
+
+
+def test_a_new_pdf_table_at_the_top_of_a_page_is_not_taken_as_a_continuation():
+    from app import parsing
+    first = [HEAD] + [[f"Zone {i}", str(i), str(i * 10), "Mei Okafor"] for i in range(1, 41)]
+    other = [["Task", "Interval", "Minutes", "Crew"]] + [[f"Task {i}", "30", "45", "Night"] for i in range(1, 4)]
+    one = parsing._PdfTables(b"", parsing.Parsed())
+    one.add(first, 1, "Results", True)
+    one.add(other, 2, "Results", True)  # same width, first row is words where the rows above have figures: a header
+    two = [e for e in one.out.elements if e.kind == "table"]
+    assert len(two) == 2 and two[1].rows == other and two[0].rows == first
+
+
+def test_a_pdf_whose_tables_cannot_be_read_is_still_indexed_as_text(monkeypatch):
+    from app import parsing
+    monkeypatch.setattr(parsing._PdfTables, "page", lambda self, i: 1 / 0)
+    parsed = parsing.parse(_table_pdf(PROSE, [HEAD, ["North", "7", "5400", "Ines Varga"]]), "pdf")
+    assert any("table detection failed" in w for w in parsed.warnings)
+    assert "North 7 5400 Ines Varga" in " ".join(e.text for e in parsed.elements)
+
+
+def test_docling_tables_without_the_package_fall_back_to_ruled_tables(monkeypatch):
+    from app import parsing
+
+    def missing():
+        raise ImportError("No module named 'docling'")
+
+    monkeypatch.setattr(parsing.settings, "pdf_tables", "docling")
+    monkeypatch.setattr(parsing, "_docling_converter", missing)
+    parsed = parsing.parse(_table_pdf(PROSE, [HEAD, ["North", "", "5400", "Ines Varga"]]), "pdf")
+    assert [e.rows for e in parsed.elements if e.kind == "table"] == [[HEAD, ["North", "", "5400", "Ines Varga"]]]
+    assert sum("docling package is not installed" in w for w in parsed.warnings) == 1
+
+
+def test_expected_answer_present_is_exact_about_numbers():
+    f = evals.contains_expected
+    assert f("The revenue for zone 8 is 5,320 kEUR [1].", "5320") == 1 and f("It is 0.03 mm [2].", "0.03") == 1
+    assert f("The revenue is 15320.", "5320") == 0 and f("It is 5320.5.", "5320") == 0 and f("About 10.03 mm.", "0.03") == 0
+    assert f("The owner is Mei  Okafor.", "mei okafor") == 1 and f("I could not find this.", "Night") == 0
+
+
+def test_pdf_table_benchmark_has_not_regressed(monkeypatch):
+    """The table benchmark as a gate: every cell of every ruled table, none invented where there is no table."""
+    import importlib.util
+    from pathlib import Path
+    bench = Path(__file__).parent.parent / "benchmarks"
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(name, bench / f"{name}.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    load("make_tables").main()
+    got = load("tables_eval").score()
+    assert [got[k] for k in ("grid", "wrapped", "sparse", "multipage")] == [1.0] * 4 and got["tables_reported_in_pdfs_without_tables"] == 0, got
+
+
+def test_a_pdf_table_is_named_after_its_caption_or_the_page_title():
+    from app import parsing
+    rows = [HEAD, ["North", "7", "5400", "Ines Varga"]]
+    named = lambda *blocks: [e.section for e in parsing.parse(_table_pdf(*blocks), "pdf").elements if e.kind == "table"]  # noqa: E731
+    assert named("Regional results, plan 7", PROSE, rows) == ["Regional results, plan 7"]  # the page's title
+    assert named(PROSE, "Table 3: Results by region", rows) == ["Table 3: Results by region"]  # a caption above
+    assert named(PROSE, rows, "Table 4. Results by region, restated", PROSE) == ["Table 4. Results by region, restated"]  # a caption below
+    assert named(PROSE, rows) == ["Table on page 1"]  # nothing that reads like a name
+
+
+def test_a_cited_sentence_may_use_the_words_of_the_source_heading():
+    """A table chunk holds figures; its name is in the section heading the model is shown with it."""
+    from app import rag
+    src = {"context": "| Zone | Units sold | Account owner |\n|---|---|---|\n| MU1 zone 4 | 544 | Mei Okafor |", "filename": "multipage_1.pdf", "section": "Regional results, plan MU1"}
+    said = 'In the table "Regional results, plan MU1", the units sold for MU1 zone 4 is 544 [1].'
+    assert rag.verify(said, [src])["citation_correctness"] == 1.0
+    assert rag.verify(said, [{**src, "section": ""}])["citation_correctness"] == 0.0  # the heading is what supports the table's name
+    assert rag.verify("The account owner for MU1 zone 4 is Sam Whitlock, with 545 units [1].", [src])["citation_correctness"] == 0.0  # a wrong figure is still caught

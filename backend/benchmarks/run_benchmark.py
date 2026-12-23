@@ -24,7 +24,8 @@ CONFIGS = [("dense only", {"mode": "dense", "rerank": False, "dynamic_k": False}
            ("hybrid RRF + rerank", {"mode": "hybrid", "rerank": True, "dynamic_k": False}),
            ("hybrid + rerank + dynamic-K (default)", {"mode": "hybrid", "rerank": True, "dynamic_k": True})]
 COLS = ["recall@1", "recall@3", "recall@5", "precision@5", "mrr", "ndcg@5", "abstention_accuracy", "unanswerable_abstain_rate", "false_abstain_rate", "retrieval_ms_p50", "retrieval_ms_p95"]
-GEN = ["citation_correctness", "citation_precision", "faithfulness", "answer_relevance", "correctness", "answer_f1", "abstention_accuracy",
+JUDGED = ["faithfulness", "answer_relevance", "correctness"]
+GEN = ["citation_correctness", "citation_precision", *JUDGED, "answer_f1", "answer_exact", "abstention_accuracy",
        "unanswerable_abstain_rate", "false_abstain_rate", "generation_ms_avg", "tokens_in", "tokens_out", "cost_usd"]
 
 
@@ -36,6 +37,8 @@ def main():
     ap.add_argument("--questions", type=Path, default=HERE / "benchmark.json")
     ap.add_argument("--out", type=Path, default=HERE / "RESULTS.md")
     ap.add_argument("--title", default="Benchmark results")
+    ap.add_argument("--graph", action="store_true", help="extract a knowledge graph from every document (one model call per chunk) and retrieve with it")
+    ap.add_argument("--quick", action="store_true", help="only the default configuration, and no judge: a few minutes instead of an hour with --generate")
     a = ap.parse_args()
     c = httpx.Client(base_url=a.api + "/api/v1", timeout=600)
     r = c.post("/auth/register", json={"org_name": "Benchmark", "email": f"bench-{secrets.token_hex(4)}@example.com", "password": secrets.token_urlsafe(16)})
@@ -57,6 +60,13 @@ def main():
         time.sleep(1 if len(files) < 100 else 10)
     ingest_s = time.time() - t0
     assert all(d["status"] == "ready" for d in docs), [(d["filename"], d["error"]) for d in docs if d["status"] != "ready"][:5]
+    if a.graph:
+        tasks = [c.post(f"/documents/{d['id']}/graph").json()["task_id"] for d in docs]
+        while any(c.get(f"/documents/task/{t}").json()["status"] == "PROGRESS" for t in tasks):
+            time.sleep(3)
+        CONFIGS.append(("default + knowledge graph", {**CONFIGS[-1][1], "graph": True}))
+        CONFIGS.append(("default + knowledge graph, two steps", {**CONFIGS[-1][1], "graph_two_hop": True}))
+        print("graph:", sum((d["meta"].get("graph") or {}).get("triples", 0) for d in c.get("/documents").json()), "relations")
     ds = c.post("/evals/datasets", json={"name": "benchmark", "items": items}).json()
 
     def run(name, cfg):
@@ -67,7 +77,7 @@ def main():
         print(f"{name}: recall@5={r['metrics'].get('recall@5')} mrr={r['metrics'].get('mrr')}")
         return r
 
-    runs = [(n, run(n, cfg)) for n, cfg in CONFIGS]
+    runs = [(n, run(n, cfg)) for n, cfg in (CONFIGS[4:] if a.quick else CONFIGS)]  # quick: the default, and the graph configurations if any
     fmt = lambda v: "-" if v is None else (f"{v:.3f}" if isinstance(v, float) else str(v))  # noqa: E731
     out = [f"# {a.title}", "",
            f"Corpus: {len(docs)} documents, {sum(d['n_chunks'] for d in docs)} chunks, ingested in {ingest_s:.1f}s "
@@ -79,10 +89,16 @@ def main():
     out += ["", "## Default configuration by question type", "", "| type | n | recall@5 | mrr | abstention accuracy |", "|---|---|---|---|---|"]
     out += [f"| {t} | {v['n']} | {fmt(v.get('recall@5'))} | {fmt(v.get('mrr'))} | {fmt(v.get('abstention_accuracy'))} |" for t, v in best["metrics"]["by_type"].items()]
     if a.generate:
-        g = run("default + generation + judge", {**CONFIGS[-1][1], "generate": True, "judge": True})
+        g = run(CONFIGS[-1][0] + " + generation" + ("" if a.quick else " + judge"), {**CONFIGS[-1][1], "generate": True, "judge": not a.quick})
+        if a.graph:  # the same questions answered without the graph, to compare
+            base = run("default + generation", {**CONFIGS[4][1], "generate": True})
+            out += ["", f"Expected answer present: {fmt(base['metrics'].get('answer_exact'))} without the graph, {fmt(g['metrics'].get('answer_exact'))} with it "
+                        f"(recall@5 {fmt(base['metrics'].get('recall@5'))} and {fmt(g['metrics'].get('recall@5'))})."]
         model = c.get("/settings/models").json()["llm"]["model"]
-        out += ["", f"## End-to-end generation (model: {model}, judged by the same model)", "", "| metric | value |", "|---|---|"]
-        out += [f"| {k} | {fmt(g['metrics'].get(k))} |" for k in GEN]
+        out += ["", f"## End-to-end generation (model: {model}" + (")" if a.quick else ", judged by the same model)"), "", "| metric | value |", "|---|---|"]
+        out += [f"| {k} | {fmt(g['metrics'].get(k))} |" for k in GEN if not (a.quick and k in JUDGED)]
+        out += ["", "Expected answer present in the answer, by question type (checked without a model):", "", "| type | n | expected answer present |", "|---|---|---|"]
+        out += [f"| {t} | {v['n']} | {fmt(v.get('answer_exact'))} |" for t, v in g["metrics"]["by_type"].items()]
         out += ["", "### Answers", ""] + [f"- **{x['question']}** ({x['qtype']}{', abstained' if x['abstained'] else ''}) — {(x.get('answer') or 'no evidence retrieved: abstained before generation').replace(chr(10), ' ')}" for x in g["results"]]
     a.out.write_text("\n".join(out) + "\n", encoding="utf-8")
     print("wrote", a.out)

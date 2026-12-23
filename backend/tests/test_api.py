@@ -55,6 +55,26 @@ def test_all_formats_ingested(admin):
     assert "hr_leave_policy.pdf" in admin.get("/documents/list").json()["documents"]  # original frontend contract
 
 
+def test_retrieval_quality_has_not_regressed(admin):
+    """The benchmark as a gate: the 32 questions of benchmarks/benchmark.json over the same 12 documents, retrieval only.
+    Measured when this was written: recall@5 0.962, MRR 0.962, abstention accuracy 0.906 (benchmarks/RESULTS.md)."""
+    import json
+    from pathlib import Path
+    items = json.loads((Path(__file__).parent.parent / "benchmarks" / "benchmark.json").read_text(encoding="utf-8"))
+    ds = admin.post("/evals/datasets", json={"name": "regression gate", "items": items}).json()
+    run = admin.post("/evals/runs", json={"dataset_id": ds["id"], "name": "gate", "config": {}}).json()
+    for _ in range(300):
+        out = admin.get(f"/evals/runs/{run['id']}").json()
+        if out["status"] in ("done", "failed"):
+            break
+        time.sleep(0.5)
+    m = out["metrics"]
+    assert out["status"] == "done" and m["n"] == 32, out.get("error")
+    assert m["recall@5"] >= 0.93 and m["mrr"] >= 0.93 and m["abstention_accuracy"] >= 0.87, {k: m[k] for k in ("recall@5", "mrr", "abstention_accuracy")}
+    assert m["by_type"]["table"]["recall@5"] == 1.0
+    admin.delete(f"/evals/datasets/{ds['id']}")
+
+
 def test_upload_validation_and_idempotency(admin):
     assert admin.upload("evil.exe", b"MZ...").status_code == 415
     assert admin.upload("fake.pdf", b"this is not a pdf").status_code == 415  # magic bytes

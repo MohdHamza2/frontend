@@ -12,12 +12,12 @@ See `ARCHITECTURE.md` for how it works, `PROJECT_AUDIT.md` for where it started,
 
 | Area | What it does |
 |---|---|
-| Documents | PDF (scanned pages are OCR'd), DOCX, PPTX, XLSX, CSV, HTML, Markdown, text, source code, images. URL import. Versioning, re-indexing with different chunking, complete deletion, retention |
+| Documents | PDF (scanned pages are OCR'd, tables drawn with ruling lines are read as tables, across page breaks), DOCX, PPTX, XLSX, CSV, HTML, Markdown, text, source code, images. URL import. Versioning, re-indexing with different chunking, complete deletion, retention |
 | Inspection | Per-page preview next to the extracted chunks, parser warnings, table list, version history |
-| Retrieval | Dense + BM25 hybrid with RRF, cross-encoder reranking, dynamic top-K, query rewrite / expansion / decomposition / HyDE, parent-child chunks, optional knowledge graph |
+| Retrieval | Dense + BM25 hybrid with RRF, cross-encoder reranking, dynamic top-K, query rewrite / expansion / decomposition / HyDE, parent-child chunks, optional knowledge graph with one or two steps |
 | Answers | Streaming, numbered citations with evidence cards and page images, citation verification, confidence, abstention when evidence is insufficient |
 | Modes | Chat, agent (calculator and read-only SQL over uploaded tables), research reports, two-document comparison |
-| Security | Organizations, roles (viewer / editor / admin), per-document permissions enforced inside the vector query, scoped API keys, audit log, quotas, rate limits, prompt-injection quarantine, optional encryption at rest |
+| Security | Organizations, single sign-on (OpenID Connect), roles (viewer / editor / admin), per-document permissions enforced inside the vector query, scoped API keys, audit log, quotas, rate limits, prompt-injection quarantine, optional encryption at rest |
 | Quality | Search explorer (dense / sparse / fused / reranked side by side), evaluation studio with datasets and run comparison, request traces, usage and cost analytics |
 
 ## Run it locally
@@ -67,6 +67,9 @@ All settings are environment variables (or `backend/.env`); `backend/.env.exampl
 | `MODEL_THREADS` | `4` | CPU threads one embedding or reranking call uses |
 | `MAX_BUSY_REQUESTS` | `8` | Searches and answers one API process works on at once; the excess gets 503 with `Retry-After` |
 | `JOB_MAX_SECONDS` | `7200` | A job running longer is treated as hung and handed to another worker |
+| `PDF_TABLES` | `ruled` | How tables in PDFs are read: `ruled` (tables with drawn lines, about 30 ms a page), `docling` (also tables without lines, seconds a page, needs `requirements-docling.txt`), `off` (page text only) |
+| `GRAPH_BUILDS_PER_HOUR` | `20` | Knowledge-graph extractions one organization may start in an hour (each costs a model call per chunk) |
+| `PUBLIC_URL`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | empty | Single sign-on; see `DEPLOYMENT.md` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | off | Send OpenTelemetry traces to this collector |
 
 Retrieval behaviour (mode, top-K, reranking, chunking, query transforms) is set per workspace in *Models & retrieval*.
@@ -79,6 +82,8 @@ Interactive reference: http://localhost:8000/docs. All routes are under `/api/v1
 curl -N http://localhost:8000/api/v1/chat/ask -H "X-API-Key: rk_..." -H "Content-Type: application/json" \
   -d '{"query": "What is the leave policy?"}'
 ```
+
+From Python, `sdk/python/rag_client.py` wraps upload, search, ask and streaming in one file that depends only on `httpx` (usage at the top of the file).
 
 `/chat/ask` and `/compare` stream newline-delimited JSON events: `session`, `status`, `plan`, `tool`, `sources`, `content`, `final`, `error`.
 
@@ -112,6 +117,8 @@ DATA_DIR=/tmp/bench RATE_LIMIT_PER_MIN=100000 .venv/Scripts/python -m uvicorn ap
 .venv/Scripts/python benchmarks/run_benchmark.py --api http://localhost:8010 --generate    # plus answers from the configured model
 .venv/Scripts/python benchmarks/make_scifact.py                                            # downloads the public BEIR SciFact set (5,183 documents)
 ```
+
+Further benchmarks, each with a generator so the data is reproducible, and their results in `backend/benchmarks/RESULTS_*.md`: PDF tables (`make_tables.py`, `tables_eval.py`), two-document questions with the knowledge graph (`make_multihop.py`, `run_benchmark.py --graph`), and a check of the judging model (`judge_check.py`). `--quick` runs only the default configuration without the judge.
 
 Load test against a running instance (open loop: requests are sent on schedule whether or not earlier ones returned):
 
