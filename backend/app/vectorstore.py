@@ -66,18 +66,19 @@ def _index(c: QdrantClient, name: str):
             pass
 
 
-_images: bool | None = None  # whether the image collection exists; None = not looked yet
+_images: bool = False  # the image collection is known to exist. Only "yes" is remembered for good: another process (a worker) may create it at any time
+_images_asked = 0.0
 
 
 def has_images(create: bool = False) -> bool:
     """Deleting and permission changes must reach the pictures too, also after VISUAL_SEARCH was switched off again, so this
     asks the store instead of the setting."""
-    global _images
-    if _images or (_images is False and not create):
-        return bool(_images)
+    global _images, _images_asked
+    if _images or (not create and time.monotonic() - _images_asked < 30):  # "not there" is asked again after 30 s, not on every search
+        return _images
     c = client()
     with _init_lock:
-        _images = c.collection_exists(IMAGES)
+        _images, _images_asked = c.collection_exists(IMAGES), time.monotonic()
         if not _images and create:
             try:
                 c.create_collection(IMAGES, vectors_config=qm.VectorParams(size=len(providers.embed_image_query("x")), distance=qm.Distance.COSINE))

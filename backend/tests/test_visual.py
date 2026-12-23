@@ -63,3 +63,22 @@ def test_pictures_follow_document_permissions(admin, people, outsider, visual):
 
 def test_search_by_image_is_off_without_the_setting(admin):
     assert admin.post("/search/image", files={"file": ("q.png", picture("circle", "red"))}).status_code == 404
+
+
+def test_pictures_stay_with_a_saved_answer_and_a_collection_made_elsewhere_is_noticed(admin, visual, monkeypatch):
+    import time
+    ws = admin.post("/workspaces", json={"name": "pictures only"}).json()["id"]  # nothing here has text, so the answer is an abstention
+    doc = admin.post("/documents/upload-doc", files={"file": ("only-shape.png", picture("circle", "red"))}, data={"workspace_id": str(ws)}).json()
+    admin.wait(doc["task_id"])
+    out = admin.ask("a red circle", workspace_id=ws)
+    live = [e for e in out["events"] if e.get("type") == "sources"][0]["images"]
+    assert live and live[0]["doc_id"] == doc["document_id"]
+    saved = admin.get(f"/chat/sessions/{out['events'][0]['session_id']}").json()["messages"][-1]
+    assert saved["meta"]["images"][0]["doc_id"] == doc["document_id"]  # still there when the conversation is opened again
+    # an API process that looked before a worker created the image collection must not go on believing there is none
+    monkeypatch.setattr(vectorstore, "_images", False)
+    monkeypatch.setattr(vectorstore, "_images_asked", time.monotonic())
+    assert vectorstore.has_images() is False  # asked a moment ago: the store is not asked on every search
+    monkeypatch.setattr(vectorstore, "_images_asked", time.monotonic() - 31)
+    assert vectorstore.has_images() is True
+    admin.delete(f"/documents/{doc['document_id']}")
