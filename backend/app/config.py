@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     oidc_default_role: str = "viewer"  # viewer or editor; admins are made by an admin
     oidc_allowed_domains: str = ""  # comma-separated email domains that may sign in and get an account; "*" = any address the provider vouches for; empty = existing accounts only
     oidc_require_verified_email: bool = True
+    secrets_key: str = ""  # encrypts connector passwords and tokens; empty = derived from the session secret (changing either makes them unreadable)
+    connector_allowed_hosts: str = ""  # comma-separated hosts on your own network a connector may reach (a database, a self-hosted wiki); public hosts need no entry
     storage_encryption_key: str = ""  # Fernet key; when set, stored originals are encrypted at rest
     cors_origins: str = "http://localhost:3000"
     # Sign-up creates a new organization. The first one is always allowed (first run); after that only when this is true.

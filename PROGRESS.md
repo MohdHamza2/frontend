@@ -9,12 +9,18 @@ Branches stacked on `RAG-PDF` at `e32a8a9`, one pull request each. State on 2026
 | Item | Status | Evidence |
 |---|---|---|
 | Image search | Done, off by default | Pictures in image files and PDF pages are embedded with CLIP into a second collection under the same permission filter; a question returns matching pictures beside the sources, and a picture can be used as the query. `tests/test_visual.py` (deletion, permissions, department changes, tenant isolation). Benchmarks on Flickr30k and InfoVQA in `benchmarks/RESULTS_VISUAL.md` |
+| Connectors | Done against stand-ins, a real website and a real database; not against real cloud accounts | Website, PostgreSQL, Google Drive, OneDrive, SharePoint, Dropbox, Notion, Confluence. Incremental sync, deletion at the source, permission copy for the drives, encrypted credentials, OAuth sign-in. `tests/test_connectors.py` (13 tests), `deploy/test/connector_oauth_check.py` against Keycloak, `deploy/test/connector_probe.py` against the real services' addresses |
 | Docling in Docker | Done | `WITH_DOCLING=1` builds a 3.7 GB backend image. Scored inside the container: 99.5% of table cells on the embedded-font benchmark, borderless tables 100% (`benchmarks/RESULTS_TABLES.md`) |
 
 ### Findings in phase C
 
 - **The backend image had no fonts.** A PDF that names Helvetica, Times or Courier without embedding it was drawn in a fallback face. Page previews looked different from a desktop reader, and Docling read tables separated by horizontal rules as running text (0.26 of their cells; 1.0 with `fonts-liberation`). The font package is now in the standard image too.
 - **Image search does not help with text-heavy pictures.** On 120 infographics OCR text finds the right one for 75% of questions and image search adds 3 points. On photographs it reaches recall@5 of 0.83. It is therefore off by default and described as a feature for pictures without text.
+- **Connector review** (independent, before the first commit): no critical, 2 high, 7 medium, 7 low; all fixed with tests except the two noted below.
+  - High: with permission copy on, a file whose readers the source did not report became readable by the whole organization. Now admins only; a domain share reaches that domain's accounts instead of everyone.
+  - High: a file named `x/Handbook.pdf` at the source was stored as `Handbook.pdf` and replaced the document of that name uploaded here. Names from a source are no longer treated as paths.
+  - Medium: a page that answered 503 was treated as deleted, together with everything reachable only through it; the sign-in start was a GET another site could trigger; a stored password followed a changed host; the allow-list matched a host on any port; an unshare did not reach an older version whose replacement failed; a query could return unbounded rows; one slow source could hold the sync loop for hours.
+  - Left as documented limits: one enormous database cell is still read whole, and the allow-list is shared by all organizations of a deployment.
 - **A similarity score does not say "no match".** The scores of true matches and of unrelated questions overlap; the default threshold keeps 82% of matches and shows a picture for 6% of unrelated questions. Pictures are shown to the person and never passed to the model.
 
 ## Phase A: production readiness
@@ -220,7 +226,7 @@ Throughput under concurrent load, indexing throughput by number of workers and b
 
 - Ragas. The metric families are implemented directly, and the judge is checked by `benchmarks/judge_check.py`.
 - SPLADE. Measured and left out (`RESULTS_SPARSE.md`); sparse retrieval is BM25.
-- Third-party connectors, SAML, SCIM, a page-image retrieval model for charts (image search uses CLIP, which cannot read a page), workspace-level membership (every member of an organization sees every workspace; document permissions do the fine-grained control).
+- SAML, SCIM, a page-image retrieval model for charts (image search uses CLIP, which cannot read a page), workspace-level membership (every member of an organization sees every workspace; document permissions do the fine-grained control).
 - Object storage. Files are on a Docker volume shared by the API and the workers, which ties them to one host.
 - A nonce-based Content-Security-Policy, alert delivery to a person, continuous database archiving, an off-host copy of backups.
 

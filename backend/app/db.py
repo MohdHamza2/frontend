@@ -93,8 +93,35 @@ class Document(Base):
     meta: Mapped[dict] = mapped_column(JSON, default=dict)
     path: Mapped[str] = mapped_column(String(600), default="")
     uploaded_by: Mapped[int] = mapped_column(Integer, default=0)
+    # set for a document a connector brought in: which one, the item's id at the source, and the revision that was fetched
+    connector_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    external_id: Mapped[str] = mapped_column(String(600), default="", server_default="")
+    external_rev: Mapped[str] = mapped_column(String(200), default="", server_default="")
     created: Mapped[datetime] = ts()
     updated: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+class Connector(Base):
+    """A source outside the platform that a workspace is kept in step with (app/connectors.py)."""
+    __tablename__ = "connectors"
+    __table_args__ = {"sqlite_autoincrement": True}  # an id is never given out twice: documents still tagged with a deleted connector cannot fall to a new one
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(20))
+    name: Mapped[str] = mapped_column(String(200))
+    config: Mapped[dict] = mapped_column(JSON, default=dict)  # nothing secret
+    secret: Mapped[str] = mapped_column(Text, default="")  # passwords and tokens, encrypted
+    acl: Mapped[list] = mapped_column(JSON, default=lambda: ["org"])  # who reads its documents when the source says nothing
+    interval_minutes: Mapped[int] = mapped_column(Integer, default=0)  # 0 = only when asked
+    status: Mapped[str] = mapped_column(String(20), default="idle")  # idle | syncing | error
+    error: Mapped[str] = mapped_column(Text, default="")
+    stats: Mapped[dict] = mapped_column(JSON, default=dict)
+    last_sync: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_sync: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # the claim of the process syncing it
+    created_by: Mapped[int] = mapped_column(Integer, default=0)
+    created: Mapped[datetime] = ts()
 
 
 class Chunk(Base):

@@ -56,7 +56,7 @@ export default function Integrations() {
       <Card title="Using the API">
         <div className="space-y-4">{snippets.map(([label, cmd]) => (
           <div key={label}><div className="text-xs text-neutral-400 mb-1.5">{label}</div><pre className="text-xs bg-neutral-950 border border-neutral-800 rounded-lg p-3 overflow-x-auto text-neutral-300">{cmd}</pre></div>))}</div>
-        <p className="text-[11px] text-neutral-500 mt-4">Web pages and PDFs can also be imported by URL from the Knowledge base page. Connectors for cloud drives and chat tools are not built yet.</p>
+        <p className="text-[11px] text-neutral-500 mt-4">Web pages and PDFs can also be imported by URL from the Knowledge base page. Websites, databases, cloud drives and wikis are kept in sync from the Connectors page.</p>
       </Card>
     </Page>
   );

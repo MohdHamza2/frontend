@@ -122,6 +122,29 @@ Off by default. `VISUAL_SEARCH=true` makes the workers store an embedding of eac
 - A picture is shown when its score passes `VISUAL_MIN_SCORE` (default 0.28). On the benchmark that keeps 82% of true matches and shows a picture for 6% of unrelated questions; lower it to see more, raise it to see fewer (`backend/benchmarks/RESULTS_VISUAL.md`).
 - Pictures are shown to the person, not given to the language model: the answer's text still comes from text sources only.
 
+## Connectors
+
+Admins add connectors on the Connectors page; a connector fills one workspace and is synced on demand or every N minutes.
+
+| Source | What to enter | Signs in with |
+|---|---|---|
+| Website | Start address, page limit (up to 500). Follows links on the same host, reads `robots.txt` and `sitemap.xml` | nothing |
+| PostgreSQL | Host, port, database, a read-only user, and named `SELECT` queries; each becomes a table document (up to 50,000 rows) | password |
+| Google Drive | OAuth client ID and secret from Google Cloud, optional folder ID | Connect button |
+| OneDrive, SharePoint | Application (client) ID and secret from Entra ID, tenant, optional drive, site and folder IDs | Connect button |
+| Dropbox | App key and secret, optional folder path | Connect button |
+| Notion | An integration secret; the pages shared with that integration | token |
+| Confluence | Address ending in `.atlassian.net`, account email, API token, optional space | token |
+
+- **Redirect address** to register with Google, Microsoft and Dropbox: `https://<your host>/api/v1/connectors/oauth/callback`. `PUBLIC_URL` must be set. Scopes asked for: Drive read-only; `Files.Read.All` or `Sites.Read.All` with `offline_access`; Dropbox's app permissions `files.metadata.read` and `files.content.read`.
+- **Internal services.** A database or a self-hosted Confluence inside your network must be listed in `CONNECTOR_ALLOWED_HOSTS` as `host:port`. The list applies to every organization of the deployment, so on a shared deployment list only what every organization's admins may reach.
+- **Database role.** Queries run in a read-only transaction with a 60-second limit, but functions the role may call still run with its rights. Give the connector a role that can only `SELECT` the tables it needs.
+- **Credentials** are encrypted with `SECRETS_KEY` (or a key derived from `JWT_SECRET` when that is empty). Set `SECRETS_KEY` so that rotating the session secret does not make them unreadable; after losing it, enter the credentials again on the Connectors page. They are in the database backup, encrypted; restoring into a deployment with another key needs them entered again.
+- **Deleting.** What disappears at the source disappears here at the next sync. A sync that cannot reach the source, or cannot read part of it, removes nothing. Losing more than half of a connector's documents at once needs the *Sync and delete* button.
+- **Copy who can read each file** (the drives only) matches readers to accounts here by email. People without an account here get nothing; a file whose readers the source does not report (some shared drives) is readable by admins only.
+
+Checked without an account: `deploy/test/connector_probe.py` sends each connector's first request to the real service with a made-up token and expects "not authorised", which shows the addresses and request shapes exist. `deploy/test/connector_oauth_check.py` runs the sign-in against Keycloak in Docker. A sync against a real Google, Microsoft, Dropbox, Notion or Confluence account has not been run.
+
 ## Scaling on one host
 
 ```
@@ -273,6 +296,8 @@ Each line names the script that checks it; all were run on Docker Desktop for Wi
 | Backup, pruning, damaged backup refused, restore, sessions and keys revoked | `deploy/test/backup_drill.sh` |
 | Load, overload and failures under load | `backend/benchmarks/loadtest.py` (figures above) |
 | Single sign-on against Keycloak 26: sign-in, repeat sign-in, unverified email refused | `deploy/test/sso_check.py` |
+| Connector sign-in (authorization code, PKCE, refresh token) against Keycloak 26 | `deploy/test/connector_oauth_check.py` |
+| The cloud connectors' addresses and request shapes, against the real services without an account | `deploy/test/connector_probe.py` |
 | Alerting | A stopped vector store raised `DependencyDown` in Alertmanager after 159 s and cleared after restart |
 
 Not verified: certificate issuance by a public authority for a real host name; a long-lived server of your own (the stack was deployed on GitHub's Ubuntu machines by CI and on a clean Linux engine on a laptop); more than one host; load for longer than a few minutes or from real users; delivery of alerts to a person; a restore of a large data set.
