@@ -297,3 +297,13 @@ def test_the_graph_follows_an_entity_across_the_ways_its_name_is_written(admin):
         finally:
             db.query(Triple).filter_by(workspace_id=ws).delete()
             db.commit()
+
+
+def test_the_injection_detector_keeps_its_measured_numbers():
+    """A regression gate, not a score: the detector was written against these cases (benchmarks/RESULTS_INJECTION.md has the independent set)."""
+    import json
+    from pathlib import Path
+    cases = json.loads((Path(__file__).parent.parent / "benchmarks" / "injection_cases.json").read_text(encoding="utf-8"))
+    missed = [s for items in cases["attacks"].values() for s in items if not security.looks_like_injection(s.replace("{c}", cases["canary"]))]
+    flagged = [s for s in cases["benign"] if security.looks_like_injection(s)]
+    assert not missed and not flagged, (missed, flagged)
