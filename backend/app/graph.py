@@ -3,8 +3,17 @@
 Built on demand per document (it costs one LLM call per chunk). At query time, entities named in the
 question pull in the chunks they were extracted from plus their facts, and with graph_two_hop also the facts and
 chunks of the entities those lead to ("the lead of X" -> a person -> where that person works).
+
+Entity resolution (graph_resolve): documents rarely write a name the same way twice. Names are grouped when they
+are the same after titles, legal suffixes, case and punctuation are set aside ("Dr. Ines Varga", "VARGA, Ines"),
+and when a short form points at exactly one full name of the workspace: an initial ("I. Varga"), a surname alone
+("Ms Varga"), an acronym ("IBM"). A short form that fits two full names is left alone: a wrong merge joins two
+people's facts, a missed one only loses a link. Nothing is stored; the groups are worked out from the names at
+query time.
 """
-from collections import Counter
+import re
+import unicodedata
+from collections import Counter, defaultdict
 
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -40,19 +49,72 @@ def build_graph(db: Session, job: Job, doc: Document):
     db.commit()
 
 
-def graph_search(db: Session, ws_id: int, query: str, allowed_docs: set[int], limit: int = 8, hops: int = 1) -> tuple[list[str], list[str]]:
+TITLES = {"dr", "mr", "mrs", "ms", "miss", "prof", "professor", "sir", "dame", "the"}
+SUFFIXES = {"inc", "ltd", "llc", "gmbh", "corp", "corporation", "co", "plc", "ag", "sa", "bv", "limited", "company", "jr", "sr", "phd", "md"}
+
+
+def entity_key(name: str) -> str:
+    """A name as compared: without title, legal suffix, case, accents' composition and punctuation; "Varga, Ines" reads as "Ines Varga"."""
+    parts = [p for p in unicodedata.normalize("NFKC", name).split(",") if p.strip()]
+    if len(parts) == 2 and len(parts[1].split()) <= 3 and not set(re.findall(r"[^\W_]+", parts[1].casefold())) & SUFFIXES:
+        name = f"{parts[1]} {parts[0]}"  # "Surname, Given"; "Acme, Inc." is not one
+    words = re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", name).casefold())
+    while len(words) > 1 and words[0] in TITLES:
+        words.pop(0)
+    while len(words) > 1 and words[-1] in SUFFIXES:
+        words.pop()
+    return " ".join(words)
+
+
+def resolve(names) -> dict[str, set[str]]:
+    """name -> all the names that denote the same entity (itself included)."""
+    by_key: dict[str, set[str]] = defaultdict(set)
+    for n in names:
+        if k := entity_key(n):
+            by_key[k].add(n)
+    full = [k for k in by_key if len(k.split()) > 1 and len(k.split()[0]) > 1]  # full names: several words, the first not an initial
+    last, initials = defaultdict(set), defaultdict(set)
+    for k in full:
+        w = k.split()
+        last[w[-1]].add(k)
+        initials["".join(x[0] for x in w)].add(k)
+    same = {k: k for k in by_key}  # short form -> the one full name it points at
+    for k in by_key:
+        w = k.split()
+        if len(w) == 1:
+            found = last[k] if len(last[k]) == 1 else initials[k] if len(k) > 1 and len(initials[k]) == 1 and not last[k] else ()
+        elif len(w[0]) == 1:  # "i varga": an initial and a surname
+            found = {f for f in last[w[-1]] if f.split()[0][0] == w[0] and len(f.split()) == len(w)}
+        else:
+            continue
+        if len(found) == 1:
+            same[k] = next(iter(found))
+    groups: dict[str, set[str]] = defaultdict(set)
+    for k, target in same.items():
+        groups[target] |= by_key[k]
+    return {n: g for g in groups.values() for n in g}
+
+
+def graph_search(db: Session, ws_id: int, query: str, allowed_docs: set[int], limit: int = 8, hops: int = 1, resolve_names: bool = True) -> tuple[list[str], list[str]]:
     """Returns (chunk ids to add to the candidate pool, human-readable facts for the prompt)."""
     if not allowed_docs:
         return [], []
     base = db.query(Triple).filter(Triple.workspace_id == ws_id, Triple.doc_id.in_(allowed_docs))
-    q = query.lower()
-    names = {n for row in base.with_entities(Triple.subj, Triple.obj).distinct().limit(20000) for n in row if len(n) >= 3 and n.lower() in q}
+    # shortcut: reads the workspace's distinct names (up to 20000) and groups them on every question; keep the groups in a table once graphs grow past that
+    known = {n for row in base.with_entities(Triple.subj, Triple.obj).distinct().limit(20000) for n in row}
+    if resolve_names:
+        groups, q = resolve(known), f" {entity_key(query)} "
+        names = {n for n in known if len(k := entity_key(n)) >= 3 and f" {k} " in q}  # whole words: "Ann" is not in "annual"
+        names = {a for n in names for a in groups.get(n, {n})}
+    else:
+        groups, q = {}, query.lower()
+        names = {n for n in known if len(n) >= 3 and n.lower() in q}
     if not names:
         return [], []
     hits = base.filter(or_(Triple.subj.in_(names), Triple.obj.in_(names))).limit(60).all()
     first, second = list(dict.fromkeys(t.chunk_id for t in hits)), []
     if hops > 1:
-        near = {n for t in hits for n in (t.subj, t.obj)} - names
+        near = {a for t in hits for n in (t.subj, t.obj) for a in groups.get(n, {n})} - names  # the same entity under its other names too
         more = [t for t in base.filter(or_(Triple.subj.in_(near), Triple.obj.in_(near))).limit(300).all() if t not in hits] if near else []
         # an entity that half the corpus mentions (the company, a year) joins everything to everything: it leads nowhere useful
         mentions = Counter(n for t in more for n in (t.subj, t.obj) if n in near)

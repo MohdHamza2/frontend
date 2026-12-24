@@ -13,6 +13,33 @@ Reproduce: `python benchmarks/make_multihop.py` (40 documents, 40 questions; eac
 - The first runs of this benchmark showed the graph changing nothing. The chunks it added were scored by the reranker against the question, found unrelated, and cut. Up to three graph-linked chunks are now kept regardless of that score and keep their places in the result; they are listed after the similarity-ranked ones, which is why recall@5 is 0.750 rather than 1.
 - The corpus is synthetic, every relation is stated in one plain sentence, and entity names match exactly across documents. Real text needs entity resolution, which this graph does not do. Treat the result as "the mechanism works", not as an expected gain.
 
+## Name variants: entity resolution
+
+Reproduce: `python benchmarks/make_multihop.py --aliases`, then the same `run_benchmark.py` command on `benchmarks/data/multihop_alias`. The same 20 chains, but the staff note writes the person's name another way than the programme note: with a title (`Dr. Ines Varga`), as an initial and surname (`I. Varga`), surname first (`Varga, Ines`), in capitals, or as a title and surname (`Dr Varga`). Run on 2026-12-24 with `qwen3:8b` extracting the graph.
+
+| | Chains joined | Recall@5 (both documents) | Expected answer present |
+|---|---|---|---|
+| Default retrieval | 0 of 20 | 0.500 | not generated |
+| + knowledge graph, two steps, names matched literally | 3 of 20 | 0.537 | not generated |
+| + knowledge graph, two steps, entity resolution (default) | 15 of 20 | 0.688 | 0.750 |
+| For comparison: the corpus above, where names match exactly | 20 of 20 | 0.750 | 1.000 |
+
+- Matched literally, the graph joins only the chains where the model happened to write both names the same way.
+- Resolution joins 15 of 20. "Chains joined" is derived from the stored relations; a joined chain answers both of its questions, an unjoined one neither (0.750 = 30 of 40).
+- The 5 it does not join, by design or by limit: in 4 the staff note says `Dr <surname>` and another person in the corpus has that surname, so the short form fits two full names and is left alone (a wrong merge would join two people's facts). In 1 the model reduced the name to the first name alone, which is not treated as a short form.
+- Resolution is by the shape of the name only. It does not know that "the CFO" is a person named elsewhere, nor nicknames, nor translated names.
+
+## Conflicts between sources
+
+Reproduce: `python benchmarks/conflicts_eval.py --n 40` (one model call per case). Research mode asks the model where two sources give different values for the same thing, and keeps a proposal only when each source's own text carries the value named. 40 synthetic pairs of policy notes, 20 with one differing value and 20 that say the same in other words; `qwen3:8b`, 2026-12-24.
+
+| | Differences found | Reported differences that are real | Wrong reports |
+|---|---|---|---|
+| The model's proposals as they come | 20 of 20 | 20 of 20 | 0 |
+| After the check against the sources' text | 20 of 20 | 20 of 20 | 0 |
+
+The set is easy: two short notes, one differing value. The model made no wrong proposal on it, so the check had nothing to remove; what the check does with an invented difference is covered by a test (`tests/test_api.py`), not measured here. Longer sources and differences that need reasoning (a total that does not match its parts) are not covered.
+
 The generated report follows.
 
 

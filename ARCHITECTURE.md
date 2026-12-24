@@ -77,7 +77,9 @@ The sync loop runs in every process that runs jobs and takes due connectors one 
 10. With image search on, the question is also embedded with CLIP's text model and searched against `images` under the same filter; pictures above `visual_min_score` are returned beside the sources. `POST /search/image` does the same from an uploaded picture.
 11. Save a `Trace` (spans, tokens, cost, latency, abstained, confidence).
 
-**Knowledge graph** (optional, per workspace): entities named in the question pull in the chunks their relations were extracted from, plus those relations as facts for the prompt. With *follow a second step* the entities found that way are followed once more, skipping any that more than six of the fetched relations mention (a hub joins everything to everything), and the second step gets up to half of the added chunks. Only documents the caller may read contribute. Measurements: `backend/benchmarks/RESULTS_MULTIHOP.md`.
+**Research mode** adds one step before the report: passages from different documents are compared for values that differ on the same point (`agent.find_conflicts`), each candidate is kept only if both quoted values are really in the two passages, and what remains is shown as *Sources that disagree* and given to the report prompt. **Agent mode** refuses an identical repeated tool call and stops when `AGENT_BUDGET_SECONDS` is used up.
+
+**Knowledge graph** (optional, per workspace): entity names are compared after normalising (`graph.entity_key`), and a short form is joined to a full name only when exactly one fits (`graph.resolve`, setting `graph_resolve`). entities named in the question pull in the chunks their relations were extracted from, plus those relations as facts for the prompt. With *follow a second step* the entities found that way are followed once more, skipping any that more than six of the fetched relations mention (a hub joins everything to everything), and the second step gets up to half of the added chunks. Only documents the caller may read contribute. Measurements: `backend/benchmarks/RESULTS_MULTIHOP.md`.
 
 ## Running several replicas
 

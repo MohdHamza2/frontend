@@ -195,6 +195,34 @@ def test_research_agent_and_compare(admin):
     assert not final["abstained"] and final["confidence"] >= 0.5, final
 
 
+def test_research_reports_only_the_conflicts_both_sources_really_state(admin):
+    res = admin.ask("How did the vendor agreement's payment terms and governing law change between the 2024 and 2026 editions?", mode="research")
+    found = next(e["conflicts"] for e in res["events"] if e["type"] == "conflicts")
+    assert [(c["topic"], c["a_file"], c["a_value"], c["b_file"], c["b_value"]) for c in found] == [
+        ("payment terms", "vendor_agreement_v1.txt", "within 30 days", "vendor_agreement_v2.txt", "within 45 days")]  # the made-up one and the non-difference are dropped
+    assert res["final"]["conflicts"] == found
+    saved = admin.get(f"/chat/sessions/{res['events'][0]['session_id']}").json()["messages"][-1]
+    assert saved["meta"]["conflicts"] == found  # still there when the conversation is opened again
+    assert any("already checked" in c and "within 45 days" in c for c in conftest.LLM_CALLS[-3:])  # and handed to the writer of the report
+
+
+def test_the_agent_does_not_repeat_a_call_and_stops_when_out_of_time(admin, monkeypatch):
+    from app import providers
+    from app.config import settings
+    asked = []
+
+    def loop(messages, model="", max_tokens=0, usage=None):
+        asked.append(messages[-1]["content"])
+        return {"tool": "calculator", "expression": "2+2"} if len(asked) < 4 else {"tool": "final", "answer": "4"}
+    monkeypatch.setattr(providers, "chat_json", loop)
+    res = admin.ask("add two and two", mode="agent")
+    outputs = [e["output"] for e in res["events"] if e["type"] == "tool"]
+    assert outputs[0] == "4" and all("already ran exactly this" in o for o in outputs[1:]) and res["answer"] == "4"
+    monkeypatch.setattr(settings, "agent_budget_seconds", -1)
+    res = admin.ask("add two and two", mode="agent")
+    assert "ran out of time" in res["answer"] and not [e for e in res["events"] if e["type"] == "tool"]
+
+
 def test_sql_tool_is_read_only(admin):
     from app.agent import sql_query
     doc = next(d for d in admin.get("/documents").json() if d["filename"] == "sales_2025.csv")

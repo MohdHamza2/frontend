@@ -63,6 +63,14 @@ def fake_llm(monkeypatch):
             return {"questions": [user.rsplit("Question: ", 1)[-1]]}
         if "triples" in user:
             return {"triples": [["AR-7", "is driven by", "Helix C2"]]} if "Helix C2" in user else {"triples": []}
+        if "DIFFERENT values" in user:
+            n = {name: int(i) for i, name in re.findall(r"\[(\d+)\] \((vendor_agreement_v[12]\.txt)\)", user)}
+            if len(n) < 2:
+                return {"conflicts": []}
+            a, b = n["vendor_agreement_v1.txt"], n["vendor_agreement_v2.txt"]
+            return {"conflicts": [{"topic": "payment terms", "a": a, "a_value": "within 30 days", "b": b, "b_value": "within 45 days"},
+                                  {"topic": "governing law", "a": a, "a_value": "laws of the Netherlands", "b": b, "b_value": "laws of Belgium"},  # invented: v2 says no such thing
+                                  {"topic": "support", "a": a, "a_value": "08:00 to 18:00 CET", "b": b, "b_value": "08:00 to 18:00 CET"}, {"a": "x"}]}
         if "faithfulness" in user:
             return {"faithfulness": 1, "answer_relevance": 1, "correctness": 1}
         return {}

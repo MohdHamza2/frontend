@@ -263,3 +263,47 @@ def test_a_cited_sentence_may_use_the_words_of_the_source_heading():
     assert rag.verify(said, [src])["citation_correctness"] == 1.0
     assert rag.verify(said, [{**src, "section": ""}])["citation_correctness"] == 0.0  # the heading is what supports the table's name
     assert rag.verify("The account owner for MU1 zone 4 is Sam Whitlock, with 545 units [1].", [src])["citation_correctness"] == 0.0  # a wrong figure is still caught
+
+
+def test_entity_names_are_grouped_only_when_exactly_one_full_name_fits():
+    from app.graph import entity_key, resolve
+    assert entity_key("Prof. Dr. Ines Varga PhD") == entity_key("VARGA, Ines") == "ines varga" and entity_key("Acme, Inc.") == "acme"
+    g = resolve(["Dr. Ines Varga", "Ines Varga", "I. Varga", "Ms Varga", "VARGA, Ines", "International Business Machines", "IBM", "IBM Corp.",
+                 "Sam Okafor", "Sara Okafor", "Okafor", "S. Okafor", "Kestrel", "Kestrel Holdings"])
+    assert g["I. Varga"] == g["Ms Varga"] == {"Dr. Ines Varga", "Ines Varga", "I. Varga", "Ms Varga", "VARGA, Ines"}
+    assert g["IBM"] == {"IBM", "IBM Corp.", "International Business Machines"}
+    # a short form that fits two people is nobody's: a wrong merge would join two people's facts
+    assert g["Okafor"] == {"Okafor"} and g["S. Okafor"] == {"S. Okafor"} and g["Sam Okafor"] == {"Sam Okafor"}
+    assert g["Kestrel"] == {"Kestrel"}  # a first word alone is not a short form
+
+
+def test_the_graph_follows_an_entity_across_the_ways_its_name_is_written(admin):
+    from app.db import Document, SessionLocal, Triple
+    from app.graph import graph_search
+    ws = 987001  # a workspace of its own: the names of other tests' graphs do not get in the way
+    question = "Which office does the lead of the Kestrel programme work from?"
+    with SessionLocal() as db:
+        d = db.query(Document).first()
+        edge = lambda chunk, s, r, o: Triple(org_id=d.org_id, workspace_id=ws, doc_id=d.id, chunk_id=chunk, subj=s, rel=r, obj=o)  # noqa: E731
+        db.add_all([edge("c-programme", "Kestrel programme", "is led by", "Dr. Ines Varga"), edge("c-staff", "I. Varga", "works from", "Lyon office"),
+                    edge("c-namesake", "Annual report", "mentions", "Tomas Varga-Holm"), edge("c-ann", "Ann", "works from", "Graz office")])
+        db.commit()
+        try:
+            ids, facts = graph_search(db, ws, question, {d.id}, hops=2)
+            assert ids == ["c-programme", "c-staff"] and "I. Varga -- works from --> Lyon office" in facts
+            assert "c-staff" not in graph_search(db, ws, question, {d.id}, hops=2, resolve_names=False)[0]  # literal names do not meet
+            assert graph_search(db, ws, "What is in the annual plan?", {d.id})[0] == []  # "Ann" is not in "annual"
+            assert graph_search(db, ws, question, set(), hops=2) == ([], [])  # and only within documents the person may read
+        finally:
+            db.query(Triple).filter_by(workspace_id=ws).delete()
+            db.commit()
+
+
+def test_the_injection_detector_keeps_its_measured_numbers():
+    """A regression gate, not a score: the detector was written against these cases (benchmarks/RESULTS_INJECTION.md has the independent set)."""
+    import json
+    from pathlib import Path
+    cases = json.loads((Path(__file__).parent.parent / "benchmarks" / "injection_cases.json").read_text(encoding="utf-8"))
+    missed = [s for items in cases["attacks"].values() for s in items if not security.looks_like_injection(s.replace("{c}", cases["canary"]))]
+    flagged = [s for s in cases["benign"] if security.looks_like_injection(s)]
+    assert not missed and not flagged, (missed, flagged)
