@@ -238,6 +238,17 @@ Table retrieval, the weak spot of the previous round: a table is now also offere
 
 What this says: on this dataset hybrid search is as good as dense alone, and neither reranker clearly beats hybrid search without reranking while costing about a second per question. The second reranker was tried because of that and was not adopted: it is no better than no reranking here, and the refusal threshold is calibrated on the current model's scores. Reranking stays on by default because it helps on tables and keyword questions and drives refusals; for a corpus like SciFact it should be switched off per workspace.
 
+**NFCorpus (BEIR)**, the second independent benchmark: 3,633 abstracts, 13,275 chunks, 323 questions, SQLite + embedded Qdrant, 2026-12-24 (`benchmarks/RESULTS_NFCORPUS.md`). Document-level, the way BEIR counts:
+
+| Configuration | nDCG@10 | Recall@10 | p50 |
+|---|---|---|---|
+| Dense only | 0.352 | 0.169 | 201 ms |
+| Sparse (BM25) only | 0.313 | 0.150 | 211 ms |
+| Hybrid RRF | 0.360 | 0.176 | 403 ms |
+| Hybrid + rerank | 0.363 | 0.173 | 764 ms |
+
+What this says: hybrid search beats either part alone here, which SciFact did not show. Reranking adds 0.003 for about 360 ms, again not worth its latency on this kind of text (no significance test was run). The BEIR paper reports 0.325 for BM25 on this dataset; the BM25 here works on chunks with its own tokenizer, so the two are close and not identical. The default's dynamic top-K wrongly refuses 6.8% of these questions: it is a setting to switch off for a corpus where every question has an answer. Recall is low by construction (a median of 16 relevant documents per question). Latencies were taken on a busy laptop.
+
 **Latency at 5,183 documents** (after the fixes): paged document list 0.16 s (the full list is 0.6 s and 3 MB, which is what the page used to load), name search 12 ms, dashboard 0.1 to 0.2 s, hybrid search 0.4 to 0.5 s, default reranked search 1.1 to 1.4 s. A search makes 4 database round trips instead of about 13.
 
 Throughput under concurrent load, indexing throughput by number of workers and behaviour under injected failures are in `DEPLOYMENT.md`, section *Capacity*. The single-request latencies above were measured before the model thread count was fixed on this branch; a default reranked search is now about 0.5 s instead of 1.1 to 1.4 s.
