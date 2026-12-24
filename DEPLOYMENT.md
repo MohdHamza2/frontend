@@ -186,6 +186,7 @@ Admins add endpoints under *Integrations* (or `POST /api/v1/admin/webhooks`). No
 
 - The endpoint must be HTTPS at a public address. Deliveries leave from the API and worker containers, so those need outbound access to it; an endpoint inside your own network is refused by design.
 - The signing secret is encrypted with the same key as connector credentials (`SECRET_KEY`). After a key change the old endpoints cannot be signed for: remove and add them again.
+- An endpoint is switched off by itself after 20 deliveries in a row were given up, and stops collecting events while 1000 are waiting for it. Both show as its last error; an admin switches it back on in the UI.
 - Every attempt writes a `webhook_delivery` log line with the endpoint id, delivery id, outcome, attempt and status code. Failures show on the endpoint in the UI with the last error.
 - Deliveries are at least once. A receiver should verify the signature (`verify_webhook` in `sdk/python/rag_client.py`), reject old timestamps and act once per delivery id.
 - A restore from backup brings back deliveries that were pending at backup time, so receivers can see events from before the restore again.

@@ -136,11 +136,12 @@ def _payload(messages, model, as_json, max_tokens, temperature, stream):
 _THINK = re.compile(r"<think>.*?</think>", re.S)
 
 
-def chat(messages: list[dict], model: str = "", as_json: bool = False, max_tokens: int = 1024, temperature: float = 0.1, usage: dict | None = None) -> str:
+def chat(messages: list[dict], model: str = "", as_json: bool = False, max_tokens: int = 1024, temperature: float = 0.1, usage: dict | None = None,
+         timeout: float | None = None) -> str:
     """Blocking completion. Adds token counts into `usage` ({'in','out'}) when given."""
     with telemetry.timed(telemetry.LLM, "chat"):
         r = httpx.post(f"{settings.llm_base_url}/chat/completions", json=_payload(messages, model, as_json, max_tokens, temperature, False),
-                       headers=_headers(), timeout=settings.llm_timeout)
+                       headers=_headers(), timeout=timeout or settings.llm_timeout)
         r.raise_for_status()
         data = r.json()
     text = _THINK.sub("", data["choices"][0]["message"].get("content") or "").strip()
@@ -179,9 +180,9 @@ def _count(usage, reported, messages, text):
     telemetry.TOKENS.labels("out").inc(n_out)
 
 
-def chat_json(messages: list[dict], model: str = "", max_tokens: int = 800, usage: dict | None = None) -> dict:
+def chat_json(messages: list[dict], model: str = "", max_tokens: int = 800, usage: dict | None = None, timeout: float | None = None) -> dict:
     """JSON-mode completion; returns {} when the model emits something unparseable."""
-    text = chat(messages, model, as_json=True, max_tokens=max_tokens, temperature=0, usage=usage)
+    text = chat(messages, model, as_json=True, max_tokens=max_tokens, temperature=0, usage=usage, timeout=timeout)
     try:
         return json.loads(text)
     except json.JSONDecodeError:

@@ -35,13 +35,13 @@ def verify_webhook(secret: str, body: bytes, signature: str, tolerance: int = 30
     body is the request body exactly as received (bytes, before any JSON parsing), signature the X-Rag-Signature header
     ("t=<unix time>,v1=<hex>"), secret the one shown when the webhook was added. Raises ValueError when the signature
     does not match or is older than tolerance seconds. A delivery can arrive more than once: act once per "id"."""
-    parts = dict(p.split("=", 1) for p in signature.split(",") if "=" in p)
+    parts = dict(p.split("=", 1) for p in (signature or "").split(",") if "=" in p)
     try:
         sent = int(parts["t"])
     except (KeyError, ValueError):
         raise ValueError("malformed webhook signature") from None
     want = hmac.new(secret.encode(), f"{sent}.".encode() + body, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(want, parts.get("v1", "")):
+    if not hmac.compare_digest(want.encode(), parts.get("v1", "").encode()):  # bytes: a header with other than ASCII in it is a mismatch, not a TypeError
         raise ValueError("the webhook signature does not match")
     if abs(time.time() - sent) > tolerance:
         raise ValueError("the webhook signature is too old")

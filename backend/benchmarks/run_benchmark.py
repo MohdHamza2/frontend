@@ -11,6 +11,7 @@ Sign-up is closed once an instance has an organization, so point --api at a fres
 """
 import argparse
 import json
+import math
 import secrets
 import time
 from pathlib import Path
@@ -29,6 +30,25 @@ GEN = ["citation_correctness", "citation_precision", *JUDGED, "answer_f1", "answ
        "unanswerable_abstain_rate", "false_abstain_rate", "generation_ms_avg", "tokens_in", "tokens_out", "cost_usd"]
 
 
+STAGES = {"dense": "dense only", "sparse": "sparse (BM25) only", "fused": "hybrid RRF", "reranked": "hybrid RRF + rerank"}
+
+
+def beir(c, items, k=10, depth=50):
+    """nDCG@k and recall@k per document, as BEIR computes them: gains are the judgments' grades, the ideal ranking is over
+    every judged document, and a document counts once however many of its passages were found. One search per question
+    gives all four rankings (the stages of the search explorer), each `depth` passages deep."""
+    tot = {s: [0.0, 0.0] for s in STAGES}
+    for it in items:
+        gains = {g["filename"].lower(): g.get("score", 1) for g in it["gold"]}
+        stages = c.post("/search/explore", json={"query": it["question"], "config": {"mode": "hybrid", "rerank": True, "dynamic_k": False, "candidate_k": depth}}).raise_for_status().json()["stages"]
+        ideal = sum(g / math.log2(i + 2) for i, g in enumerate(sorted(gains.values(), reverse=True)[:k]))
+        for s in STAGES:
+            docs = list(dict.fromkeys(h["filename"].lower() for h in stages.get(s, [])))[:k]
+            tot[s][0] += sum(gains.get(d, 0) / math.log2(i + 2) for i, d in enumerate(docs)) / ideal
+            tot[s][1] += len(set(docs) & set(gains)) / len(gains)
+    return {s: (n / len(items), r / len(items)) for s, (n, r) in tot.items()}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--api", default="http://localhost:8000")
@@ -39,6 +59,7 @@ def main():
     ap.add_argument("--title", default="Benchmark results")
     ap.add_argument("--graph", action="store_true", help="extract a knowledge graph from every document (one model call per chunk) and retrieve with it")
     ap.add_argument("--quick", action="store_true", help="only the default configuration, and no judge: a few minutes instead of an hour with --generate")
+    ap.add_argument("--beir", action="store_true", help="also report document-level nDCG@10 and recall@10 the way BEIR computes them (for its datasets)")
     a = ap.parse_args()
     c = httpx.Client(base_url=a.api + "/api/v1", timeout=600)
     r = c.post("/auth/register", json={"org_name": "Benchmark", "email": f"bench-{secrets.token_hex(4)}@example.com", "password": secrets.token_urlsafe(16)})
@@ -47,7 +68,7 @@ def main():
     c.cookies.clear()
     files, items = sorted(a.corpus.iterdir()), json.loads(a.questions.read_text(encoding="utf-8"))
     quotas = c.get("/admin/org").json()["quotas"]
-    need = {"max_docs": len(files) + 10, "daily_queries": len(items) * (len(CONFIGS) + 2)}
+    need = {"max_docs": len(files) + 10, "daily_queries": len(items) * (len(CONFIGS) + 3)}
     if any(quotas[k] < v for k, v in need.items()):
         c.patch("/admin/org", json={"quotas": {**quotas, **{k: max(quotas[k], v) for k, v in need.items()}}}).raise_for_status()
     t0 = time.time()
@@ -89,6 +110,14 @@ def main():
     best = runs[-1][1]
     out += ["", "## Default configuration by question type", "", "| type | n | recall@5 | mrr | abstention accuracy |", "|---|---|---|---|---|"]
     out += [f"| {t} | {v['n']} | {fmt(v.get('recall@5'))} | {fmt(v.get('mrr'))} | {fmt(v.get('abstention_accuracy'))} |" for t, v in best["metrics"]["by_type"].items()]
+    if a.beir:
+        answerable = [i for i in items if i["gold"]]
+        out += ["", "## Document-level nDCG@10 and recall@10 (the BEIR measures)", "",
+                "Computed per document with graded gains, so these are the numbers to hold against published BEIR results. The tables above "
+                "count passages, with a relevant passage worth 1 and the ideal taken over what was retrieved: they compare configurations here "
+                "and are not BEIR's nDCG. Rankings are 50 passages deep before documents are counted.", "",
+                "| configuration | ndcg@10 | recall@10 |", "|---|---|---|"]
+        out += [f"| {STAGES[s]} | {n:.3f} | {r:.3f} |" for s, (n, r) in beir(c, answerable).items()]
     if a.generate:
         g = run(CONFIGS[-1][0] + " + generation" + ("" if a.quick else " + judge"), {**CONFIGS[-1][1], "generate": True, "judge": not a.quick})
         if a.graph:  # the same questions answered without the graph, to compare

@@ -1,12 +1,13 @@
 """Webhooks: signed, per organization, to public addresses only, retried and given up. The receiver is a real local server."""
 import sys
 import time
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
 from app import connectors, webhooks
-from app.db import SessionLocal, WebhookDelivery, now
+from app.db import SessionLocal, Webhook, WebhookDelivery, now
 from test_connectors import fake, loopback, make, page  # noqa: F401  (fake and loopback are fixtures)
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "sdk" / "python"))
@@ -49,7 +50,7 @@ def test_events_are_signed_and_go_only_to_the_organization_they_happened_in(admi
     assert outsider.get("/admin/webhooks").json()["webhooks"] == []
     for call in (outsider.delete(f"/admin/webhooks/{hid}"), outsider.post(f"/admin/webhooks/{hid}/test"), outsider.get(f"/admin/webhooks/{hid}/deliveries")):
         assert call.status_code == 404
-    for bad in ({"url": "http://example.com/hook", "events": ["document.indexed"]}, {"url": "https://user:pw@example.com/hook", "events": ["document.indexed"]},
+    for bad in ({"url": "http://example.com/hook", "events": ["document.indexed"]}, {"url": "https://user:pw@example.com/hook", "events": ["document.indexed"]}, {"url": "https://:pw@example.com/hook", "events": ["document.indexed"]},
                 {"url": "https://example.com/hook", "events": ["document.read"]}, {"url": "https://example.com/hook", "events": []}):
         assert admin.post("/admin/webhooks", json=bad).status_code == 422, bad
 
@@ -112,7 +113,7 @@ def test_a_webhook_reaches_public_addresses_only_and_follows_no_redirect(admin, 
     # without the test's exemption the guard is the real one: the local server is an internal address
     did = admin.post(f"/admin/webhooks/{made['id']}/test").json()["delivery_id"]
     until(lambda: delivery(did).status == "failed")
-    assert "private or internal" in delivery(did).error and got == [] and not [c for c in fake.calls if c[0] == "POST"]
+    assert delivery(did).error == webhooks.NOT_PUBLIC and got == [] and not [c for c in fake.calls if c[0] == "POST"]
     # an endpoint that answers with a redirect is not followed to wherever it points
     from app import api
     monkeypatch.setattr(api, "_public_addr", lambda url: "127.0.0.1")
@@ -130,9 +131,71 @@ def test_an_endpoint_removed_while_a_delivery_is_on_its_way_does_not_stop_the_ot
     fake.routes["POST /hook"] = lambda q, body, headers: (admin.delete(f"/admin/webhooks/{made['id']}") and None) or (200, {}, b"")  # removed mid-delivery
     first = admin.post(f"/admin/webhooks/{made['id']}/test").json()["delivery_id"]
     second = admin.post(f"/admin/webhooks/{other['id']}/test").json()["delivery_id"]
-    until(lambda: delivery(second) is not None and delivery(second).status == "delivered")
-    assert delivery(first) is None and len(seen) == 1
+    until(lambda: delivery(first) is None and delivery(second) is not None and delivery(second).status == "delivered")
+    assert len(seen) == 1
     admin.delete(f"/admin/webhooks/{other['id']}")
+
+
+def test_a_slow_or_dead_endpoint_cannot_hold_the_loop_or_the_table(admin, fake, loopback, hook, monkeypatch):  # noqa: F811
+    made, got = hook
+    hid = made["id"]
+    assert admin.post("/admin/webhooks", json={"url": fake.url + "/hook", "events": ["document.indexed"]}).status_code == 409  # one address, one endpoint
+    # an endpoint that takes longer than the whole-request deadline is cut off there, whatever it keeps sending
+    monkeypatch.setattr(webhooks, "DEADLINE", 0.5)
+    monkeypatch.setattr(webhooks, "PAUSES", [])
+    fake.routes["POST /hook"] = lambda q, body, headers: time.sleep(3) or (200, {}, b"")
+    did = admin.post(f"/admin/webhooks/{hid}/test").json()["delivery_id"]
+    t = time.time()
+    until(lambda: delivery(did).status == "failed")
+    assert time.time() - t < 2.5 and delivery(did).error == "ReadTimeout"
+    monkeypatch.setattr(webhooks, "DEADLINE", 20)
+    time.sleep(3)  # the test server answers one request at a time: let the slow one end
+    # a delivery whose attempts were all claimed and never recorded (a process that died each time) is given up, not claimed for ever
+    fake.routes["POST /hook"] = lambda q, body, headers: (got.append((body, dict(headers.items()))) or (200, {}, b""))
+    monkeypatch.setattr(webhooks, "PAUSES", [0, 0, 0])
+    with SessionLocal() as db:
+        org = db.get(Webhook, hid).org_id
+        row = WebhookDelivery(webhook_id=hid, org_id=org, event="ping", payload={}, attempts=5, next_try=now())
+        db.add(row)
+        db.commit()
+        stuck = row.id
+    until(lambda: delivery(stuck).status == "failed")
+    assert delivery(stuck).error == "gave up: earlier attempts did not finish" and not got
+    # a request that outlived its lease does not overwrite what the process that took over recorded
+    slow = admin.post(f"/admin/webhooks/{hid}/test").json()["delivery_id"]
+
+    def taken_over(q, body, headers):
+        with SessionLocal() as db:
+            d = db.get(WebhookDelivery, slow)
+            d.status, d.attempts = "delivered", d.attempts + 1
+            db.commit()
+        return 500, {}, b""
+    fake.routes["POST /hook"] = taken_over
+    until(lambda: delivery(slow).status == "delivered")
+    webhooks.deliver_due()
+    assert delivery(slow).status == "delivered" and delivery(slow).error == ""
+    # an endpoint that fails every time is switched off, and one that takes nothing stops collecting events
+    monkeypatch.setattr(webhooks, "PAUSES", [])
+    monkeypatch.setattr(webhooks, "GIVE_UP_RUN", 3)
+    fake.routes["POST /hook"] = lambda q, body, headers: (500, {}, b"")
+    with SessionLocal() as db:
+        db.query(WebhookDelivery).filter_by(webhook_id=hid).delete()
+        db.commit()
+    for _ in range(3):
+        last = admin.post(f"/admin/webhooks/{hid}/test").json()["delivery_id"]
+        until(lambda: delivery(last).status == "failed")
+    mine = admin.get("/admin/webhooks").json()["webhooks"][0]
+    assert mine["enabled"] is False and mine["last_error"].startswith("switched off after 3 deliveries")
+    admin.patch(f"/admin/webhooks/{hid}", params={"enabled": True})
+    monkeypatch.setattr(webhooks, "MAX_PENDING", 2)
+    with SessionLocal() as db:
+        db.query(WebhookDelivery).filter_by(webhook_id=hid).update({"next_try": now() + timedelta(hours=1)})  # nothing is delivered meanwhile
+        for i in range(2):
+            db.add(WebhookDelivery(webhook_id=hid, org_id=org, event="ping", payload={}, next_try=now() + timedelta(hours=1)))
+        db.commit()
+        assert webhooks.emit(db, org, "document.indexed", {"n": 9}) == 0
+        db.commit()
+    assert "being dropped" in admin.get("/admin/webhooks").json()["webhooks"][0]["last_error"]
 
 
 def test_a_finished_sync_is_reported_and_test_deliveries_are_limited(admin, fake, loopback, hook, monkeypatch):  # noqa: F811

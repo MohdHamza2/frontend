@@ -127,8 +127,11 @@ def _redact_quotes(db: Session, doc: Document):
     for m in q:
         srcs = (m.meta or {}).get("sources") or []
         if any(s.get("doc_id") == doc.id for s in srcs):
+            gone = {i for i, s in enumerate(srcs, 1) if s.get("doc_id") == doc.id}
             m.meta = {**m.meta, "sources": [{**s, "text": GONE} if s.get("doc_id") == doc.id else s for s in srcs],
-                      "steps": [{**s, "output": GONE} for s in m.meta.get("steps") or []]}  # tool output quotes what was retrieved
+                      "steps": [{**s, "output": GONE} for s in m.meta.get("steps") or []],  # tool output quotes what was retrieved
+                      # a reported disagreement quotes both sides: it goes when either side's document does
+                      **({"conflicts": [c for c in m.meta["conflicts"] if c.get("a") not in gone and c.get("b") not in gone]} if m.meta.get("conflicts") else {})}
 
 
 def _tell(db: Session, doc: Document, event: str):
@@ -229,6 +232,7 @@ def _ingest(db: Session, job: Job, doc: Document):
     if any(acl != doc.acl for acl in written):
         vectorstore.set_acl(doc.id, doc.acl)  # earlier batches carry an ACL that was changed since
     doc.pages, doc.n_chunks, doc.status, doc.error = parsed.pages, len(rows), "ready", ""
+    _tell(db, doc, "document.indexed")  # in the commit that makes the document ready: the event exists exactly when the document does
     # a new version replaces older ones only after it indexed successfully
     for old in db.query(Document).filter(Document.workspace_id == doc.workspace_id, Document.filename == doc.filename,
                                          Document.id != doc.id, Document.status == "ready"):
@@ -252,6 +256,7 @@ def run_job(job_id: str):
                 job.status, job.stage, job.error = "failed", "Failed", job.error or f"Gave up after {job.attempts} attempts that did not finish"
                 if job.kind == "ingest":
                     doc.status, doc.error = "failed", job.error
+                    _tell(db, doc, "document.failed")
                 db.commit()
                 return
             job.status, job.attempts, job.error = "running", job.attempts + 1, ""
@@ -264,7 +269,6 @@ def run_job(job_id: str):
                     build_graph(db, job, doc)
                 else:
                     _ingest(db, job, doc)
-                    _tell(db, doc, "document.indexed")
                 job.status, job.stage, job.progress = "done", "Completed", 1.0
                 db.commit()
                 return

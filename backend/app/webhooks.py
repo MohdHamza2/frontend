@@ -8,6 +8,7 @@ tells a repeat by its id; it checks the signature before believing the body (sdk
 
 The body says what happened and to which document or connector, by id and name. It never carries document text.
 """
+import asyncio
 import hashlib
 import hmac
 import json
@@ -35,6 +36,9 @@ router = APIRouter(prefix="/admin/webhooks", tags=["webhooks"])
 EVENTS = ("document.indexed", "document.failed", "document.deleted", "connector.synced")
 PAUSES = [60, 300, 1800, 7200, 21600]  # seconds before the second to sixth try; after the sixth the delivery is given up
 MAX_HOOKS, KEEP_DAYS = 10, 30
+DEADLINE, LEASE = 20, timedelta(minutes=2)  # seconds one request may take in all; how long a claim holds (longer than the deadline)
+MAX_PENDING, PER_PASS, GIVE_UP_RUN = 1000, 5, 20  # waiting per endpoint; taken per endpoint in one pass; given-up deliveries in a row that switch an endpoint off
+NOT_PUBLIC = "the address is not a public one, or its name does not resolve"
 SENDS = (60, 600)  # tests and re-sends an organization may ask for: each is up to six requests to an address of its choosing
 _wake = threading.Event()
 
@@ -48,39 +52,58 @@ def emit(db: Session, org_id: int, event: str, data: dict) -> int:
     """Queue the event for every endpoint of the organization that asked for it. The caller commits, so the event exists
     exactly when what it reports does."""
     hooks = [h for h in db.query(Webhook).filter_by(org_id=org_id, enabled=True) if event in (h.events or [])]
+    n = 0
     for h in hooks:
+        if db.query(WebhookDelivery).filter_by(webhook_id=h.id, status="pending").count() >= MAX_PENDING:  # an endpoint that takes nothing must not grow the table without end
+            h.last_error = f"events are being dropped: {MAX_PENDING} deliveries are already waiting for this endpoint"
+            continue
         db.add(WebhookDelivery(webhook_id=h.id, org_id=org_id, event=event, payload=data, next_try=now()))
-    if hooks:
+        n += 1
+    if n:
         _wake.set()
-    return len(hooks)
+    return n
+
+
+async def _send(url: httpx.URL, pinned: httpx.URL, body: bytes, headers: dict) -> int:
+    async with httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False) as http:
+        async with http.stream("POST", pinned, content=body, extensions={"sni_hostname": url.host},
+                               headers={"Host": url.netloc.decode(), "Content-Type": "application/json", "User-Agent": "rag-platform-webhooks", **headers}) as r:
+            return r.status_code
 
 
 def _post(url: str, body: bytes, headers: dict) -> int:
-    """To the address that passed the guard, without following redirects; the answer's body is not read."""
+    """To the address that passed the guard, without following redirects; the answer's body is not read. The whole
+    request has a deadline: the client's own timeout is per read, and an endpoint that keeps sending interim answers
+    would otherwise hold the delivery loop for ever."""
     from .api import _public_addr
     u = httpx.URL(url)
-    with httpx.Client(timeout=10, follow_redirects=False, trust_env=False) as http:
-        with http.stream("POST", u.copy_with(host=_public_addr(url)), content=body, extensions={"sni_hostname": u.host},
-                         headers={"Host": u.netloc.decode(), "Content-Type": "application/json", "User-Agent": "rag-platform-webhooks", **headers}) as r:
-            return r.status_code
+    pinned = u.copy_with(host=_public_addr(url))
+    try:
+        return asyncio.run(asyncio.wait_for(_send(u, pinned, body, headers), DEADLINE))  # cancelling closes the connection
+    except (asyncio.TimeoutError, TimeoutError):
+        raise httpx.ReadTimeout("no answer within the deadline") from None
 
 
 def _deliver(db: Session, did: int) -> bool:
     t = now()
     free = or_(WebhookDelivery.locked_until.is_(None), WebhookDelivery.locked_until < t)
     got = db.execute(update(WebhookDelivery).where(WebhookDelivery.id == did, WebhookDelivery.status == "pending", free)
-                     .values(locked_until=t + timedelta(minutes=2), attempts=WebhookDelivery.attempts + 1)).rowcount
+                     .values(locked_until=t + LEASE, attempts=WebhookDelivery.attempts + 1)).rowcount
     db.commit()
     if not got:  # another process has it
         return False
     d = db.get(WebhookDelivery, did)
-    h = db.get(Webhook, d.webhook_id)
-    if not h or not h.enabled:
-        d.status, d.error, d.locked_until = "failed", "the endpoint was switched off", None
+    h = db.get(Webhook, d.webhook_id) if d else None
+    if not d:  # removed with its endpoint since the claim
+        return True
+    if not h or not h.enabled or d.attempts > len(PAUSES) + 1:
+        # the last case: every earlier attempt was claimed and never came back to record its result (a process that died mid-request each time)
+        d.status, d.locked_until = "failed", None
+        d.error = "the endpoint was switched off" if not h or not h.enabled else "gave up: earlier attempts did not finish"
         db.commit()
         return True
     body = json.dumps({"id": d.id, "event": d.event, "created": d.created.isoformat(), "data": d.payload}, separators=(",", ":"), default=str).encode()
-    url, hid, event = h.url, h.id, d.event
+    url, hid, event, attempt = h.url, h.id, d.event, d.attempts
     try:
         secret = unseal(h.secret)["secret"]
     except (RuntimeError, KeyError):
@@ -94,12 +117,14 @@ def _deliver(db: Session, did: int) -> bool:
         try:
             code = _post(url, body, {"X-Rag-Event": event, "X-Rag-Delivery": str(did), "X-Rag-Signature": sign(secret, body, int(time.time()))})
             err = "" if 200 <= code < 300 else f"the endpoint answered HTTP {code}"
-        except HTTPException as e:  # the address guard: not public, or does not resolve
-            err = str(e.detail)
-        except (httpx.HTTPError, httpx.InvalidURL) as e:  # unreachable
+        except HTTPException:  # the address guard. One answer for "not public" and "does not resolve": the difference would tell which internal names exist
+            err = NOT_PUBLIC
+        except (httpx.HTTPError, httpx.InvalidURL) as e:  # unreachable, or too slow
             err = type(e).__name__
     d, h = db.get(WebhookDelivery, did), db.get(Webhook, hid)
-    if not d or not h:  # the endpoint was removed while this was on its way: its deliveries went with it
+    if not d or not h or d.status != "pending" or d.attempts != attempt:
+        # removed with its endpoint while this was on its way, or this request outlived its lease and another process has
+        # taken the delivery over: the result is theirs to record
         db.rollback()
         return True
     d.response_code = code
@@ -107,6 +132,10 @@ def _deliver(db: Session, did: int) -> bool:
         d.status, d.error = "delivered", ""
     elif d.attempts > len(PAUSES):
         d.status, d.error = "failed", err
+        last = [st for (st,) in db.query(WebhookDelivery.status).filter(WebhookDelivery.webhook_id == hid, WebhookDelivery.status != "pending", WebhookDelivery.id != did)
+                .order_by(WebhookDelivery.id.desc()).limit(GIVE_UP_RUN - 1)]
+        if len(last) == GIVE_UP_RUN - 1 and set(last) == {"failed"}:  # nobody is listening: stop spending the loop's time on it
+            h.enabled, err = False, f"switched off after {GIVE_UP_RUN} deliveries in a row were given up; the last error: {err}"[:300]
     else:
         d.error, d.next_try = err, now() + timedelta(seconds=PAUSES[d.attempts - 1] * random.uniform(0.8, 1.2))  # nosec B311 - spreading retries, not a secret
     h.last_error, h.last_delivery, d.locked_until = err, now(), None
@@ -119,11 +148,17 @@ def _deliver(db: Session, did: int) -> bool:
 
 
 def deliver_due(limit: int = 20) -> int:
-    # shortcut: one delivery at a time per process, so an endpoint that takes the full 10 s holds up the others behind it; a pool per endpoint when that shows
+    # shortcut: one delivery at a time per process. A slow endpoint costs the others at most PER_PASS deadlines per pass (below); a pool per endpoint when that shows
     with SessionLocal() as db:
         t = now()
-        ids = [i for (i,) in db.query(WebhookDelivery.id).filter(WebhookDelivery.status == "pending", WebhookDelivery.next_try <= t,
-                                                                 or_(WebhookDelivery.locked_until.is_(None), WebhookDelivery.locked_until < t)).order_by(WebhookDelivery.id).limit(limit)]
+        rows = db.query(WebhookDelivery.id, WebhookDelivery.webhook_id).filter(
+            WebhookDelivery.status == "pending", WebhookDelivery.next_try <= t, or_(WebhookDelivery.locked_until.is_(None), WebhookDelivery.locked_until < t)
+        ).order_by(WebhookDelivery.next_try, WebhookDelivery.id).limit(limit * 10).all()
+        ids, taken = [], {}
+        for i, hid in rows:  # a few per endpoint in one pass, so one organization's backlog does not stand in front of everyone else's
+            if taken.get(hid, 0) < PER_PASS and len(ids) < limit:
+                taken[hid] = taken.get(hid, 0) + 1
+                ids.append(i)
         return sum(_deliver(db, i) for i in ids)
 
 
@@ -176,10 +211,12 @@ def list_hooks(ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_d
 def add_hook(body: HookIn, request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
     u = urlsplit(body.url.strip())
     # the events name documents: they travel encrypted. A receiver on this machine is for development; in production the guard refuses it anyway
-    if not u.hostname or u.username or (u.scheme != "https" and not (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1"))):
+    if not u.hostname or "@" in u.netloc or (u.scheme != "https" and not (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1"))):
         raise HTTPException(422, "A webhook address starts with https:// and carries no user name or password")
     if not set(body.events) <= set(EVENTS):
         raise HTTPException(422, "Unknown event; choose from " + ", ".join(EVENTS))
+    if db.query(Webhook).filter_by(org_id=ctx.user.org_id, url=body.url.strip()).count():  # ten endpoints, not one address ten times
+        raise HTTPException(409, "This address already has a webhook")
     if db.query(Webhook).filter_by(org_id=ctx.user.org_id).count() >= MAX_HOOKS:
         raise HTTPException(409, f"An organization can have {MAX_HOOKS} webhooks")
     secret = "whsec_" + secrets.token_urlsafe(32)

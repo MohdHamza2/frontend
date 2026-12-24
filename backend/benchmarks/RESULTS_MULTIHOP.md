@@ -38,7 +38,7 @@ Reproduce: `python benchmarks/conflicts_eval.py --n 40` (one model call per case
 | The model's proposals as they come | 20 of 20 | 20 of 20 | 0 |
 | After the check against the sources' text | 20 of 20 | 20 of 20 | 0 |
 
-The set is easy: two short notes, one differing value. The model made no wrong proposal on it, so the check had nothing to remove; what the check does with an invented difference is covered by a test (`tests/test_api.py`), not measured here. Longer sources and differences that need reasoning (a total that does not match its parts) are not covered.
+Measured again on 2026-12-24 after the check was made stricter (a value must stand in its source word for word, not just have its words somewhere in the passage): the same 20 of 20 and no wrong report. The set is easy: two short notes, one differing value. The model made no wrong proposal on it, so the check had nothing to remove; what the check does with an invented difference is covered by a test (`tests/test_api.py`), not measured here. Longer sources and differences that need reasoning (a total that does not match its parts) are not covered.
 
 The generated report follows.
 

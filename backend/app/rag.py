@@ -13,7 +13,7 @@ from . import providers, telemetry, vectorstore
 from .config import DEFAULT_RETRIEVAL, settings
 from .parsing import VISUAL_ONLY
 from .db import Chunk, Document, Trace, Workspace
-from .security import Ctx
+from .security import Ctx, looks_like_injection
 
 ABSTAIN = "I don't have enough evidence in the knowledge base to answer that."
 
@@ -173,8 +173,10 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
     if cfg["graph"]:
         from .graph import graph_search
         with tr.span("graph") as s:
-            ids, out["facts"] = graph_search(db, ws.id, q, {d.id for d in readable_docs(db, ctx, ws.id)} if doc_ids is None else set(doc_ids),
+            readable = {d.id for d in readable_docs(db, ctx, ws.id)}  # also when the caller names documents: the list is a narrowing, never a grant
+            ids, out["facts"] = graph_search(db, ws.id, q, readable if doc_ids is None else readable & set(doc_ids),
                                              hops=2 if cfg.get("graph_two_hop") else 1, resolve_names=bool(cfg.get("graph_resolve", True)))
+            out["facts"] = [f for f in out["facts"] if not looks_like_injection(f)]  # relations were written by a model that read the documents
             have, linked_ids = {h["chunk_id"] for h in fused}, set(ids)
             fused += [{"chunk_id": i, "score": 0.0, "via": "graph"} for i in ids if i not in have]
             s["entities_hit"], s["added"] = len(out["facts"]), len(ids)
