@@ -23,9 +23,9 @@ from sqlalchemy import false, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import identity
+from . import identity, vectorstore
 from .config import settings
-from .db import Group, Org, User, get_db, now
+from .db import Document, Group, Org, User, get_db, now
 from .security import audit, rate_limit
 
 router = APIRouter(prefix="/scim/v2", tags=["scim"])
@@ -591,6 +591,7 @@ def delete_group(gid: str, request: Request, org: Org = Depends(org_of), db: Ses
     name = g.name
     db.delete(g)
     db.commit()
+    _regroup_documents(db, org, name, None)
     audit(db, None, "scim.group_delete", name, request, org_id=org.id)
     return Response(status_code=204)
 
@@ -610,6 +611,20 @@ async def on_invalid(request: Request, e: Exception) -> JSONResponse:
     return await request_validation_exception_handler(request, e)
 
 
+def _regroup_documents(db: Session, org: Org, old: str, new: str | None):
+    """Documents whose readers are the group follow its new name. A removed group's name is taken off them (the owner and
+    admins still read them), so a group created later under that name does not inherit what the old one could read."""
+    was, to = f"group:{old.strip().lower()}", f"group:{new.strip().lower()}" if new else None
+    if was == to:
+        return
+    # shortcut: reads every document row of the organization to find the few that name the group; a (principal -> document) table when organizations hold millions
+    for d in db.query(Document).filter(Document.org_id == org.id):
+        if was in (d.acl or []):
+            d.acl = list(dict.fromkeys(x if x != was else to for x in d.acl if x != was or to))
+            db.commit()
+            vectorstore.set_acl(d.id, d.acl)
+
+
 def _move(db: Session, org: Org, g: Group, name: str, request: Request | None):
     """Rename a group: its members carry the new name, and what the old and new names grant is worked out again."""
     if name == g.name:
@@ -620,3 +635,4 @@ def _move(db: Session, org: Org, g: Group, name: str, request: Request | None):
     _commit(db, "A group with this displayName")
     for u in members:
         identity.apply_groups(db, u, [name if x == old else x for x in (u.groups or [])], request, "scim")
+    _regroup_documents(db, org, old, name)

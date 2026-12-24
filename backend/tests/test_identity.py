@@ -480,14 +480,25 @@ def test_scim_groups_grant_what_the_organization_mapped(client, admin, outsider,
     assert ours("PATCH", f"/Groups/{gid}", json=patch({"op": "add", "path": "members", "value": [{"value": "999999"}]})).status_code == 400
     # another organization's directory cannot touch the group, and cannot join it
     assert theirs("GET", f"/Groups/{gid}").status_code == 404 and theirs("DELETE", f"/Groups/{gid}").status_code == 404
+    # a document whose readers are the group follows the group's name, and loses the name when the group is removed
+    from app.db import Document, SessionLocal
+    doc = admin.upload("editors_only.txt", data=b"The reading room key is kept at the front desk.", visibility="group", group="Knowledge Editors").json()["document_id"]
+
+    def readers():
+        with SessionLocal() as db:
+            return {p for p in db.get(Document, doc).acl if p.startswith("group:")}
+    assert readers() == {"group:knowledge editors"}
     # under a new name the group grants what that name is mapped to: here nothing
     renamed = ours("PUT", f"/Groups/{gid}", json={"displayName": "Librarians", "members": [{"value": ids[0]}, {"value": ids[1]}]})
     assert renamed.status_code == 200 and len(renamed.json()["members"]) == 2
     assert role("omar") == ("viewer", "") and account("omar@aldermoor.example").groups == ["Librarians"]
+    assert readers() == {"group:librarians"}
     assert ours("PATCH", f"/Groups/{gid}", json=patch({"op": "replace", "value": {"displayName": "Knowledge Editors"}})).status_code == 200
     assert role("priya") == ("editor", "library")
     assert ours("DELETE", f"/Groups/{gid}").status_code == 204
     assert role("omar") == ("viewer", "") and account("priya@aldermoor.example").groups == [] and ours("GET", f"/Groups/{gid}").status_code == 404
+    assert readers() == set()  # a group made later under the old name does not inherit the document
+    admin.delete(f"/documents/{doc}")
     for uid in ids:
         ours("DELETE", f"/Users/{uid}")
 
