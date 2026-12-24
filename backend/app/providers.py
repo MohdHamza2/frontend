@@ -75,6 +75,35 @@ def dense_dim() -> int:
     return len(embed_dense(["dim probe"])[0])
 
 
+@lru_cache
+def _clip_text():
+    from fastembed import TextEmbedding
+    return _load(TextEmbedding, settings.clip_text_model)
+
+
+@lru_cache
+def _clip_vision():
+    from fastembed import ImageEmbedding
+    return _load(ImageEmbedding, settings.clip_vision_model)
+
+
+def embed_images(images: list[bytes]) -> list[list[float]]:
+    """Pictures into the space embed_image_query puts questions in. Callers pass bytes parsing has already size-checked."""
+    import io
+    from PIL import Image
+    out = []
+    for i in range(0, len(images), 16):
+        pils = [Image.open(io.BytesIO(b)).convert("RGB") for b in images[i:i + 16]]
+        with _lock:
+            out += [v.tolist() for v in _clip_vision().embed(pils)]
+    return out
+
+
+def embed_image_query(text: str) -> list[float]:
+    with _lock:
+        return next(iter(_clip_text().embed([text]))).tolist()
+
+
 def embed_sparse(texts: list[str], query: bool = False) -> list[tuple[list[int], list[float]]]:
     with _lock:
         m = _sparse()

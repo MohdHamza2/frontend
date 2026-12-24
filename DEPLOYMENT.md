@@ -103,7 +103,24 @@ The sign-in page then shows a single sign-on button next to the password form. C
 
 ## PDF tables without ruling lines
 
-The default table reader only finds tables drawn with lines. For reports whose tables are aligned with whitespace, install Docling next to the application (`pip install -r backend/requirements-docling.txt`, about 1.6 GB with CPU-only PyTorch) and set `PDF_TABLES=docling`. Expect seconds per page instead of milliseconds on CPU, so re-index only the documents that need it. This was measured with a local install; the Docker image does not include Docling and no image with it has been built.
+The default table reader only finds tables drawn with lines. For reports whose tables are aligned with whitespace, install Docling next to the application (`pip install -r backend/requirements-docling.txt`, about 1.6 GB with CPU-only PyTorch) and set `PDF_TABLES=docling`. Expect seconds per page instead of milliseconds on CPU, so re-index only the documents that need it. In Docker, build the backend image with Docling in it and switch it on in the environment file:
+
+```
+WITH_DOCLING=1        # read at build time: docker compose --env-file <file> build api worker
+PDF_TABLES=docling
+```
+
+The image grows from 1.5 GB to 3.7 GB, and the models (about 500 MB) are downloaded to the `/data` volume the first time a PDF is indexed, so the workers need outbound HTTPS once. Measured inside that image: 99.5% of table cells read on the benchmark with embedded fonts, borderless tables included, at about 10 s a page on four shared CPUs (`backend/benchmarks/RESULTS_TABLES.md`). PDFs that use a built-in font without embedding it are the weak case: which substitute font the machine has changes what the layout model sees.
+
+## Image search
+
+Off by default. `VISUAL_SEARCH=true` makes the workers store an embedding of each picture (image files, and pictures inside PDF pages) next to the text index. A question then also returns the pictures that show what it describes, the answer lists them under *Related images*, and the Search page accepts a picture to find similar ones.
+
+- Two CLIP models (about 600 MB together) are downloaded to `/data` on first use. Indexing costs about 50 ms a picture on CPU, a question about 16 ms more.
+- It applies to documents indexed after it is switched on; re-index older ones from the document page. Switching it off stops new pictures being indexed and hides the results; deleting a document or changing its permissions still reaches the pictures already stored.
+- Pictures follow their document's permissions, in the same filter as text.
+- A picture is shown when its score passes `VISUAL_MIN_SCORE` (default 0.28). On the benchmark that keeps 82% of true matches and shows a picture for 6% of unrelated questions; lower it to see more, raise it to see fewer (`backend/benchmarks/RESULTS_VISUAL.md`).
+- Pictures are shown to the person, not given to the language model: the answer's text still comes from text sources only.
 
 ## Scaling on one host
 

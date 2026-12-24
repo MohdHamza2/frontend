@@ -14,6 +14,7 @@ from . import providers
 from .config import settings
 
 COLLECTION = "chunks"
+IMAGES = "images"  # one CLIP vector per picture, same payload and filters as the chunk it belongs to
 # embedded (local) Qdrant is not thread-safe. A server is, and there the lock would run every search in the process one
 # after another and let one hanging call block them all, so it is a no-op.
 _lock = contextlib.nullcontext() if settings.qdrant_url else threading.Lock()
@@ -52,13 +53,60 @@ def _client() -> QdrantClient:
             vectors_config={"dense": qm.VectorParams(size=providers.dense_dim(), distance=qm.Distance.COSINE)},
             sparse_vectors_config={"sparse": qm.SparseVectorParams(modifier=qm.Modifier.IDF)},
         )
-        for name, schema in [("org_id", qm.KeywordIndexParams(type="keyword", is_tenant=True)), ("workspace_id", "integer"),
-                             ("doc_id", "integer"), ("acl", "keyword"), ("kind", "keyword"), ("suspicious", "bool")]:
-            try:  # payload indexes are a no-op in embedded mode
-                c.create_payload_index(COLLECTION, name, field_schema=schema)
-            except Exception:
-                pass
+        _index(c, COLLECTION)
     return c
+
+
+def _index(c: QdrantClient, name: str):
+    for field, schema in [("org_id", qm.KeywordIndexParams(type="keyword", is_tenant=True)), ("workspace_id", "integer"),
+                          ("doc_id", "integer"), ("acl", "keyword"), ("kind", "keyword"), ("suspicious", "bool")]:
+        try:  # payload indexes are a no-op in embedded mode
+            c.create_payload_index(name, field, field_schema=schema)
+        except Exception:
+            pass
+
+
+_images: bool = False  # the image collection is known to exist. Only "yes" is remembered for good: another process (a worker) may create it at any time
+_images_asked = 0.0
+
+
+def has_images(create: bool = False) -> bool:
+    """Deleting and permission changes must reach the pictures too, also after VISUAL_SEARCH was switched off again, so this
+    asks the store instead of the setting."""
+    global _images, _images_asked
+    if _images or (not create and time.monotonic() - _images_asked < 30):  # "not there" is asked again after 30 s, not on every search
+        return _images
+    c = client()
+    with _init_lock:
+        _images, _images_asked = c.collection_exists(IMAGES), time.monotonic()
+        if not _images and create:
+            try:
+                c.create_collection(IMAGES, vectors_config=qm.VectorParams(size=len(providers.embed_image_query("x")), distance=qm.Distance.COSINE))
+            except Exception:  # another replica created it in the same moment
+                if not c.collection_exists(IMAGES):
+                    raise
+            _index(c, IMAGES)
+            _images = True
+    return _images
+
+
+def _collections() -> list[str]:
+    return [COLLECTION, IMAGES] if has_images() else [COLLECTION]
+
+
+def upsert_images(points: list[dict]):
+    """points: {id, vector, payload}; the id is the chunk the picture belongs to."""
+    has_images(create=True)
+    with _lock:
+        client().upsert(IMAGES, [qm.PointStruct(id=p["id"], vector=p["vector"], payload=p["payload"]) for p in points])
+
+
+def search_images(vector: list[float], flt: qm.Filter, limit: int) -> list[dict]:
+    if not has_images():
+        return []
+    with _lock:
+        res = client().query_points(IMAGES, query=vector, query_filter=flt, limit=limit, with_payload=True)
+    return [{"chunk_id": p.payload["chunk_id"], "score": float(p.score), **p.payload} for p in res.points]
 
 
 def upsert(points: list[dict]):
@@ -71,13 +119,15 @@ def upsert(points: list[dict]):
 
 def set_acl(doc_id: int, acl: list[str]):
     """Keep the retrieval-time filter in step with the database."""
-    with _lock:
-        client().set_payload(COLLECTION, payload={"acl": acl}, points=qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=doc_id))]))
+    for name in _collections():
+        with _lock:
+            client().set_payload(name, payload={"acl": acl}, points=qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=doc_id))]))
 
 
 def delete_doc(doc_id: int):
-    with _lock:
-        client().delete(COLLECTION, qm.FilterSelector(filter=qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=doc_id))])))
+    for name in _collections():
+        with _lock:
+            client().delete(name, qm.FilterSelector(filter=qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=doc_id))])))
 
 
 def count(org_id: int, doc_id: int | None = None) -> int:
@@ -85,7 +135,7 @@ def count(org_id: int, doc_id: int | None = None) -> int:
     if doc_id is not None:
         must.append(qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=doc_id)))
     with _lock:
-        return client().count(COLLECTION, count_filter=qm.Filter(must=must), exact=True).count
+        return sum(client().count(name, count_filter=qm.Filter(must=must), exact=True).count for name in _collections())
 
 
 def build_filter(org_id: int, workspace_id: int, principals: list[str] | None, doc_ids: list[int] | None = None,

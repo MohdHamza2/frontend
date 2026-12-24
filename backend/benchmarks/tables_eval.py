@@ -6,6 +6,7 @@ parser's output say the same value for that row and column?
 Also counts tables reported in PDFs that contain none, and the parsing time per page.
 """
 import json
+import os
 import sys
 import time
 from collections import defaultdict
@@ -32,7 +33,7 @@ def cells(parsed) -> dict:
 
 
 def score() -> dict:
-    root = HERE / "data" / "tables"
+    root = HERE / "data" / os.environ.get("TABLES_DIR", "tables")  # tables_embedded: the same tables with their font embedded
     by, pages, t0 = defaultdict(lambda: [0, 0]), 0, time.perf_counter()
     for gt in json.loads((root / "tables.json").read_text(encoding="utf-8")):
         parsed = parsing.parse((root / "corpus" / gt["filename"]).read_bytes(), "pdf")

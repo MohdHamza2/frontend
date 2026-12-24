@@ -24,6 +24,7 @@ class Piece:
     section: str = ""
     kind: str = "text"
     parent: int | None = None  # index into the parents list
+    image: bytes | None = None  # the picture this piece describes, for the image index
 
 
 def split_recursive(text: str, size: int, overlap: int, seps=SEPARATORS) -> list[str]:
@@ -156,7 +157,10 @@ def chunk(elements: list[Element], strategy: str = "auto", size: int = 800, over
     for g in _groups(elements, strategy):
         first, text = g[0], "\n\n".join(e.text for e in g)
         if not parent_child or first.kind != "text":
-            children += [Piece(t, first.page, first.section, first.kind) for t in split(first.kind, text, size if first.kind == "text" else size * 2, overlap)]
+            made = [Piece(t, first.page, first.section, first.kind) for t in split(first.kind, text, size if first.kind == "text" else size * 2, overlap)]
+            if made and first.image:
+                made[0].image = first.image
+            children += made
             continue
         for ptext in split_recursive(text, size * 3, 0):
             kids = split(first.kind, ptext, size, overlap)

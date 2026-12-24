@@ -7,6 +7,7 @@ cells with wrapped text, a grid with empty cells, and a table that continues on 
 repeated header row). Every question asks for one cell: "what is <column> for <row>". Deterministic (fixed seed).
 """
 import json
+import os
 import random
 from pathlib import Path
 
@@ -15,10 +16,23 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-OUT = Path(__file__).parent / "data" / "tables"
+# EMBED_FONTS=1 writes the same tables with a TrueType font embedded (into data/tables_embedded), as most real PDFs have.
+# The default uses the built-in Helvetica, which every reader substitutes with a font of its own: that changes how a page
+# renders from one machine to the next, and with it what a layout model makes of a table without lines.
+EMBED = os.environ.get("EMBED_FONTS") == "1"
+OUT = Path(__file__).parent / "data" / ("tables_embedded" if EMBED else "tables")
+FONT, BOLD = ("Vera", "VeraBd") if EMBED else ("Helvetica", "Helvetica-Bold")
 STYLES = ["grid", "hrules", "borderless", "wrapped", "sparse", "multipage"]
 R = random.Random(7)
 S = getSampleStyleSheet()
+if EMBED:
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    pdfmetrics.registerFont(TTFont("Vera", "Vera.ttf"))
+    pdfmetrics.registerFont(TTFont("VeraBd", "VeraBd.ttf"))
+    for st in S.byName.values():
+        if hasattr(st, "fontName"):
+            st.fontName = BOLD if "Bold" in st.fontName else FONT
 NOTES = ["Replace the seal kit and re-test under load before returning the unit to service",
          "Calibrate against the reference block at the start of every shift and log the reading",
          "Runs only on firmware 4.2 or later; older controllers need the bridge module fitted",
@@ -61,7 +75,7 @@ def build(style: str, n: int, path: Path):
     cell = (lambda v: Paragraph(v, S["BodyText"])) if style == "wrapped" else (lambda v: v)
     repeat = 1 if style != "multipage" or n % 2 == 0 else 0  # half the multi-page tables do not repeat their header
     t = Table([[cell(h) for h in header]] + [[cell(v) for v in r] for r in rows], repeatRows=repeat, colWidths=[70, 60, 70, 60, 70, 150] if style == "wrapped" else None)
-    ts = [("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"), ("VALIGN", (0, 0), (-1, -1), "TOP")]
+    ts = [("FONTNAME", (0, 0), (-1, -1), FONT), ("FONTNAME", (0, 0), (-1, 0), BOLD), ("VALIGN", (0, 0), (-1, -1), "TOP")]
     if style in ("grid", "wrapped", "sparse", "multipage"):
         ts.append(("GRID", (0, 0), (-1, -1), 0.5, colors.black))
     elif style == "hrules":
