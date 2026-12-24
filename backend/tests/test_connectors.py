@@ -138,6 +138,20 @@ def test_website_sync_is_incremental_and_follows_deletions(admin, fake, loopback
     _, st, _ = stats(cid)
     assert (st["added"], st["updated"], st["unchanged"], st["deleted"]) == (0, 0, 3, 0), st
     assert len(fake.calls) > calls
+
+    # the sitemap cannot be read this time: pages only it lists were not looked at, so nothing is deleted
+    site["/"] = page("Harbour handbook", "Welcome to the harbour office.", ["/tides"])  # /pilots is now only in the sitemap, and that fails
+    fake.routes = {"GET /sitemap.xml": lambda *a: (503, {}, b"busy"), **fake.routes}
+    assert connectors.run(cid)
+    settle()
+    status, st, _ = stats(cid)
+    assert st["deleted"] == 0 and st["failed"] == 1 and fake.url + "/pilots" in docs_of(cid), st
+    # robots.txt cannot be read: the rules are unknown, so nothing is read (the private page stays out) and nothing is deleted
+    fake.routes = {"GET /robots.txt": lambda *a: (503, {}, b"busy"), **{k: v for k, v in fake.routes.items() if "sitemap" not in k and "robots" not in k}}
+    before = set(docs_of(cid))
+    assert connectors.run(cid)
+    status, _, err = stats(cid)
+    assert status == "error" and "robots.txt could not be read" in err and set(docs_of(cid)) == before and not any("private" in k for k in before)
     assert admin.delete(f"/connectors/{cid}").json()["documents_deleted"] >= 3
     assert not docs_of(cid)
 
