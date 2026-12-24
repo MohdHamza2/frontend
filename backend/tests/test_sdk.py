@@ -47,7 +47,11 @@ def test_client_reports_refusals_and_waits_when_told_to(client, key, admin, monk
     import rag_client
     from app import main
     waits = []
-    monkeypatch.setattr(rag_client.time, "sleep", lambda s: (waits.append(s), monkeypatch.setattr(main, "_busy", 0)))
+    # the client's own clock only: rag_client.time is the time module, and patching its sleep makes every background loop
+    # of the application (a running job's heartbeat sleeps 30 s) spin without pause for as long as this test runs
+    import time
+    import types
+    monkeypatch.setattr(rag_client, "time", types.SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=lambda s: (waits.append(s), monkeypatch.setattr(main, "_busy", 0))))
     monkeypatch.setattr(main.settings, "busy_wait_seconds", 0)
     monkeypatch.setattr(main, "_busy", main.settings.max_busy_requests)
     assert isinstance(RagClient("", key, client=client).search("pump", rerank=False), list) and waits == [2]

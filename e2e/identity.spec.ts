@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { apiSession, signIn } from "./session";
 
 // The Identity page as an admin: a provider over plain HTTP is refused, one is added without its secret ever coming
 // back and is offered on the sign-in page to a person of this organization, a group is mapped to a role, and a
@@ -12,10 +13,7 @@ let before: { group_roles: object; group_departments: object } | null = null;
 
 test.skip(!ADMIN.email || !ADMIN.password, "set E2E_EMAIL and E2E_PASSWORD");
 
-async function asAdmin(request: import("@playwright/test").APIRequestContext) {
-  const login = await request.post("/api/v1/auth/login", { form: { username: ADMIN.email, password: ADMIN.password } });
-  return login.ok() ? { Authorization: `Bearer ${(await login.json()).access_token}` } : null;
-}
+const asAdmin = (request: import("@playwright/test").APIRequestContext) => apiSession(request, ADMIN);
 
 test.afterAll(async ({ request }) => {
   const headers = await asAdmin(request);
@@ -31,11 +29,7 @@ test("an admin sets up a sign-on provider, a group mapping and provisioning", as
   test.skip(!start.public_url, "the server has no PUBLIC_URL");
   before = { group_roles: start.group_roles, group_departments: start.group_departments };
 
-  await page.goto("/login");
-  await page.getByLabel("Email").fill(ADMIN.email);
-  await page.getByLabel("Password").fill(ADMIN.password);
-  await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(page).not.toHaveURL(/\/login/);
+  await signIn(page, ADMIN);
   await page.goto("/identity");
 
   await page.getByLabel("Name on the sign-in button").fill(NAME);

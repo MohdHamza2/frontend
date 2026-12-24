@@ -1,4 +1,5 @@
 import { expect, Page, test } from "@playwright/test";
+import { apiSession, signIn } from "./session";
 
 // End-to-end pass over the workflows a pilot user touches, as an admin and as a viewer.
 // Needs an admin account of a running instance (see playwright.config.ts). Everything it creates is removed at the end.
@@ -15,22 +16,13 @@ test.skip(!ADMIN.email || !ADMIN.password, "set E2E_EMAIL and E2E_PASSWORD");
 
 test.afterAll(async ({ request }) => {
   // safety net when a test failed before the clean-up test: remove this run's documents and switch off its user
-  const login = await request.post("/api/v1/auth/login", { form: { username: ADMIN.email, password: ADMIN.password } });
-  if (!login.ok()) return;
-  const headers = { Authorization: `Bearer ${(await login.json()).access_token}` };
+  const headers = await apiSession(request, ADMIN);
+  if (!headers) return;
   for (const d of await (await request.get("/api/v1/documents", { headers })).json())
     if ([PUBLIC_DOC, PRIVATE_DOC].includes(d.filename)) await request.delete(`/api/v1/documents/${d.id}`, { headers });
   for (const u of await (await request.get("/api/v1/admin/users", { headers })).json())
     if (u.email === VIEWER.email && u.active) await request.patch(`/api/v1/admin/users/${u.id}`, { headers, data: { active: false } });
 });
-
-async function signIn(page: Page, who: { email: string; password: string }) {
-  await page.goto("/login");
-  await page.getByLabel("Email").fill(who.email);
-  await page.getByLabel("Password").fill(who.password);
-  await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(page).not.toHaveURL(/\/login/);
-}
 
 async function upload(page: Page, name: string, text: string, visibility?: string) {
   await page.goto("/knowledge");
