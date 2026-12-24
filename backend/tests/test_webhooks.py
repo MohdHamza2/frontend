@@ -122,6 +122,19 @@ def test_a_webhook_reaches_public_addresses_only_and_follows_no_redirect(admin, 
     assert delivery(did).error == "the endpoint answered HTTP 302" and ("POST", "/internal") not in fake.calls
 
 
+def test_an_endpoint_removed_while_a_delivery_is_on_its_way_does_not_stop_the_others(admin, fake, loopback, hook):  # noqa: F811
+    made, got = hook
+    other = admin.post("/admin/webhooks", json={"url": fake.url + "/second", "events": ["document.indexed"]}).json()
+    seen = []
+    fake.routes["POST /second"] = lambda q, body, headers: (seen.append(body) or (200, {}, b""))
+    fake.routes["POST /hook"] = lambda q, body, headers: (admin.delete(f"/admin/webhooks/{made['id']}") and None) or (200, {}, b"")  # removed mid-delivery
+    first = admin.post(f"/admin/webhooks/{made['id']}/test").json()["delivery_id"]
+    second = admin.post(f"/admin/webhooks/{other['id']}/test").json()["delivery_id"]
+    until(lambda: delivery(second) is not None and delivery(second).status == "delivered")
+    assert delivery(first) is None and len(seen) == 1
+    admin.delete(f"/admin/webhooks/{other['id']}")
+
+
 def test_a_finished_sync_is_reported_and_test_deliveries_are_limited(admin, fake, loopback, hook, monkeypatch):  # noqa: F811
     made, got = hook
     fake.routes["GET /site/(.*)"] = lambda q, b, h, path: page("Quay rules", "Mooring lines are checked at every tide.") if path == "" else (404, {}, b"gone")

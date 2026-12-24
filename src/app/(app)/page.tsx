@@ -31,7 +31,7 @@ export default function Dashboard() {
               {quota.map(([label, [used, max]]) => (
                 <div key={label}>
                   <div className="flex justify-between text-xs mb-1"><span className="text-neutral-400">{label}</span><span className="tabular-nums text-neutral-300">{used} / {max}</span></div>
-                  <Progress value={max ? used / max : 0} />
+                  <Progress value={max ? used / max : 0} label={label} />
                 </div>
               ))}
             </div>

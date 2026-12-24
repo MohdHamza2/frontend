@@ -24,6 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from .connectors import seal, unseal
 from .db import SessionLocal, Webhook, WebhookDelivery, get_db, now
@@ -75,28 +76,45 @@ def _deliver(db: Session, did: int) -> bool:
     d = db.get(WebhookDelivery, did)
     h = db.get(Webhook, d.webhook_id)
     if not h or not h.enabled:
-        d.status, d.error = "failed", "the endpoint was switched off"
+        d.status, d.error, d.locked_until = "failed", "the endpoint was switched off", None
+        db.commit()
+        return True
+    body = json.dumps({"id": d.id, "event": d.event, "created": d.created.isoformat(), "data": d.payload}, separators=(",", ":"), default=str).encode()
+    url, hid, event = h.url, h.id, d.event
+    try:
+        secret = unseal(h.secret)["secret"]
+    except (RuntimeError, KeyError):
+        secret = None
+    db.commit()  # nothing is held in the database while the endpoint takes its time
+    db.expunge_all()
+    code, err = 0, ""
+    if secret is None:
+        err = "the signing secret cannot be read with the current key"
     else:
-        body = json.dumps({"id": d.id, "event": d.event, "created": d.created.isoformat(), "data": d.payload}, separators=(",", ":"), default=str).encode()
-        code = 0
         try:
-            code = _post(h.url, body, {"X-Rag-Event": d.event, "X-Rag-Delivery": str(d.id), "X-Rag-Signature": sign(unseal(h.secret)["secret"], body, int(time.time()))})
+            code = _post(url, body, {"X-Rag-Event": event, "X-Rag-Delivery": str(did), "X-Rag-Signature": sign(secret, body, int(time.time()))})
             err = "" if 200 <= code < 300 else f"the endpoint answered HTTP {code}"
         except HTTPException as e:  # the address guard: not public, or does not resolve
             err = str(e.detail)
-        except (httpx.HTTPError, httpx.InvalidURL, RuntimeError, KeyError) as e:  # unreachable, or the secret cannot be read with the current key
+        except (httpx.HTTPError, httpx.InvalidURL) as e:  # unreachable
             err = type(e).__name__
-        d.response_code = code
-        if not err:
-            d.status, d.error = "delivered", ""
-        elif d.attempts > len(PAUSES):
-            d.status, d.error = "failed", err
-        else:
-            d.error, d.next_try = err, now() + timedelta(seconds=PAUSES[d.attempts - 1] * random.uniform(0.8, 1.2))  # nosec B311 - spreading retries, not a secret
-        h.last_error, h.last_delivery = err, now()
-        log.info("webhook delivery", extra={"event": "webhook_delivery", "webhook": h.id, "delivery": d.id, "outcome": d.status, "attempt": d.attempts, "status_code": code})
-    d.locked_until = None
-    db.commit()
+    d, h = db.get(WebhookDelivery, did), db.get(Webhook, hid)
+    if not d or not h:  # the endpoint was removed while this was on its way: its deliveries went with it
+        db.rollback()
+        return True
+    d.response_code = code
+    if not err:
+        d.status, d.error = "delivered", ""
+    elif d.attempts > len(PAUSES):
+        d.status, d.error = "failed", err
+    else:
+        d.error, d.next_try = err, now() + timedelta(seconds=PAUSES[d.attempts - 1] * random.uniform(0.8, 1.2))  # nosec B311 - spreading retries, not a secret
+    h.last_error, h.last_delivery, d.locked_until = err, now(), None
+    log.info("webhook delivery", extra={"event": "webhook_delivery", "webhook": hid, "delivery": did, "outcome": d.status, "attempt": d.attempts, "status_code": code})
+    try:
+        db.commit()
+    except StaleDataError:  # removed in the instant between the look and the write
+        db.rollback()
     return True
 
 

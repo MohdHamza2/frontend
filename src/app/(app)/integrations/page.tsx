@@ -32,7 +32,7 @@ export default function Integrations() {
           <Field label="Name"><Input required placeholder="e.g. nightly sync" value={name} maxLength={100} onChange={(e) => setName(e.target.value)} /></Field>
           <fieldset><legend className="text-xs text-neutral-400 mb-1.5">Scopes</legend>
             <div className="flex flex-wrap gap-3">{SCOPES.map((s) => (
-              <label key={s} className={`flex items-center gap-1.5 text-sm ${user.scopes.includes(s) ? "text-neutral-300" : "text-neutral-600"}`}>
+              <label key={s} className={`flex items-center gap-1.5 text-sm ${user.scopes.includes(s) ? "text-neutral-300" : "text-neutral-500"}`}>
                 <input type="checkbox" disabled={!user.scopes.includes(s)} checked={scopes.includes(s)} onChange={(e) => setScopes(e.target.checked ? [...scopes, s] : scopes.filter((x) => x !== s))} />{s}</label>))}</div>
           </fieldset>
           <Button type="submit" disabled={!scopes.length}><KeyRound className="w-4 h-4" />Create key</Button>
@@ -56,7 +56,7 @@ export default function Integrations() {
       </Card>
       <Card title="Using the API">
         <div className="space-y-4">{snippets.map(([label, cmd]) => (
-          <div key={label}><div className="text-xs text-neutral-400 mb-1.5">{label}</div><pre className="text-xs bg-neutral-950 border border-neutral-800 rounded-lg p-3 overflow-x-auto text-neutral-300">{cmd}</pre></div>))}</div>
+          <div key={label}><div className="text-xs text-neutral-400 mb-1.5">{label}</div><pre tabIndex={0} className="text-xs bg-neutral-950 border border-neutral-800 rounded-lg p-3 overflow-x-auto text-neutral-300">{cmd}</pre></div>))}</div>
         <p className="text-[11px] text-neutral-500 mt-4">Web pages and PDFs can also be imported by URL from the Knowledge base page. Websites, databases, cloud drives and wikis are kept in sync from the Connectors page.</p>
       </Card>
       {user.role === "admin" && <Webhooks />}

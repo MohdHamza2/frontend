@@ -190,6 +190,10 @@ Admins add endpoints under *Integrations* (or `POST /api/v1/admin/webhooks`). No
 - Deliveries are at least once. A receiver should verify the signature (`verify_webhook` in `sdk/python/rag_client.py`), reject old timestamps and act once per delivery id.
 - A restore from backup brings back deliveries that were pending at backup time, so receivers can see events from before the restore again.
 
+## Keep-alive between proxy and API
+
+The API container keeps an idle connection for 75 s (`--timeout-keep-alive` in `backend/Dockerfile`) and Caddy drops its idle connections to the API after 30 s (`deploy/Caddyfile`). Keep that order if you change either or put another proxy in front of the API: a proxy that holds connections longer than the server will now and then send a request down one the server has just closed, and a POST fails with a 502 because it cannot be replayed.
+
 ## Scaling on one host
 
 ```

@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { apiSession, signIn } from "./session";
 
 // The Connectors page as an admin: an address inside the network is refused, a connector is added without its secret
 // ever coming back, a sync runs and reports its failure (the token is made up), and the connector is deleted.
@@ -10,19 +11,14 @@ const SECRET = `secret_e2e_${run}`;
 test.skip(!ADMIN.email || !ADMIN.password, "set E2E_EMAIL and E2E_PASSWORD");
 
 test.afterAll(async ({ request }) => {
-  const login = await request.post("/api/v1/auth/login", { form: { username: ADMIN.email, password: ADMIN.password } });
-  if (!login.ok()) return;
-  const headers = { Authorization: `Bearer ${(await login.json()).access_token}` };
+  const headers = await apiSession(request, ADMIN);
+  if (!headers) return;
   for (const c of await (await request.get("/api/v1/connectors", { headers })).json())
     if (c.name.endsWith(run)) await request.delete(`/api/v1/connectors/${c.id}`, { headers });
 });
 
 test("an admin adds, syncs and deletes a connector", async ({ page }) => {
-  await page.goto("/login");
-  await page.getByLabel("Email").fill(ADMIN.email);
-  await page.getByLabel("Password").fill(ADMIN.password);
-  await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(page).not.toHaveURL(/\/login/);
+  await signIn(page, ADMIN);
   await page.goto("/connectors");
 
   await page.getByLabel("Name").fill(`e2e-site-${run}`);

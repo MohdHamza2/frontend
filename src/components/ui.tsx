@@ -152,8 +152,8 @@ export function Bars({ data, fmt = (n) => String(n) }: { data: { label: string; 
   );
 }
 
-export const Progress = ({ value }: { value: number }) => (
-  <div className="h-1.5 rounded bg-neutral-800 overflow-hidden" role="progressbar" aria-valuenow={Math.round(value * 100)} aria-valuemin={0} aria-valuemax={100}>
+export const Progress = ({ value, label = "Progress" }: { value: number; label?: string }) => (
+  <div className="h-1.5 rounded bg-neutral-800 overflow-hidden" role="progressbar" aria-label={label} aria-valuenow={Math.round(value * 100)} aria-valuemin={0} aria-valuemax={100}>
     <div className="h-full bg-indigo-500 transition-all" style={{ width: `${Math.min(100, value * 100)}%` }} />
   </div>
 );

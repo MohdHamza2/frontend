@@ -76,7 +76,7 @@ function SourceCard({ s, open, onToggle }: { s: J; open: boolean; onToggle: () =
       {open && (
         <div className="px-3 pb-3 space-y-2">
           {s.section && <div className="text-neutral-500">Section: {s.section}</div>}
-          <pre className="whitespace-pre-wrap font-sans text-neutral-300 bg-neutral-950 border border-neutral-800 rounded p-2 max-h-56 overflow-y-auto custom-scrollbar">{s.text}</pre>
+          <pre tabIndex={0} className="whitespace-pre-wrap font-sans text-neutral-300 bg-neutral-950 border border-neutral-800 rounded p-2 max-h-56 overflow-y-auto custom-scrollbar">{s.text}</pre>
           {hasImage && (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={`/api/v1/documents/${s.doc_id}/pages/${s.page}`} alt={`${s.filename} page ${s.page}`} loading="lazy" className="w-full rounded border border-neutral-800 bg-white" />

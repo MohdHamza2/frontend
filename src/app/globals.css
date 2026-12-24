@@ -3,6 +3,9 @@
 @theme {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
+  /* Tailwind's neutral-500 is 4.1:1 on the page background and less on cards: below WCAG AA for the small text it is used for.
+     This shade is 4.5:1 or better on every surface here down to neutral-800. */
+  --color-neutral-500: #8f8f8f;
 }
 
 @layer utilities {
