@@ -271,6 +271,10 @@ def test_load_above_the_limit_is_refused_quickly_and_other_routes_stay_fast(admi
     monkeypatch.setattr(settings, "max_busy_requests", 2)
     monkeypatch.setattr(settings, "busy_wait_seconds", 0.3)
     before = telemetry.BUSY._value.get()
+    from app import api
+    # one organization may use every place; with the other tests' second organization counted (a 60 s cache) it gets half and the rest 429
+    monkeypatch.setitem(api._orgs, "n", 1)
+    monkeypatch.setitem(api._orgs, "at", time.monotonic())
 
     def search(_):
         t = time.perf_counter()
