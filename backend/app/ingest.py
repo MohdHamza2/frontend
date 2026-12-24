@@ -131,10 +131,18 @@ def _redact_quotes(db: Session, doc: Document):
                       "steps": [{**s, "output": GONE} for s in m.meta.get("steps") or []]}  # tool output quotes what was retrieved
 
 
+def _tell(db: Session, doc: Document, event: str):
+    """Queue the event for the organization's webhooks; it is committed together with what it reports."""
+    from . import webhooks  # imports the API module, which imports this one
+    webhooks.emit(db, doc.org_id, event, {"document_id": doc.id, "filename": doc.filename, "workspace_id": doc.workspace_id, "version": doc.version,
+                                          "status": doc.status, "pages": doc.pages, "chunks": doc.n_chunks, **({"error": doc.error} if doc.error else {})})
+
+
 def purge_document(db: Session, doc: Document):
     """Complete deletion: vectors, chunks, graph triples, structured tables, jobs, quoted passages in chat history, stored original, row."""
     drop_index(db, doc.id)
     _redact_quotes(db, doc)
+    _tell(db, doc, "document.deleted")
     db.query(Job).filter_by(doc_id=doc.id).delete()
     if doc.path:
         Path(doc.path).unlink(missing_ok=True)
@@ -256,6 +264,7 @@ def run_job(job_id: str):
                     build_graph(db, job, doc)
                 else:
                     _ingest(db, job, doc)
+                    _tell(db, doc, "document.indexed")
                 job.status, job.stage, job.progress = "done", "Completed", 1.0
                 db.commit()
                 return
@@ -273,6 +282,7 @@ def run_job(job_id: str):
                     job.status, job.stage = "failed", "Failed"
                     if job.kind == "ingest":
                         doc.status, doc.error = "failed", job.error
+                        _tell(db, doc, "document.failed")
                     db.commit()
                     return
                 job.stage = f"Retrying after error (attempt {job.attempts})"
@@ -378,6 +388,8 @@ def resume_pending() -> int:
     start_workers()
     from . import connectors  # imports the API module, which imports this one
     connectors.start()
+    from . import webhooks
+    webhooks.start()
     _wake.set()
     return n
 

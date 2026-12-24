@@ -526,6 +526,9 @@ def run(conn_id: int, allow_mass_delete: bool = False) -> bool:
             conn.stats = {k: v for k, v in (conn.stats or {}).items() if k != "allow_mass_delete"}  # permission to delete is for one sync
         conn.status, conn.locked_until, conn.last_sync = status, None, now()
         conn.next_sync = now() + timedelta(minutes=conn.interval_minutes) if conn.interval_minutes else None
+        from . import webhooks  # imports this module
+        webhooks.emit(db, conn.org_id, "connector.synced", {"connector_id": conn.id, "name": conn.name, "kind": conn.kind, "status": status, "error": conn.error,
+                                                            "stats": {k: v for k, v in (conn.stats or {}).items() if k not in ("errors", "allow_mass_delete")}})
         db.commit()
         audit(db, None, "connector.sync", conn.name, org_id=conn.org_id, connector_id=conn.id, status=status, **{k: v for k, v in (conn.stats or {}).items() if k != "errors"})
         return True

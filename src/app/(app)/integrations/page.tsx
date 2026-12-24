@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Badge, Button, Card, Empty, ErrorNote, Field, Input, Page, Spinner, Table } from "@/components/ui";
 import { api, fmtDate, J, useLoad } from "@/lib/api";
 import { useApp } from "@/lib/app";
+import { Webhooks } from "./Webhooks";
 
 const SCOPES = ["read", "query", "write", "admin"];
 
@@ -58,6 +59,7 @@ export default function Integrations() {
           <div key={label}><div className="text-xs text-neutral-400 mb-1.5">{label}</div><pre className="text-xs bg-neutral-950 border border-neutral-800 rounded-lg p-3 overflow-x-auto text-neutral-300">{cmd}</pre></div>))}</div>
         <p className="text-[11px] text-neutral-500 mt-4">Web pages and PDFs can also be imported by URL from the Knowledge base page. Websites, databases, cloud drives and wikis are kept in sync from the Connectors page.</p>
       </Card>
+      {user.role === "admin" && <Webhooks />}
     </Page>
   );
 }

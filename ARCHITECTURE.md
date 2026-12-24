@@ -32,6 +32,7 @@ The browser only ever talks to the Next.js origin. Next proxies `/api/v1/*` to t
 | `rag.py` | Query classification, rewrite / expand / decompose / HyDE, retrieval, rerank, dynamic top-K, parent expansion, prompt, citation verification, confidence, tracing |
 | `agent.py` | Chat, research, agent (tool loop) and compare flows as NDJSON event streams; calculator and read-only SQL tools |
 | `graph.py` | Optional entity-relation extraction and graph-assisted retrieval |
+| `webhooks.py` | An organization's endpoints and the outbox of deliveries to them: signing, the pinned public-address check, retries, the delivery loop, the admin routes |
 | `connectors.py` | Sources outside the platform (website, PostgreSQL, Google Drive, OneDrive, SharePoint, Dropbox, Notion, Confluence): listing, incremental sync, permission copy, deletion, encrypted credentials, OAuth sign-in, the sync loop |
 | `evals.py` | Retrieval metrics, answer metrics, LLM judge, evaluation runs |
 | `api.py` | HTTP routes under `/api/v1` |
@@ -62,6 +63,15 @@ A connector belongs to one workspace and is set up by an admin. A sync is one pa
 Credentials are encrypted with a key derived from `SECRETS_KEY` and are never returned by the API; the settings a credential is bound to (a database's host, port and user, a wiki's address) cannot change without entering it again. Outbound addresses are either fixed in the code (the cloud services), public and pinned to the checked IP (websites, databases), or listed by the operator as `host:port`. The drives sign in with OAuth 2 authorization code and PKCE; the start is a POST, and the callback needs the signed state, the browser's encrypted cookie and the same admin's session.
 
 The sync loop runs in every process that runs jobs and takes due connectors one at a time. shortcut: one long sync delays the others that process would have taken; another process picks them up, and a per-organization limit would be the next step.
+
+## Webhooks
+
+An admin registers up to 10 HTTPS endpoints per organization and picks events: `document.indexed`, `document.failed`, `document.deleted`, `connector.synced`. The event is written to `webhook_deliveries` **in the same transaction as the change it reports** (an outbox), so an event exists exactly when the change was committed, and a loop in every API and worker process delivers what is due. A delivery is claimed with a conditional `UPDATE` and a two-minute lease, so several replicas do not send it twice in the normal case; a process that dies after sending and before recording does cause a repeat, which is why each delivery carries an id for the receiver to deduplicate on.
+
+- **Signed**: `X-Rag-Signature: t=<unix time>,v1=<HMAC-SHA256(secret, "<t>.<body>")>`. The secret is shown once and stored encrypted, because it has to be read back to sign. `verify_webhook` in `sdk/python` checks it and the age.
+- **Where it may go**: the address is resolved and checked like any foreign address (no private, loopback or link-local destination), the connection is pinned to the checked address, and a redirect is not followed. The response body is never stored or shown, only the status code.
+- **What it carries**: which document or connector, its status and counts. Never document text.
+- **Retries**: after about 1 min, 5 min, 30 min, 2 h and 6 h, then the delivery is marked failed and can be sent again by hand. Finished deliveries are pruned after 30 days. Removing or switching off an endpoint drops what was waiting for it.
 
 ## Query path
 
