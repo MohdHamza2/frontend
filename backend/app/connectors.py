@@ -193,15 +193,19 @@ def _website(cfg: dict, secret: dict) -> Iterator[Item]:
     start, limit = cfg["url"], max(1, min(int(cfg.get("max_pages") or 50), 500))
     host, size = urlparse(start).netloc, settings.max_upload_mb * 1024 * 1024
     rp = robotparser.RobotFileParser()
+    absent = lambda e: re.search(r"HTTP 4\d\d$", str(e.detail))  # noqa: E731  the site says there is none; busy, broken or slow says nothing
     try:
         rp.parse(api.fetch_public(urljoin(start, "/robots.txt"), 500_000)[0].decode("utf-8", "replace").splitlines())
-    except HTTPException:
+    except HTTPException as e:
+        if not absent(e):  # the rules exist but cannot be read: reading on would take pages the site keeps out (RFC 9309 says the same)
+            raise RuntimeError(f"{start}: robots.txt could not be read ({e.detail}). Nothing was read or deleted.")
         rp.parse([])  # no robots.txt: everything may be read
     queue, seen = [start], set()
     try:
         queue += re.findall(r"<loc>\s*([^<\s]+)", api.fetch_public(urljoin(start, "/sitemap.xml"), 5_000_000)[0].decode("utf-8", "replace"))
-    except HTTPException:
-        pass
+    except HTTPException as e:
+        if not absent(e):  # pages only the sitemap lists were not looked at this time: they are not gone
+            yield Unreadable(urljoin(start, "/sitemap.xml"), str(e.detail))
     while queue and len(seen) < limit:
         url = urldefrag(queue.pop(0))[0]
         if url in seen or urlparse(url).netloc != host or urlparse(url).scheme not in ("http", "https") or not rp.can_fetch(UA, url):
@@ -241,7 +245,7 @@ def _database(cfg: dict, secret: dict) -> Iterator[Item]:
             for name, sql in cfg["queries"]:
                 # the limit is part of the statement and the rows arrive in batches, so a query cannot fill the worker's memory with rows.
                 # shortcut: one enormous cell is still read whole (PostgreSQL allows 1 GB); give the connector a role that cannot produce one
-                res = conn.execution_options(stream_results=True, max_row_buffer=500).execute(text(f"SELECT * FROM ({sql}) AS connector_query LIMIT {MAX_ROWS}"))
+                res = conn.execution_options(stream_results=True, max_row_buffer=500).execute(text(f"SELECT * FROM ({sql}) AS connector_query LIMIT {MAX_ROWS}"))  # nosec B608 - the query is the admin's own text by design; the connection is read-only and time-limited
                 buf = io.StringIO()
                 w = csv.writer(buf)
                 w.writerow(res.keys())
