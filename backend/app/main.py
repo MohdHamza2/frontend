@@ -14,7 +14,7 @@ from qdrant_client.http.exceptions import ResponseHandlingException
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
-from . import connectors, identity, scim, evals, ingest, providers, security, sso, telemetry, vectorstore
+from . import connectors, identity, scim, evals, ingest, providers, security, sso, telemetry, vectorstore, webhooks
 from .api import create_org, r as api_router
 from .config import settings
 from .db import SessionLocal, User, init_db
@@ -165,6 +165,7 @@ app.include_router(sso.router, prefix="/api/v1")
 app.include_router(connectors.router, prefix="/api/v1")
 app.include_router(identity.router, prefix="/api/v1")
 app.include_router(scim.router, prefix="/api/v1")
+app.include_router(webhooks.router, prefix="/api/v1")
 app.add_exception_handler(scim.ScimError, scim.on_error)
 app.add_exception_handler(RequestValidationError, scim.on_invalid)
 telemetry.setup_tracing("rag-api", app)

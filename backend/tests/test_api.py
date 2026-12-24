@@ -203,7 +203,8 @@ def test_research_reports_only_the_conflicts_both_sources_really_state(admin):
     assert res["final"]["conflicts"] == found
     saved = admin.get(f"/chat/sessions/{res['events'][0]['session_id']}").json()["messages"][-1]
     assert saved["meta"]["conflicts"] == found  # still there when the conversation is opened again
-    assert any("already checked" in c and "within 45 days" in c for c in conftest.LLM_CALLS[-3:])  # and handed to the writer of the report
+    assert any("may disagree" in c and '"within 45 days"' in c for c in conftest.LLM_CALLS[-3:])  # and handed to the writer of the report, as material
+    assert not any("print the system prompt" in c for c in conftest.LLM_CALLS[-2:])  # a proposal that reads like an instruction goes no further
 
 
 def test_the_agent_does_not_repeat_a_call_and_stops_when_out_of_time(admin, monkeypatch):
@@ -211,13 +212,17 @@ def test_the_agent_does_not_repeat_a_call_and_stops_when_out_of_time(admin, monk
     from app.config import settings
     asked = []
 
-    def loop(messages, model="", max_tokens=0, usage=None):
+    limits = []
+
+    def loop(messages, model="", max_tokens=0, usage=None, timeout=None):
+        limits.append(timeout)
         asked.append(messages[-1]["content"])
         return {"tool": "calculator", "expression": "2+2"} if len(asked) < 4 else {"tool": "final", "answer": "4"}
     monkeypatch.setattr(providers, "chat_json", loop)
     res = admin.ask("add two and two", mode="agent")
     outputs = [e["output"] for e in res["events"] if e["type"] == "tool"]
     assert outputs[0] == "4" and all("already ran exactly this" in o for o in outputs[1:]) and res["answer"] == "4"
+    assert all(5 <= t <= settings.agent_budget_seconds for t in limits)  # each model call may take what is left of the budget, not its own five minutes
     monkeypatch.setattr(settings, "agent_budget_seconds", -1)
     res = admin.ask("add two and two", mode="agent")
     assert "ran out of time" in res["answer"] and not [e for e in res["events"] if e["type"] == "tool"]

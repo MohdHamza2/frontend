@@ -516,6 +516,7 @@ def run(conn_id: int, allow_mass_delete: bool = False) -> bool:
         if not got:
             return False
         conn = db.get(Connector, conn_id)
+        told = ""
         try:
             conn.stats, conn.error, status = sync(db, conn, allow_mass_delete or bool((conn.stats or {}).get("allow_mass_delete"))), "", "idle"
         except Exception as e:
@@ -523,9 +524,14 @@ def run(conn_id: int, allow_mass_delete: bool = False) -> bool:
             log.warning("connector %s failed: %s", conn_id, e)
             conn = db.get(Connector, conn_id)
             conn.error, status = str(e)[:1000], "error"
+            # an endpoint outside the platform gets a message written for people, not the text of whatever was raised (a statement, an address)
+            told = conn.error if isinstance(e, RuntimeError) else "The sync failed. The details are on the Connectors page."
             conn.stats = {k: v for k, v in (conn.stats or {}).items() if k != "allow_mass_delete"}  # permission to delete is for one sync
         conn.status, conn.locked_until, conn.last_sync = status, None, now()
         conn.next_sync = now() + timedelta(minutes=conn.interval_minutes) if conn.interval_minutes else None
+        from . import webhooks  # imports this module
+        webhooks.emit(db, conn.org_id, "connector.synced", {"connector_id": conn.id, "name": conn.name, "kind": conn.kind, "status": status, "error": told if status == "error" else "",
+                                                            "stats": {k: v for k, v in (conn.stats or {}).items() if k not in ("errors", "allow_mass_delete")}})
         db.commit()
         audit(db, None, "connector.sync", conn.name, org_id=conn.org_id, connector_id=conn.id, status=status, **{k: v for k, v in (conn.stats or {}).items() if k != "errors"})
         return True

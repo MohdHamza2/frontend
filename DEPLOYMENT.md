@@ -180,6 +180,21 @@ Admins add connectors on the Connectors page; a connector fills one workspace an
 
 Checked without an account: `deploy/test/connector_probe.py` sends each connector's first request to the real service with a made-up token and expects "not authorised", which shows the addresses and request shapes exist. `deploy/test/connector_oauth_check.py` runs the sign-in against Keycloak in Docker. A sync against a real Google, Microsoft, Dropbox, Notion or Confluence account has not been run.
 
+## Webhooks
+
+Admins add endpoints under *Integrations* (or `POST /api/v1/admin/webhooks`). Nothing needs configuring on the server. What an operator should know:
+
+- The endpoint must be HTTPS at a public address. Deliveries leave from the API and worker containers, so those need outbound access to it; an endpoint inside your own network is refused by design.
+- The signing secret is encrypted with the same key as connector credentials (`SECRET_KEY`). After a key change the old endpoints cannot be signed for: remove and add them again.
+- An endpoint is switched off by itself after 20 deliveries in a row were given up, and stops collecting events while 1000 are waiting for it. Both show as its last error; an admin switches it back on in the UI.
+- Every attempt writes a `webhook_delivery` log line with the endpoint id, delivery id, outcome, attempt and status code. Failures show on the endpoint in the UI with the last error.
+- Deliveries are at least once. A receiver should verify the signature (`verify_webhook` in `sdk/python/rag_client.py`), reject old timestamps and act once per delivery id.
+- A restore from backup brings back deliveries that were pending at backup time, so receivers can see events from before the restore again.
+
+## Keep-alive between proxy and API
+
+The API container keeps an idle connection for 75 s (`--timeout-keep-alive` in `backend/Dockerfile`) and Caddy drops its idle connections to the API after 30 s (`deploy/Caddyfile`). Keep that order if you change either or put another proxy in front of the API: a proxy that holds connections longer than the server will now and then send a request down one the server has just closed, and a POST fails with a 502 because it cannot be replayed.
+
 ## Scaling on one host
 
 ```
@@ -242,7 +257,7 @@ docker compose --env-file prod.env --profile monitoring up -d
 |---|---|---|
 | Grafana | `127.0.0.1:3200` | Dashboard *Knowledge platform overview*: traffic, errors, latency by stage, model provider, job queue, dependencies |
 | Prometheus | `127.0.0.1:9390` | Metrics and alert rules (`deploy/monitoring/alerts.yml`) |
-| Alertmanager | `127.0.0.1:9393` | Receives alerts. **It notifies nobody until you add a receiver** in `deploy/monitoring/alertmanager.yml` |
+| Alertmanager | `127.0.0.1:9393` | Receives alerts. **It notifies nobody until you add a receiver** in `deploy/monitoring/alertmanager.yml`. `sh deploy/test/alert_delivery.sh` shows the last hop working: it starts Alertmanager with the shipped routing plus a webhook receiver, posts an alert and waits for it to arrive |
 | Jaeger | `127.0.0.1:16686` | Traces, when `OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318` |
 
 These have no authentication of their own beyond Grafana's password, which is why they listen on localhost only: reach them through an SSH tunnel or put your own authenticated proxy in front. Jaeger here keeps traces in memory; it is for looking at recent requests, not an archive.
@@ -336,6 +351,6 @@ Each line names the script that checks it; all were run on Docker Desktop for Wi
 | SCIM 2.0 protocol behaviour (third-party `scim2-tester`: no errors, no deviations) | `tests/test_identity.py` |
 | Connector sign-in (authorization code, PKCE, refresh token) against Keycloak 26 | `deploy/test/connector_oauth_check.py` |
 | The cloud connectors' addresses and request shapes, against the real services without an account | `deploy/test/connector_probe.py` |
-| Alerting | A stopped vector store raised `DependencyDown` in Alertmanager after 159 s and cleared after restart |
+| Alerting | A stopped vector store raised `DependencyDown` in Alertmanager after 159 s and cleared after restart. Delivery to a receiver: an alert posted to Alertmanager (shipped routing plus a webhook receiver) arrived after 9 s (`deploy/test/alert_delivery.sh`). No pager, chat or mail receiver was configured or tried |
 
 Not verified: certificate issuance by a public authority for a real host name; a long-lived server of your own (the stack was deployed on GitHub's Ubuntu machines by CI and on a clean Linux engine on a laptop); more than one host; load for longer than a few minutes or from real users; delivery of alerts to a person; a restore of a large data set.

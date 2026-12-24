@@ -9,11 +9,15 @@
     for event in rag.ask_stream("Compare the two vendor agreements", mode="research"):
         ...                                                             # {"type": "status" | "sources" | "content" | "final" | ...}
 
+    event = verify_webhook(secret, request_body, headers["X-Rag-Signature"])  # in your webhook receiver; raises ValueError if not from here
+
 A request refused because the service is busy or a limit was reached (429, 503 with Retry-After) is retried up to
 `retries` times after the wait the server asks for. Every other refusal raises RagError with the server's message.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import time
 from dataclasses import dataclass, field
@@ -22,7 +26,26 @@ from typing import Iterator
 
 import httpx
 
-__all__ = ["RagClient", "RagError", "Answer"]
+__all__ = ["RagClient", "RagError", "Answer", "verify_webhook"]
+
+
+def verify_webhook(secret: str, body: bytes, signature: str, tolerance: int = 300) -> dict:
+    """Check a webhook delivery and return it: {"id", "event", "created", "data"}.
+
+    body is the request body exactly as received (bytes, before any JSON parsing), signature the X-Rag-Signature header
+    ("t=<unix time>,v1=<hex>"), secret the one shown when the webhook was added. Raises ValueError when the signature
+    does not match or is older than tolerance seconds. A delivery can arrive more than once: act once per "id"."""
+    parts = dict(p.split("=", 1) for p in (signature or "").split(",") if "=" in p)
+    try:
+        sent = int(parts["t"])
+    except (KeyError, ValueError):
+        raise ValueError("malformed webhook signature") from None
+    want = hmac.new(secret.encode(), f"{sent}.".encode() + body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want.encode(), parts.get("v1", "").encode()):  # bytes: a header with other than ASCII in it is a mismatch, not a TypeError
+        raise ValueError("the webhook signature does not match")
+    if abs(time.time() - sent) > tolerance:
+        raise ValueError("the webhook signature is too old")
+    return json.loads(body)
 
 
 class RagError(Exception):

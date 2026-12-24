@@ -225,7 +225,7 @@ def test_sql_tool_output_that_reads_like_instructions_is_withheld(admin, monkeyp
     table = admin.get(f"/documents/{did}").json()["meta"]["tables"][0]["name"]
     query = [""]
 
-    def scripted(messages, model="", max_tokens=0, usage=None):
+    def scripted(messages, model="", max_tokens=0, usage=None, timeout=None):
         step = sum(m["role"] == "assistant" for m in messages)
         return [{"tool": "sql", "doc_id": did, "query": query[0]}, {"tool": "final", "answer": "done"}][min(step, 1)]
 
@@ -242,7 +242,7 @@ def test_deleting_a_document_clears_agent_tool_output_in_history(admin, monkeypa
     from test_security import sid_of
     did = admin.upload("rv_vault.txt", b"The vault on level minus three opens with the copper token kept by the night porter.").json()["document_id"]
 
-    def scripted(messages, model="", max_tokens=0, usage=None):
+    def scripted(messages, model="", max_tokens=0, usage=None, timeout=None):
         step = sum(m["role"] == "assistant" for m in messages)
         return [{"tool": "search", "query": "How does the vault on level minus three open?"}, {"tool": "final", "answer": "It opens with a token kept by a member of staff [1]."}][min(step, 1)]
 

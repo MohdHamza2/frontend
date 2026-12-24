@@ -33,7 +33,7 @@ Requirements: Python 3.11+, Node 20.9+, and an OpenAI-compatible model endpoint.
 cd backend
 python -m venv .venv
 .venv/Scripts/pip install -r requirements.txt      # Linux/macOS: .venv/bin/pip
-.venv/Scripts/python -m uvicorn app.main:app --port 8000
+.venv/Scripts/python -m uvicorn app.main:app --port 8000 --timeout-keep-alive 75
 ```
 
 **2. Frontend**

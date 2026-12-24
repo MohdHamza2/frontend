@@ -127,14 +127,25 @@ def _redact_quotes(db: Session, doc: Document):
     for m in q:
         srcs = (m.meta or {}).get("sources") or []
         if any(s.get("doc_id") == doc.id for s in srcs):
+            gone = {i for i, s in enumerate(srcs, 1) if s.get("doc_id") == doc.id}
             m.meta = {**m.meta, "sources": [{**s, "text": GONE} if s.get("doc_id") == doc.id else s for s in srcs],
-                      "steps": [{**s, "output": GONE} for s in m.meta.get("steps") or []]}  # tool output quotes what was retrieved
+                      "steps": [{**s, "output": GONE} for s in m.meta.get("steps") or []],  # tool output quotes what was retrieved
+                      # a reported disagreement quotes both sides: it goes when either side's document does
+                      **({"conflicts": [c for c in m.meta["conflicts"] if c.get("a") not in gone and c.get("b") not in gone]} if m.meta.get("conflicts") else {})}
+
+
+def _tell(db: Session, doc: Document, event: str):
+    """Queue the event for the organization's webhooks; it is committed together with what it reports."""
+    from . import webhooks  # imports the API module, which imports this one
+    webhooks.emit(db, doc.org_id, event, {"document_id": doc.id, "filename": doc.filename, "workspace_id": doc.workspace_id, "version": doc.version,
+                                          "status": doc.status, "pages": doc.pages, "chunks": doc.n_chunks, **({"error": doc.error} if doc.error else {})})
 
 
 def purge_document(db: Session, doc: Document):
     """Complete deletion: vectors, chunks, graph triples, structured tables, jobs, quoted passages in chat history, stored original, row."""
     drop_index(db, doc.id)
     _redact_quotes(db, doc)
+    _tell(db, doc, "document.deleted")
     db.query(Job).filter_by(doc_id=doc.id).delete()
     if doc.path:
         Path(doc.path).unlink(missing_ok=True)
@@ -221,6 +232,7 @@ def _ingest(db: Session, job: Job, doc: Document):
     if any(acl != doc.acl for acl in written):
         vectorstore.set_acl(doc.id, doc.acl)  # earlier batches carry an ACL that was changed since
     doc.pages, doc.n_chunks, doc.status, doc.error = parsed.pages, len(rows), "ready", ""
+    _tell(db, doc, "document.indexed")  # in the commit that makes the document ready: the event exists exactly when the document does
     # a new version replaces older ones only after it indexed successfully
     for old in db.query(Document).filter(Document.workspace_id == doc.workspace_id, Document.filename == doc.filename,
                                          Document.id != doc.id, Document.status == "ready"):
@@ -244,6 +256,7 @@ def run_job(job_id: str):
                 job.status, job.stage, job.error = "failed", "Failed", job.error or f"Gave up after {job.attempts} attempts that did not finish"
                 if job.kind == "ingest":
                     doc.status, doc.error = "failed", job.error
+                    _tell(db, doc, "document.failed")
                 db.commit()
                 return
             job.status, job.attempts, job.error = "running", job.attempts + 1, ""
@@ -273,6 +286,7 @@ def run_job(job_id: str):
                     job.status, job.stage = "failed", "Failed"
                     if job.kind == "ingest":
                         doc.status, doc.error = "failed", job.error
+                        _tell(db, doc, "document.failed")
                     db.commit()
                     return
                 job.stage = f"Retrying after error (attempt {job.attempts})"
@@ -378,6 +392,8 @@ def resume_pending() -> int:
     start_workers()
     from . import connectors  # imports the API module, which imports this one
     connectors.start()
+    from . import webhooks
+    webhooks.start()
     _wake.set()
     return n
 

@@ -73,7 +73,7 @@ function Inspector() {
                 <div key={ch.id} className="border border-neutral-800 rounded-lg p-3 bg-neutral-950/50">
                   <div className="flex flex-wrap gap-1.5 mb-2"><Badge>#{ch.idx}</Badge><Badge tone="indigo">{ch.kind}</Badge>{ch.section && <Badge>{ch.section}</Badge>}
                     {ch.parent_id && <Badge>has parent</Badge>}{ch.suspicious && <Badge tone="amber">quarantined</Badge>}</div>
-                  <pre className="whitespace-pre-wrap text-xs text-neutral-300 font-sans overflow-x-auto">{ch.text}</pre>
+                  <pre tabIndex={0} className="whitespace-pre-wrap text-xs text-neutral-300 font-sans overflow-x-auto">{ch.text}</pre>
                 </div>
               ))}
             </div>

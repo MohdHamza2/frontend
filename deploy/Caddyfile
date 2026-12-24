@@ -41,6 +41,9 @@
 			lb_try_duration 5s
 			fail_duration 10s # a replica that refuses connections is skipped for this long
 			flush_interval -1 # answers stream as NDJSON
+			transport http {
+				keepalive 30s # shorter than the API keeps an idle connection (75 s): a reused connection is never one the API has closed
+			}
 		}
 	}
 	handle {

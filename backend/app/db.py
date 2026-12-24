@@ -77,6 +77,39 @@ class IdentityProvider(Base):
     created: Mapped[datetime] = ts()
 
 
+class Webhook(Base):
+    """An address of the organization's own that is told about events (app/webhooks.py)."""
+    __tablename__ = "webhooks"
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    url: Mapped[str] = mapped_column(String(1000))
+    events: Mapped[list] = mapped_column(JSON, default=list)
+    description: Mapped[str] = mapped_column(String(200), default="", server_default="")
+    secret: Mapped[str] = mapped_column(Text)  # the signing secret, encrypted like connector credentials: it must be read back to sign
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    last_delivery: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str] = mapped_column(String(300), default="", server_default="")
+    created: Mapped[datetime] = ts()
+
+
+class WebhookDelivery(Base):
+    """One event for one endpoint: the outbox row, and afterwards the record of how the delivery went."""
+    __tablename__ = "webhook_deliveries"
+    __table_args__ = (Index("ix_webhook_deliveries_due", "status", "next_try"), {"sqlite_autoincrement": True})
+    id: Mapped[int] = pk()
+    webhook_id: Mapped[int] = mapped_column(ForeignKey("webhooks.id", ondelete="CASCADE"), index=True)
+    org_id: Mapped[int] = org_fk()
+    event: Mapped[str] = mapped_column(String(40))
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(20), default="pending")  # pending | delivered | failed
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_try: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    response_code: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str] = mapped_column(String(300), default="", server_default="")
+    created: Mapped[datetime] = ts()
+
+
 class Group(Base):
     """A group pushed by SCIM. Membership is the group's name in User.groups."""
     __tablename__ = "groups"

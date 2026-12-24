@@ -42,7 +42,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         <nav className="flex-1 overflow-y-auto custom-scrollbar p-3 space-y-4">
           {NAV.map(([group, items]) => (
             <div key={group}>
-              <div className="px-3 mb-1 text-[10px] font-semibold uppercase tracking-widest text-neutral-600">{group}</div>
+              <div className="px-3 mb-1 text-[10px] font-semibold uppercase tracking-widest text-neutral-500">{group}</div>
               {items.filter((i) => !i[3] || can(i[3])).map(([href, label, Icon]) => {
                 const active = href === "/" ? path === "/" : path.startsWith(href);
                 return (

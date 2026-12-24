@@ -84,7 +84,8 @@ def resolve(names) -> dict[str, set[str]]:
         if len(w) == 1:
             found = last[k] if len(last[k]) == 1 else initials[k] if len(k) > 1 and len(initials[k]) == 1 and not last[k] else ()
         elif len(w[0]) == 1:  # "i varga": an initial and a surname
-            found = {f for f in last[w[-1]] if f.split()[0][0] == w[0] and len(f.split()) == len(w)}
+            # a surname shared by more than 50 full names points at nobody (and would cost names x names to work out)
+            found = {f for f in last[w[-1]] if f.split()[0][0] == w[0] and len(f.split()) == len(w)} if len(last[w[-1]]) <= 50 else ()
         else:
             continue
         if len(found) == 1:

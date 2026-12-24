@@ -17,4 +17,5 @@ USER app
 ENV DATA_DIR=/data FASTEMBED_CACHE_PATH=/data/models HF_HOME=/data/models/hf
 EXPOSE 8000
 # the app writes its own request log (path only); uvicorn's would also record query strings, which carry single sign-on codes
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+# idle connections are kept longer than the proxy keeps them (deploy/Caddyfile: 30 s), so the proxy never sends a request down one this side has just closed
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--timeout-keep-alive", "75"]

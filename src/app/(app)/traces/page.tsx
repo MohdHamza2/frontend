@@ -37,7 +37,7 @@ function Detail({ id, close }: { id: string; close: () => void }) {
         {!t.spans.length && <div className="text-xs text-neutral-500">No spans recorded.</div>}
       </div>
       {t.answer && <><div className="text-xs text-neutral-500 mb-1">Answer</div><pre className="whitespace-pre-wrap font-sans text-sm text-neutral-300 mb-4">{t.answer}</pre></>}
-      <details className="text-xs text-neutral-400"><summary className="cursor-pointer">Configuration used</summary><pre className="mt-2 overflow-x-auto">{JSON.stringify(t.config, null, 1)}</pre></details>
+      <details className="text-xs text-neutral-400"><summary className="cursor-pointer">Configuration used</summary><pre tabIndex={0} className="mt-2 overflow-x-auto">{JSON.stringify(t.config, null, 1)}</pre></details>
     </Card>
   );
 }

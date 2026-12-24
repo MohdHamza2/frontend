@@ -142,7 +142,7 @@ def test_agent_table_tools_respect_selected_documents(admin, monkeypatch):
     assert admin.upload("sec_note.txt", b"The quarterly review meeting for the orders team is on the third Tuesday.").status_code == 200
     orders, note = doc_id(admin, "sec_orders.csv"), doc_id(admin, "sec_note.txt")
 
-    def scripted(messages, model="", max_tokens=0, usage=None):
+    def scripted(messages, model="", max_tokens=0, usage=None, timeout=None):
         step = sum(m["role"] == "assistant" for m in messages)
         return [{"tool": "list_tables"}, {"tool": "sql", "doc_id": orders, "query": "SELECT 1"}, {"tool": "final", "answer": "done"}][step]
 
@@ -415,9 +415,19 @@ def test_deleting_a_document_removes_its_quotes_from_chat_history(admin):
     res = admin.ask("How is the archive room on level minus two unlocked?")
     sid = sid_of(res)
     assert any("brass key" in s["text"] for s in res["sources"])
+    # a research answer also keeps the words on which two sources disagreed: one such note quoting this document, one that does not
+    from app.db import Message, SessionLocal
+    n = next(i for i, x in enumerate(res["sources"], 1) if x["filename"] == "sec_gone.txt")
+    other = {"topic": "hours", "a": 98, "a_value": "nine", "b": 99, "b_value": "ten"}
+    with SessionLocal() as db:
+        m = db.query(Message).filter_by(session_id=sid, role="assistant").order_by(Message.id.desc()).first()
+        m.meta = {**m.meta, "conflicts": [{"topic": "key", "a": n, "a_value": "the brass key kept at reception", "b": 99, "b_value": "a code"}, other]}
+        db.commit()
     assert admin.delete(f"/documents/{doc_id(admin, 'sec_gone.txt')}").status_code == 200
-    stored = [s for m in admin.get(f"/chat/sessions/{sid}").json()["messages"] for s in (m["meta"] or {}).get("sources", [])]
+    messages = admin.get(f"/chat/sessions/{sid}").json()["messages"]
+    stored = [s for m in messages for s in (m["meta"] or {}).get("sources", [])]
     assert stored and all(s["text"] == ingest.GONE for s in stored if s["filename"] == "sec_gone.txt") and "brass key" not in json.dumps(stored)
+    assert messages[-1]["meta"]["conflicts"] == [other]
 
 
 def test_deleting_a_workspace_removes_its_conversations_and_traces(admin):
