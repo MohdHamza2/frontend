@@ -15,6 +15,7 @@ const SSO_ERRORS: Record<string, string> = {
   deactivated: "This account is deactivated.",
   no_account: "There is no account for this email address. Ask an administrator to add you.",
   other_org: "This email address belongs to an account that single sign-on cannot open. Ask an administrator.",
+  session: "You are signed in to another organization in this browser. Sign out there first, then try again.",
   identity: "This email address is linked to a different identity at the provider. Ask an administrator.",
   busy: "Too many sign-in attempts. Wait a minute and try again.",
 };
@@ -26,6 +27,7 @@ export default function Login() {
   const [busy, setBusy] = useState(false);
   const signup = useLoad<J>("/auth/config").data?.registration_open === true;  // closed once the first organization exists, unless the operator opens it
   const sso = useLoad<J>("/auth/sso/config").data;
+  const [found, setFound] = useState<J[] | null>(null);  // the providers of the organization this email's account is in
   // a failed single sign-on comes back as /login?sso_error=...; read after hydration, so server and client render the same first
   const ssoCode = new URLSearchParams(useSyncExternalStore(() => () => {}, () => window.location.search, () => "")).get("sso_error");
   // only our own wording is shown, whatever the link says
@@ -48,6 +50,15 @@ export default function Login() {
       setError((err as Error).message);
       setBusy(false);
     }
+  };
+
+  const lookUp = async () => {
+    setError("");
+    try {
+      const list = await api(`/auth/sso/discover?email=${encodeURIComponent(f.email)}`);
+      setFound(list);
+      if (list.length === 0) setError("No company login is set up for this email address. Sign in with your password, or use the link your administrator gave you.");
+    } catch (err) { setError((err as Error).message); }
   };
 
   return (
@@ -76,6 +87,15 @@ export default function Login() {
               {sso.label}
             </a>
           )}
+          {sso?.discover && mode === "login" && (found?.length ? found.map((p) => (
+            <a key={p.id} href={`/api/v1/auth/sso/login?provider=${encodeURIComponent(p.id)}`} className="block w-full text-center rounded-lg border border-neutral-700 py-2.5 text-sm text-neutral-200 hover:border-indigo-500 hover:text-indigo-300">
+              {p.label}
+            </a>
+          )) : (
+            <button type="button" disabled={!f.email} onClick={lookUp} className="block w-full text-center rounded-lg border border-neutral-700 py-2.5 text-sm text-neutral-200 hover:border-indigo-500 hover:text-indigo-300 disabled:opacity-50">
+              Use my company login
+            </button>
+          ))}
           {(signup || mode === "register") && (
             <button type="button" onClick={() => { setMode(mode === "login" ? "register" : "login"); setError(""); }} className="w-full text-xs text-neutral-500 hover:text-indigo-400">
               {mode === "login" ? "New here? Create an organization" : "Already have an account? Sign in"}

@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 from contextlib import contextmanager
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, create_engine, text
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from .config import settings
@@ -41,6 +41,7 @@ class Org(Base):
     name: Mapped[str] = mapped_column(String(200))
     quotas: Mapped[dict] = mapped_column(JSON, default=lambda: {"max_docs": 500, "max_storage_mb": 2048, "daily_queries": 2000})
     retention_days: Mapped[int] = mapped_column(Integer, default=0)  # 0 = keep forever
+    identity: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # group_roles, group_departments, scim_token (a hash); see app/identity.py
     created: Mapped[datetime] = ts()
 
 
@@ -55,7 +56,35 @@ class User(Base):
     department: Mapped[str] = mapped_column(String(100), default="general")
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # bumped on password change: older sessions stop working
+    groups: Mapped[list | None] = mapped_column(JSON, nullable=True)  # names, from the sign-on provider's claim or from SCIM
+    external_id: Mapped[str] = mapped_column(String(200), default="", server_default="")  # the directory's id for the person (SCIM externalId)
+    deprovisioned: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # removed by the directory: hidden from it, kept here for the audit trail
     sso_subject: Mapped[str] = mapped_column(String(400), default="", server_default="")  # "issuer subject" of the identity this account signs in with (app/sso.py)
+    created: Mapped[datetime] = ts()
+
+
+class IdentityProvider(Base):
+    """A sign-on provider of one organization: OpenID Connect or SAML 2.0 (app/sso.py, app/identity.py)."""
+    __tablename__ = "identity_providers"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    kind: Mapped[str] = mapped_column(String(10))  # oidc | saml
+    label: Mapped[str] = mapped_column(String(100))
+    config: Mapped[dict] = mapped_column(JSON, default=dict)
+    secret: Mapped[str] = mapped_column(Text, default="")  # the OIDC client secret, encrypted like connector credentials
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created: Mapped[datetime] = ts()
+
+
+class Group(Base):
+    """A group pushed by SCIM. Membership is the group's name in User.groups."""
+    __tablename__ = "groups"
+    __table_args__ = (UniqueConstraint("org_id", "name", name="uq_groups_org_name"), {"sqlite_autoincrement": True})  # a directory keeps the id: never reused
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    name: Mapped[str] = mapped_column(String(200))
+    external_id: Mapped[str] = mapped_column(String(200), default="", server_default="")
     created: Mapped[datetime] = ts()
 
 

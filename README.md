@@ -19,7 +19,8 @@ See `ARCHITECTURE.md` for how it works, `PROJECT_AUDIT.md` for where it started,
 | Retrieval | Dense + BM25 hybrid with RRF, cross-encoder reranking, dynamic top-K, query rewrite / expansion / decomposition / HyDE, parent-child chunks, optional knowledge graph with one or two steps |
 | Answers | Streaming, numbered citations with evidence cards and page images, citation verification, confidence, abstention when evidence is insufficient |
 | Modes | Chat, agent (calculator and read-only SQL over uploaded tables), research reports, two-document comparison |
-| Security | Organizations, single sign-on (OpenID Connect), roles (viewer / editor / admin), per-document permissions enforced inside the vector query, scoped API keys, audit log, quotas, rate limits, prompt-injection quarantine, optional encryption at rest |
+| Identity | Sign-on providers per organization (OpenID Connect and SAML 2.0), groups from the provider or from the directory mapped to roles and departments, provisioning and deprovisioning by SCIM 2.0, documents restricted to a group |
+| Security | Organizations, roles (viewer / editor / admin), per-document permissions enforced inside the vector query, scoped API keys, audit log, quotas, rate limits, prompt-injection quarantine, optional encryption at rest |
 | Quality | Search explorer (dense / sparse / fused / reranked side by side), evaluation studio with datasets and run comparison, request traces, usage and cost analytics |
 
 ## Run it locally
@@ -74,7 +75,8 @@ All settings are environment variables (or `backend/.env`); `backend/.env.exampl
 | `SECRETS_KEY` | derived | Encrypts connector passwords and tokens in the database. Empty = derived from the session secret; changing either means entering them again |
 | `CONNECTOR_ALLOWED_HOSTS` | empty | Internal services connectors may reach, as `host:port`, comma separated (a database, a self-hosted Confluence). Everything else must be a public address |
 | `GRAPH_BUILDS_PER_HOUR` | `20` | Knowledge-graph extractions one organization may start in an hour (each costs a model call per chunk) |
-| `PUBLIC_URL`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | empty | Single sign-on; see `DEPLOYMENT.md` |
+| `PUBLIC_URL` | empty | The address people open. Needed for single sign-on and SCIM; see `DEPLOYMENT.md` |
+| `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | empty | A sign-on provider for the first organization, set by the operator. Each organization's admins add their own on the Identity page |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | off | Send OpenTelemetry traces to this collector |
 
 Retrieval behaviour (mode, top-K, reranking, chunking, query transforms) is set per workspace in *Models & retrieval*.

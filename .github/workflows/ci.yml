@@ -43,7 +43,7 @@ jobs:
         with: { python-version: "3.11", cache: pip, cache-dependency-path: backend/requirements.txt }
       - name: System libraries for OCR
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt scim2-tester==0.6.6  # the tester runs the SCIM protocol checks in tests/test_identity.py
       - name: Retrieval models
         uses: actions/cache@v4
         with: { path: ~/models, key: "models-${{ hashFiles('backend/app/config.py') }}" }
@@ -146,7 +146,7 @@ jobs:
           printf 'JWT_SECRET=%s\nPOSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 16)" > ci.env
       - name: Build and start from empty volumes
         run: |
-          printf 'BOOTSTRAP_ADMIN_EMAIL=%s\nBOOTSTRAP_ADMIN_PASSWORD=%s\nWORKER_REPLICAS=2\n' "$EMAIL" "$PASSWORD" >> ci.env
+          printf 'BOOTSTRAP_ADMIN_EMAIL=%s\nBOOTSTRAP_ADMIN_PASSWORD=%s\nWORKER_REPLICAS=2\nPUBLIC_URL=%s\n' "$EMAIL" "$PASSWORD" "$BASE" >> ci.env
           $COMPOSE up -d --build --wait --wait-timeout 900
       - name: Smoke test
         run: KEEP_DOC=1 sh deploy/test/smoke.sh | tee smoke.log

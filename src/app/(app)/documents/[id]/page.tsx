@@ -104,8 +104,8 @@ function Inspector() {
               <Button small onClick={() => run(() => api(`/documents/${d.id}/reindex`, { body: form }), "Re-indexing started")}>Re-index</Button>
             </div>
             <div className="grid grid-cols-3 gap-3 mt-5 items-end border-t border-neutral-800 pt-4">
-              <Field label="Who can read it"><Select value={acl.visibility} onChange={(e) => setAcl({ ...acl, visibility: e.target.value })}><option value="org">Everyone</option><option value="department">Department</option><option value="private">Only me</option></Select></Field>
-              <Field label="Department"><Input disabled={acl.visibility !== "department"} value={acl.department} onChange={(e) => setAcl({ ...acl, department: e.target.value })} /></Field>
+              <Field label="Who can read it"><Select value={acl.visibility} onChange={(e) => setAcl({ ...acl, visibility: e.target.value })}><option value="org">Everyone</option><option value="department">Department</option><option value="group">Group</option><option value="private">Only me</option></Select></Field>
+              <Field label="Department or group"><Input disabled={acl.visibility !== "department" && acl.visibility !== "group"} value={acl.department} onChange={(e) => setAcl({ ...acl, department: e.target.value })} /></Field>
               <Button small variant="ghost" onClick={() => run(() => api(`/documents/${d.id}`, { method: "PATCH", body: acl }), "Permissions updated")}>Apply</Button>
             </div>
             {msg && <div className="text-xs text-emerald-400 mt-3">{msg}</div>}
