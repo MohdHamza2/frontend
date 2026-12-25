@@ -101,6 +101,30 @@ test("a viewer cannot administer, upload, or see a private document", async ({ p
   await expect(page.getByText(/night supervisor/)).toHaveCount(0);
 });
 
+test("an admin closes a workspace to everyone off its list", async ({ page }) => {
+  const closed = `e2e-closed-${run}`;
+  await signIn(page, ADMIN);
+  await page.goto("/settings");
+  await page.getByLabel("New workspace").fill(closed);
+  await page.getByRole("button", { name: "Create" }).click();
+  await page.getByRole("button", { name: closed, exact: true }).click();
+  await page.getByLabel("Who can open the current workspace").fill(`dept:nobody-${run}`);
+  await page.getByRole("button", { name: "Save access" }).click();
+  await expect(page.getByRole("row").filter({ hasText: closed })).toContainText(`dept:nobody-${run}`);
+  await page.getByText("Sign out").click();
+  await expect(page).toHaveURL(/\/login/);
+  await signIn(page, VIEWER);
+  await expect(page.getByRole("combobox", { name: "Workspace" })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "Workspace" })).not.toContainText(closed);
+  await page.getByText("Sign out").click();
+  await expect(page).toHaveURL(/\/login/);
+  await signIn(page, ADMIN);
+  await page.goto("/settings");
+  page.on("dialog", (d) => d.accept());
+  await page.getByRole("button", { name: `Delete ${closed}` }).click();
+  await expect(page.getByRole("row").filter({ hasText: closed })).toHaveCount(0);
+});
+
 test("a request refused for a session that was just replaced does not sign the person out", async ({ page }) => {
   await signIn(page, VIEWER);
   let refused = 0;

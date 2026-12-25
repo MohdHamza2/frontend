@@ -49,6 +49,7 @@ function Settings() {
   const [cfg, setCfg] = useState<J>(ws.settings);
   const [name, setName] = useState(ws.name);
   const [newWs, setNewWs] = useState("");
+  const [members, setMembers] = useState<string>((ws.members ?? []).join(", "));
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
   const admin = can("admin");
@@ -99,8 +100,9 @@ function Settings() {
       </Card>
 
       <Card title="Workspaces">
-        <Table head={["Name", "Documents", ""]} rows={workspaces.map((w) => [
+        <Table head={["Name", "Documents", "Who can open it", ""]} rows={workspaces.map((w) => [
           <button key="n" className={w.id === ws.id ? "text-indigo-300" : "hover:text-indigo-300"} onClick={() => setWs(w.id)}>{w.name}{w.id === ws.id ? " (current)" : ""}</button>, w.documents,
+          w.restricted ? (w.members ?? []).join(", ") || "Restricted" : "Everyone in the organization",
           admin && workspaces.length > 1 && <Button key="d" small variant="danger" aria-label={`Delete ${w.name}`}
             onClick={() => window.confirm(`Delete workspace ${w.name} and permanently delete its ${w.documents} document(s)?`) && run(() => api(`/workspaces/${w.id}`, { method: "DELETE" }), "Workspace deleted")}><Trash2 className="w-3.5 h-3.5" /></Button>])} />
         {admin && (
@@ -110,6 +112,10 @@ function Settings() {
             </form>
             <form className="flex gap-2 items-end" onSubmit={(e) => { e.preventDefault(); run(() => api("/workspaces", { body: { name: newWs } }), "Workspace created"); setNewWs(""); }}>
               <div className="flex-1"><Field label="New workspace"><Input required placeholder="e.g. Legal" value={newWs} onChange={(e) => setNewWs(e.target.value)} /></Field></div><Button type="submit"><Plus className="w-4 h-4" />Create</Button>
+            </form>
+            <form className="flex gap-2 items-end md:col-span-2" onSubmit={(e) => { e.preventDefault(); run(() => api(`/workspaces/${ws.id}`, { method: "PATCH", body: { members: members.split(",").map((m) => m.trim()).filter(Boolean) } }), "Access updated"); }}>
+              <div className="flex-1"><Field label="Who can open the current workspace" hint="Comma-separated: dept:finance, group:legal, user:ana@example.com. Empty = everyone in the organization. Admins can always open it.">
+                <Input placeholder="Everyone in the organization" value={members} onChange={(e) => setMembers(e.target.value)} /></Field></div><Button variant="ghost" type="submit">Save access</Button>
             </form>
           </div>
         )}
