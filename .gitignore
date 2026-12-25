@@ -45,3 +45,4 @@ backend/benchmarks/data/
 # playwright
 /test-results/
 /playwright-report/
+.rag-stack-*.lock/

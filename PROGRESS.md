@@ -2,6 +2,53 @@
 
 State on 2026-12-23. Phase A is branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`; phase B is branch `feat/advanced-rag`, on top of phase A. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
 
+## Phase D: pilot verification and restricted workspaces
+
+Branches `feat/pilot-verification` and `feat/workspace-access`, on top of `RAG-PDF` at `c853ab8`, 2026-12-26.
+
+**Verified on the merged code** (local, one laptop, unless a line says otherwise):
+
+- Backup drill passes, now including "a second backup or restore is refused while one is running".
+- The stack's real backup (76 MB) restored into an empty stack: healthy after 34 s, 5,113 documents, 22,621 chunks and 314 accounts present, search and sign-in work.
+- Monitoring containers recreated: targets up, 10 alert rules, dashboard, traces.
+- Load for 10 minutes with a replica crashing (0 errors of 1,200) and with a replica left down (9% refused), 5 minutes at 20 searches a second (0 errors of 6,000), a worker killed while indexing (another finishes the job). Figures in `DEPLOYMENT.md`.
+- Real internet: a signed webhook delivered to a public HTTPS receiver; bad certificates and redirects refused. Google's and Microsoft's sign-on metadata and every cloud connector's first request still pass without an account.
+- Keyboard: automated checks on 14 pages (skip link, titles, focus order and visibility, answer announced).
+- Tests on the final code: backend 218 passed and 4 skipped on SQLite, 222 passed and 1 skipped on PostgreSQL with a Qdrant server and Redis (one SDK test was added afterwards and passes with the files it touches); 19 browser tests; static scan and `npm audit` clean. CI results are on the pull request.
+
+**Fixed**
+
+- A request that was in flight when a person changed their password came back 401 and the page signed them out. The client now checks whether the session is still good and repeats the request once.
+- Two restores (or a backup and a restore) could run at once and collide; found by doing it by accident. Both scripts now take a lock.
+- Finished indexing jobs were never pruned; superseded ones older than 30 days now are.
+- `deploy/backup.sh` exited with an error after a good backup whenever pruning skipped an unfinished folder, so cron would have reported a failure. Found by making the drill check the exit status.
+- Webhook deliveries and connector syncs had no metrics; both have counters, an alert and a runbook entry.
+
+**Built**
+
+- Restricted workspaces: an admin gives a workspace a list of people, departments or groups; nobody else in the organization can open it or anything in it (`ARCHITECTURE.md`, security model). Until now every member of an organization could open every workspace.
+- Organization export: `GET /api/v1/admin/export` returns one ZIP with the original files and JSON for workspaces, documents with their permissions, accounts (no password hashes or keys), conversations and evaluation sets. Admin only, audited; an API key exports only what its owner may read.
+- `deploy/test/live_account_check.py` and the section "Checks that need your accounts" in `DEPLOYMENT.md`: what to register at Entra ID, Google, Okta and the drive services, and one command that reports afterwards what the real accounts proved.
+- Slack and email receiver examples in `deploy/monitoring/alertmanager.yml`, both validated with `amtool`.
+
+**Measured and not adopted**
+
+- An open prompt-injection classifier (ProtectAI DeBERTa v3 base v2) beside the rule-based detector: much better on attacks typed at chatbots (1.00 against 0.45 on Lakera's set, 0.41 against 0.06 on deepset's), but it flags 41% of ordinary sentences that talk about instructions, costs 159 ms per passage, and the answering model already followed 0 of 30 attacks. Table and reasoning in `backend/benchmarks/RESULTS_INJECTION.md`.
+
+### Findings in phase D
+
+An independent read-only review of both branches (static, nothing run): 0 critical, 0 high, 2 medium, 5 low. All but one are fixed with a regression test in `tests/test_workspace_access.py`.
+
+| Severity | Finding | Outcome |
+|---|---|---|
+| Medium | Comparing two documents by id did not check their workspace: the file name of a readable document in a closed workspace ended up in a trace the caller could read | Fixed: both documents must be in the workspace the caller opened |
+| Medium | An API key with the `admin` scope read traces of workspaces closed to its owner | Fixed for traces and feedback counts. Such a key can still manage accounts, connectors and the audit log, so it is an admin credential in effect; documented |
+| Low | A directory renaming or removing a group left the old name on workspace member lists, where a later group of that name would inherit it | Fixed: lists follow like document permissions; a list is never left empty |
+| Low | With no workspace named, a request fell through to the first workspace open to the caller, so an upload could land somewhere wider than intended | Fixed: no name means the organization's first workspace, or a refusal |
+| Low | Organization-wide totals (documents, storage) on the dashboard let a member infer the size of closed workspaces | Accepted: the quota is the organization's and members need to see it |
+| Low | The backup lock was in `/tmp` and survived Ctrl-C under `sh` | Fixed: lock in the project folder, removed on signals, refused when the project name cannot be read |
+| Low | The client's retry after a 401 also repeated a failed sign-in | Fixed: requests under `/auth/` are not repeated |
+
 ## Phase C: remaining advanced capabilities
 
 Branches stacked on `RAG-PDF` at `e32a8a9`, one pull request each. State on 2026-12-24.
@@ -259,9 +306,9 @@ Throughput under concurrent load, indexing throughput by number of workers and b
 
 - Ragas. The metric families are implemented directly, and the judge is checked by `benchmarks/judge_check.py`.
 - SPLADE. Measured and left out (`RESULTS_SPARSE.md`); sparse retrieval is BM25.
-- SAML, SCIM, a page-image retrieval model for charts (image search uses CLIP, which cannot read a page), workspace-level membership (every member of an organization sees every workspace; document permissions do the fine-grained control).
+- A page-image retrieval model for charts (image search uses CLIP, which cannot read a page).
 - Object storage. Files are on a Docker volume shared by the API and the workers, which ties them to one host.
-- A nonce-based Content-Security-Policy, alert delivery to a person, continuous database archiving, an off-host copy of backups.
+- A nonce-based Content-Security-Policy, continuous database archiving. The backup script calls a copy command of yours (`BACKUP_COPY_CMD`) but ships none. Alerts reach Alertmanager and a webhook receiver in the test; a channel that reaches a person (Slack, email, a pager) needs your own receiver address.
 
 **Built, with known limits**
 
@@ -273,7 +320,6 @@ Throughput under concurrent load, indexing throughput by number of workers and b
 - With several organizations, two of them together can still hold every place for searches and answers of a replica.
 - The document list checks permissions in Python, so it reads every row of the workspace; fine at 5,000 documents, needs moving into SQL well before 100,000.
 - Analytics aggregates in Python and will need SQL roll-ups past roughly 100,000 traces.
-- Finished jobs are kept as history and never pruned.
 - The knowledge graph is benchmarked on a synthetic corpus only. Entity names are matched after normalising (case, punctuation, titles, legal suffixes, "Surname, Given" order), and a short form is joined to a full name only when exactly one fits, so two people who share a surname stay apart and are not joined; there is no learned entity linking. Extraction is capped at 80 chunks per document, and with it on, up to three linked chunks reach the model even when they look unrelated, so abstention relies more on the model.
 - PDF tables without drawn lines are read as page text unless Docling is switched on. With Docling, a borderless table in a PDF that does not embed its fonts depends on the fonts of the machine (0.29 of cells in the container, 1.0 with fonts embedded). Tables inside scanned pages are OCR text.
 - Single sign-on has not signed a person in at a hosted provider: Entra ID, Google and Okta need a tenant and an app registration. Checked instead: Keycloak 26 end to end, and Google's and Microsoft's published metadata and keys. No directory has provisioned over SCIM; the check is the `scim2-tester` suite. SAML accepts a signed response from the identity provider's pinned certificate only: no encrypted assertions, no single logout, no metadata refresh when the provider rotates its certificate. SCIM filters understand `attr eq "value"` only, there is no bulk endpoint, and `userName` must be an email address. Without SCIM, an account is not removed when a person leaves the provider: their next sign-in fails, an open session lasts until it expires or an admin deactivates the user.
@@ -285,8 +331,10 @@ Throughput under concurrent load, indexing throughput by number of workers and b
 
 - A certificate from a public authority for a real host name.
 - A long-lived server of your own (the Linux checks ran on GitHub's short-lived Ubuntu machines and on a clean engine on this laptop), and more than one host.
-- Load for longer than about 40 seconds per step, or from real users.
-- A restore of a large data set (the drill restores 1 MB in 27 s).
+- Load for longer than 10 minutes, or from real users.
+- A restore of more than 76 MB.
+- Use by a person with a keyboard only or a screen reader (the checks are automated).
+- A restricted workspace's effect on connectors: a connector syncs into the workspace it was created in, and only admins manage connectors.
 - Vision captions beyond one image.
 
 ## Deployment readiness
