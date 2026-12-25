@@ -13,7 +13,10 @@ mkdir -p "$OUT"
 HOSTDIR=$(cd "$OUT" && (pwd -W 2>/dev/null || pwd))
 export MSYS_NO_PATHCONV=1  # Git Bash on Windows would rewrite the container paths below
 dc() { docker compose ${ENV_FILE:+--env-file "$ENV_FILE"} "$@"; }
-trap 'dc up -d' EXIT  # the stack comes back even when a step below fails
+# One backup or restore of a stack at a time: two at once would stop and start the same services under each other.
+LOCK="${TMPDIR:-/tmp}/rag-stack-$(dc config 2>/dev/null | sed -n 's/^name: *//p' | head -n 1).lock"
+mkdir "$LOCK" 2>/dev/null || { echo "another backup or restore of this stack is running (remove $LOCK if that run died)" >&2; exit 1; }
+trap 'rmdir "$LOCK"; dc up -d' EXIT  # the stack comes back even when a step below fails
 dc stop proxy frontend backend worker
 dc exec -T db pg_dump -U rag -Fc rag > "$OUT/db.dump"
 dc stop qdrant

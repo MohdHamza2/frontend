@@ -46,6 +46,14 @@ LATEST=$(dirname "$(ls -1d "$OUT"/2*/complete | sort | tail -n 1)")
 echo "ok: 3 backups taken, the oldest was pruned, the unfinished one and the foreign folder were left alone"
 echo "    newest: $(du -sh "$LATEST" | cut -f1) in $(ls "$LATEST" | tr '\n' ' ')"
 
+echo "--- a second backup or restore is refused while one is running"
+LOCKDIR="${TMPDIR:-/tmp}/rag-stack-$COMPOSE_PROJECT_NAME.lock"; mkdir "$LOCKDIR"
+if sh deploy/restore.sh "$LATEST" >/dev/null 2>&1 || sh deploy/backup.sh "$OUT/never" >/dev/null 2>&1; then rmdir "$LOCKDIR"; fail "a backup or restore ran beside another one"; fi
+[ -d "$LOCKDIR" ] || fail "a refused run removed the other run's lock"
+rmdir "$LOCKDIR"; [ ! -e "$OUT/never/db.dump" ] || fail "a refused backup wrote a dump"; rm -rf "$OUT/never"
+healthy; cites "$TOKEN" || fail "a refused run changed the running stack"
+echo "ok: both refused, the stack is untouched"
+
 echo "--- a damaged backup is refused before anything is replaced"
 cp -r "$LATEST" "$OUT/damaged"; head -c 2000 "$LATEST/qdrant.tgz" > "$OUT/damaged/qdrant.tgz"
 if sh deploy/restore.sh "$OUT/damaged" >/dev/null 2>&1; then fail "a truncated backup was restored"; fi

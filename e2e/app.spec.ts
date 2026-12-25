@@ -101,6 +101,17 @@ test("a viewer cannot administer, upload, or see a private document", async ({ p
   await expect(page.getByText(/night supervisor/)).toHaveCount(0);
 });
 
+test("a request refused for a session that was just replaced does not sign the person out", async ({ page }) => {
+  await signIn(page, VIEWER);
+  let refused = 0;
+  // what a request looks like that left the browser just before a password change gave the person a new session
+  await page.route("**/api/v1/documents*", (route) => (refused++ ? route.continue() : route.fulfill({ status: 401, contentType: "application/json", body: '{"detail":"Not authenticated"}' })));
+  await page.goto("/knowledge");
+  await expect(page.getByRole("row").filter({ hasText: PUBLIC_DOC })).toBeVisible();
+  expect(refused).toBeGreaterThan(1);
+  await expect(page).toHaveURL(/\/knowledge/);
+});
+
 test("a viewer changes their password and the old one stops working", async ({ page }) => {
   await signIn(page, VIEWER);
   await page.goto("/settings");

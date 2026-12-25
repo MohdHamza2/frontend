@@ -41,6 +41,16 @@ after its lease (2 minutes) without any action.
 **First check:** `docker compose $ENV logs worker | grep "failed (attempt"`. The Knowledge page shows the message per document.
 **Then:** "bad file" messages need nothing. Anything else: fix the cause, then re-index the failed documents from the Knowledge page.
 
+## WebhookDeliveriesFailing
+**Means:** deliveries used up their retries: an integration's endpoint is down, slow, or rejecting the signature. The platform itself is working.
+**First check:** `docker compose $ENV logs backend worker | grep webhook_delivery | grep failed` gives the endpoint ids; *Integrations → Webhooks* shows each endpoint's last error.
+**Then:** tell the endpoint's owner. Deliveries can be sent again from the same page once it answers; an endpoint switched off after 20 failures in a row is switched on there too.
+
+## ConnectorSyncsFailing
+**Means:** several syncs of the same kind of source failed within an hour: an expired or revoked sign-in, a provider outage, or a source that moved.
+**First check:** the *Connectors* page shows each connector's error. `docker compose $ENV logs worker | grep "connector .* failed"`.
+**Then:** "sign in again" errors need the connector's owner to reconnect. Documents already indexed stay searchable while syncs fail; nothing is deleted by a failed sync.
+
 ## SearchSlow
 **Means:** 95% of retrieval stages take more than 5 seconds.
 **First check:** Grafana "Stage latency p95": `rerank` slow means the CPU is saturated (reranking is CPU bound);

@@ -13,6 +13,10 @@ dc() { docker compose ${ENV_FILE:+--env-file "$ENV_FILE"} "$@"; }
 # Everything below replaces live data, so a missing or cut-off backup has to be found first.
 for f in db.dump qdrant.tgz files.tgz; do [ -s "$IN/$f" ] || { echo "missing or empty: $IN/$f" >&2; exit 1; }; done
 gzip -t "$IN/qdrant.tgz" "$IN/files.tgz"
+# One backup or restore of a stack at a time: two at once would stop and start the same services under each other.
+LOCK="${TMPDIR:-/tmp}/rag-stack-$(dc config 2>/dev/null | sed -n 's/^name: *//p' | head -n 1).lock"
+mkdir "$LOCK" 2>/dev/null || { echo "another backup or restore of this stack is running (remove $LOCK if that run died)" >&2; exit 1; }
+trap 'rmdir "$LOCK"' EXIT
 dc up -d --no-start
 dc stop proxy frontend backend worker qdrant  # files must not change under a running service
 dc start db

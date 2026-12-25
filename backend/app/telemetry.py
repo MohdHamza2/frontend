@@ -28,6 +28,8 @@ QUERIES = Counter("rag_queries_total", "Questions and searches by outcome", ["ki
 LLM = Histogram("llm_request_duration_seconds", "Model provider call duration", ["op", "outcome"], buckets=_SLOW)
 TOKENS = Counter("llm_tokens_total", "Tokens sent to and received from the model provider", ["direction"])
 BUSY = Counter("requests_refused_busy_total", "Searches and answers refused with 503 because the process was at its limit")
+WEBHOOKS = Counter("webhook_deliveries_total", "Webhook delivery attempts by result", ["outcome"])  # delivered, retry, failed
+SYNCS = Counter("connector_syncs_total", "Connector sync runs by kind of source and result", ["kind", "outcome"])
 JOBS = Histogram("job_duration_seconds", "Indexing and graph job duration by final state", ["kind", "outcome"], buckets=_SLOW)
 deps = None  # set by the API to its dependency check, so /metrics reports the same thing as /health
 

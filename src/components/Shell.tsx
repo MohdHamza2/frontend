@@ -2,6 +2,7 @@
 import { Activity, BarChart3, Bot, FlaskConical, GitCompare, Fingerprint, KeyRound, LayoutDashboard, Library, LogOut, MessageSquare, Plug, Search, Settings, ShieldCheck, Telescope } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { useEffect } from "react";
 import { api } from "@/lib/api";
 import { useApp } from "@/lib/app";
 import { cx } from "./ui";
@@ -16,12 +17,17 @@ const NAV = [
 export function Shell({ children }: { children: React.ReactNode }) {
   const { user, workspaces, ws, setWs, can } = useApp();
   const path = usePathname();
+  // every page has its own title: it is what a screen reader says on arrival and what a tab list shows
+  const here = NAV.flatMap(([, items]) => items.map((i) => [i[0], i[1]] as const)).find(([href]) => (href === "/" ? path === "/" : path.startsWith(href)))?.[1]
+    ?? (path.startsWith("/documents") ? "Document" : "");
+  useEffect(() => { document.title = here ? `${here} · LexiScan` : "LexiScan"; }, [here]);
   const logout = async () => {
     await api("/auth/logout", { method: "POST" }).catch(() => {});
     window.location.href = "/login";
   };
   return (
     <div className="flex h-screen bg-neutral-950 text-neutral-200 overflow-hidden selection:bg-indigo-500/30">
+      <a href="#main" className="sr-only focus:not-sr-only focus:fixed focus:z-50 focus:top-2 focus:left-2 focus:bg-indigo-600 focus:text-white focus:px-3 focus:py-2 focus:rounded-lg">Skip to content</a>
       <aside className="w-64 bg-neutral-900 border-r border-neutral-800 flex flex-col shrink-0">
         <div className="p-5 border-b border-neutral-800">
           <div className="flex items-center gap-3">
@@ -34,7 +40,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
           <label className="block mt-4">
             <span className="sr-only">Workspace</span>
             <select value={ws.id} onChange={(e) => setWs(Number(e.target.value))}
-              className="w-full bg-neutral-950 border border-neutral-800 rounded-lg px-2.5 py-1.5 text-xs text-neutral-200 focus:outline-none focus:border-indigo-500">
+              className="w-full bg-neutral-950 border border-neutral-800 rounded-lg px-2.5 py-1.5 text-xs text-neutral-200 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/40">
               {workspaces.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
             </select>
           </label>
@@ -66,7 +72,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         </div>
       </aside>
       {/* keyed by workspace: switching it remounts the page, so no selection or conversation carries across */}
-      <main key={ws.id} className="flex-1 overflow-y-auto custom-scrollbar">{children}</main>
+      <main key={ws.id} id="main" tabIndex={-1} className="flex-1 overflow-y-auto custom-scrollbar focus:outline-none">{children}</main>
     </div>
   );
 }

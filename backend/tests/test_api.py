@@ -379,3 +379,22 @@ def test_analytics_and_health(client, admin, people):
     h = client.get("/health").json()
     assert h["status"] == "ok" and h["database"] and h["vector_store"]
     assert admin.get("/settings/models").json()["llm"]["ok"]
+
+
+def test_superseded_jobs_are_pruned_after_a_month_and_the_newest_is_kept(admin):
+    from datetime import timedelta
+
+    from app import ingest
+    from app.db import Job, SessionLocal
+    doc = admin.upload("prune_me.txt", b"The ledger room is aired every second Tuesday.").json()["document_id"]
+    admin.wait(admin.post(f"/documents/{doc}/reindex", json={}).json()["task_id"])
+    with SessionLocal() as db:
+        first, last = [j.id for j in db.query(Job).filter_by(doc_id=doc).order_by(Job.created)]
+        assert ingest.prune_jobs(db) == 0  # nothing is old yet
+        for j in db.query(Job).filter_by(doc_id=doc):
+            j.created -= timedelta(days=40)
+        db.commit()
+        assert ingest.prune_jobs(db) == 1
+        assert [j.id for j in db.query(Job).filter_by(doc_id=doc)] == [last] and first != last
+    assert admin.get(f"/documents/{doc}").json()["status"] == "ready"
+    admin.delete(f"/documents/{doc}")
