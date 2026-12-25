@@ -90,7 +90,7 @@ curl -N http://localhost:8000/api/v1/chat/ask -H "X-API-Key: rk_..." -H "Content
   -d '{"query": "What is the leave policy?"}'
 ```
 
-From Python, `sdk/python/rag_client.py` wraps upload, search, ask and streaming in one file that depends only on `httpx` (usage at the top of the file).
+From Python, `sdk/python/rag_client.py` wraps upload, search, ask, streaming, workspaces and the organization export in one file that depends only on `httpx` (usage at the top of the file).
 
 `/chat/ask` and `/compare` stream newline-delimited JSON events: `session`, `status`, `plan`, `tool`, `sources`, `content`, `final`, `error`.
 

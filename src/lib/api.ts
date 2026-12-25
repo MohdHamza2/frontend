@@ -34,7 +34,7 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
     body: opts.form ?? (opts.body !== undefined ? JSON.stringify(opts.body) : undefined),
   });
   let res = await send();
-  if (res.status === 401 && path !== "/auth/me" && (await signedIn())) res = await send();  // refused, so not carried out: safe to send again with the new session
+  if (res.status === 401 && !path.startsWith("/auth/") && (await signedIn())) res = await send();  // refused, so not carried out: safe to send again with the new session
   if (!res.ok) await fail(res);
   return res.json();
 }

@@ -65,9 +65,11 @@ def ndjson(gen, ctx: Ctx):
 
 def get_ws(db: Session, ctx: Ctx, ws_id: int | None) -> Workspace:
     q = db.query(Workspace).filter_by(org_id=ctx.user.org_id)
-    ws = q.filter_by(id=ws_id).first() if ws_id else next((w for w in q.order_by(Workspace.id) if rag.ws_open(ctx, w)), None)
+    # No id means the organization's first workspace, never "the first one open to you": an upload that silently lands
+    # in another workspace would be readable by people the sender did not mean.
+    ws = q.filter_by(id=ws_id).first() if ws_id else q.order_by(Workspace.id).first()
     if not rag.ws_open(ctx, ws):  # same answer for "missing" and "not a member": no existence oracle
-        raise HTTPException(404, "Workspace not found")
+        raise HTTPException(404, "Workspace not found" if ws_id else "The default workspace is not open to you: pass workspace_id")
     return ws
 
 
@@ -889,10 +891,11 @@ def delete_run(rid: int, ctx: Ctx = Depends(require("write")), db: Session = Dep
 # ------------------------------------------------------------------ observability
 def _trace_scope(db: Session, ctx: Ctx):
     q = db.query(Trace).filter(Trace.org_id == ctx.user.org_id)
-    if "admin" in ctx.scopes:
+    if ctx.principals is None:  # a signed-in admin
         return q
-    # non-admins only see their own activity, and not what they asked in a workspace they have since been taken out of
-    return q.filter(Trace.user_id == ctx.user.id, Trace.workspace_id.in_(open_ws_ids(db, ctx) | {0}))
+    # everyone else, an admin's API key included, stays out of workspaces closed to them; non-admins see their own activity only
+    q = q.filter(Trace.workspace_id.in_(open_ws_ids(db, ctx) | {0}))
+    return q if "admin" in ctx.scopes else q.filter(Trace.user_id == ctx.user.id)
 
 
 def _pct(xs: list, p: float):
@@ -912,7 +915,7 @@ def analytics(days: int = 14, ctx: Ctx = Depends(require("read")), db: Session =
         d["cost"] += t.cost
         d["errors"] += t.status == "error"
         d["lat"].append(t.latency_ms)
-    fb = db.query(Feedback.rating, func.count(Feedback.id)).filter(Feedback.org_id == ctx.user.org_id).group_by(Feedback.rating).all()
+    fb = db.query(Feedback.rating, func.count(Feedback.id)).filter(Feedback.trace_id.in_(_trace_scope(db, ctx).with_entities(Trace.id))).group_by(Feedback.rating).all()
     answered = [t for t in rows if t.kind in ("chat", "research", "agent", "compare") and t.status == "ok"]
     ok = [t for t in answered if not t.abstained]
     stage: dict[str, list] = {}
@@ -1051,6 +1054,51 @@ def audit_log(limit: int = 100, action: str = "", ctx: Ctx = Depends(require("ad
         q = q.filter(AuditLog.action.like(f"{action}%"))
     names = {u.id: u.email for u in db.query(User).filter_by(org_id=ctx.user.org_id)}
     return [{**a.dict(), "user": names.get(a.user_id, "-")} for a in q.order_by(AuditLog.id.desc()).limit(max(1, min(limit, 500)))]
+
+
+@r.get("/admin/export")
+def export_org(request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+    """Everything the organization put in, as one ZIP: the original files, and JSON for workspaces, documents with their
+    permissions, accounts (no passwords or keys), conversations and evaluation sets. For moving out or keeping a copy.
+    An API key exports what its owner may read; a signed-in admin exports all of it."""
+    import tempfile
+    import zipfile
+    org = ctx.user.org_id
+    spaces = [w for w in db.query(Workspace).filter_by(org_id=org).order_by(Workspace.id) if rag.ws_open(ctx, w)]
+    open_ids = {w.id for w in spaces}
+    # shortcut: built in one request into a temporary file; move to a background job past a few GB of originals
+    tmp = tempfile.TemporaryFile()
+    dump = lambda rows: json.dumps(rows, default=str, indent=1, ensure_ascii=False)  # noqa: E731
+    missing = []
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        docs = [d for d in db.query(Document).filter(Document.org_id == org, Document.workspace_id.in_(open_ids), Document.status != "superseded").order_by(Document.id) if rag.can_read(ctx, d)]
+        rows = []
+        for d in docs:
+            name = f"files/{d.workspace_id}/{d.id}-" + re.sub(r"[^\w.\- ]", "_", d.filename)
+            try:
+                z.writestr(name, ingest.load_file(d))
+            except Exception:  # a file lost from storage must not cost the rest of the export; the manifest says so
+                missing.append(d.id)
+                name = None
+            rows.append({**d.dict("path"), "file": name})
+        sessions = db.query(ChatSession).filter(ChatSession.org_id == org, ChatSession.workspace_id.in_(open_ids)).order_by(ChatSession.created).all()
+        if ctx.principals is not None:  # a key is not its admin: other people's conversations stay out
+            sessions = [x for x in sessions if x.user_id == ctx.user.id]
+        z.writestr("documents.json", dump(rows))
+        z.writestr("workspaces.json", dump([w.dict() for w in spaces]))
+        z.writestr("accounts.json", dump([_user_out(u) for u in db.query(User).filter_by(org_id=org).order_by(User.id)]))
+        z.writestr("conversations.json", dump([{**x.dict(), "messages": [m.dict("session_id") for m in db.query(Message).filter_by(session_id=x.id).order_by(Message.id)]} for x in sessions]))
+        z.writestr("evaluation_sets.json", dump([x.dict() for x in db.query(EvalDataset).filter(EvalDataset.org_id == org, EvalDataset.workspace_id.in_(open_ids)).order_by(EvalDataset.id)]))
+        z.writestr("manifest.json", dump({"organization": db.get(Org, org).name, "exported": now(), "by": ctx.user.email, "documents": len(rows), "files_missing": missing,
+                                          "conversations": len(sessions), "not_included": "search index (rebuilt by re-indexing), password hashes, API keys, sign-on and connector secrets, audit log (GET /admin/audit)"}))
+    audit(db, ctx, "org.export", "", request, documents=len(rows), conversations=len(sessions), bytes=tmp.tell())
+    tmp.seek(0)
+
+    def body():
+        with tmp:
+            while chunk := tmp.read(1 << 20):
+                yield chunk
+    return StreamingResponse(body(), media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="export-{now():%Y%m%d-%H%M}.zip"', "X-Content-Type-Options": "nosniff"})
 
 
 class OrgPatch(BaseModel):
