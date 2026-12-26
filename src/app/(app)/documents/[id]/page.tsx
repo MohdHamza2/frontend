@@ -2,16 +2,19 @@
 import { ChevronLeft, ChevronRight, Download } from "lucide-react";
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
-import { Suspense, useState } from "react";
+import { Suspense, useRef, useState } from "react";
 import { Badge, Button, Card, Empty, ErrorNote, Field, Input, Page, Progress, Select, Spinner, statusTone, Table, Toggle } from "@/components/ui";
-import { api, fmtBytes, fmtDate, J, useLoad } from "@/lib/api";
+import { api, atSeconds, fmtBytes, fmtDate, J, useLoad } from "@/lib/api";
 import { useApp } from "@/lib/app";
 import { visibility } from "../../knowledge/page";
 
 function Inspector() {
   const { id } = useParams<{ id: string }>();
   const { can, user } = useApp();
-  const [page, setPage] = useState(Number(useSearchParams().get("page")) || 1);
+  const params = useSearchParams();
+  const [page, setPage] = useState(Number(params.get("page")) || 1);
+  const player = useRef<HTMLVideoElement>(null);
+  const seek = (t: number) => { const p = player.current; if (p) { p.currentTime = t; p.play().catch(() => {}); } };
   const [offset, setOffset] = useState(0);
   const { data: d, error, loading, reload } = useLoad<J>(`/documents/${id}`, 1500, (x) => ["queued", "running"].includes(x.job?.status));
   const paged = !!d && d.pages > 0;
@@ -46,6 +49,15 @@ function Inspector() {
       {d.job && ["queued", "running"].includes(d.job.status) && <Card><div className="text-xs text-neutral-400 mb-2">{d.job.kind}: {d.job.stage}</div><Progress value={d.job.progress} /></Card>}
       {(d.meta.warnings || []).length > 0 && <Card title="Extraction notes"><ul className="text-xs text-amber-300/90 list-disc pl-4 space-y-1">{d.meta.warnings.map((w: string) => <li key={w}>{w}</li>)}</ul></Card>}
 
+      {d.meta.duration_s !== undefined && d.status === "ready" && (
+        <Card title={`Recording, ${Math.floor(d.meta.duration_s / 60)} min ${d.meta.duration_s % 60} s${d.meta.language ? `, language ${d.meta.language}` : ""}`}>
+          {/* a video element plays sound-only files too; the transcript below is its text alternative */}
+          <video ref={player} controls preload="metadata" src={`/api/v1/documents/${id}/media`} aria-label={`Recording ${d.filename}`}
+            className={["mp4", "webm", "mov", "mkv"].includes(d.ext) ? "w-full max-h-[50vh] rounded bg-black" : "w-full h-12"}
+            onLoadedMetadata={(e) => { const t = Number(params.get("t")); if (t > 0) e.currentTarget.currentTime = t; }} />
+          <p className="text-[11px] text-neutral-500 mt-2">Each passage of the transcript below starts at the time on its label. Select a time to play from there.</p>
+        </Card>
+      )}
       <div className="grid lg:grid-cols-2 gap-4">
         {visual && (
           <Card title="Page preview" action={paged && (
@@ -72,7 +84,8 @@ function Inspector() {
             <div className="space-y-3 max-h-[70vh] overflow-y-auto custom-scrollbar pr-1">
               {chunks.data.chunks.map((ch: J) => (
                 <div key={ch.id} className="border border-neutral-800 rounded-lg p-3 bg-neutral-950/50">
-                  <div className="flex flex-wrap gap-1.5 mb-2"><Badge>#{ch.idx}</Badge><Badge tone="indigo">{ch.kind}</Badge>{ch.section && <Badge>{ch.section}</Badge>}
+                  <div className="flex flex-wrap gap-1.5 mb-2"><Badge>#{ch.idx}</Badge><Badge tone="indigo">{ch.kind}</Badge>{ch.section && (atSeconds(ch.section) === null ? <Badge>{ch.section}</Badge>
+                    : <button className="text-[11px] px-1.5 py-0.5 rounded bg-neutral-800 text-indigo-300 hover:underline" onClick={() => seek(atSeconds(ch.section)!)} aria-label={`Play from ${ch.section.slice(3)}`}>{ch.section}</button>)}
                     {ch.parent_id && <Badge>has parent</Badge>}{ch.suspicious && <Badge tone="amber">quarantined</Badge>}</div>
                   <pre tabIndex={0} className="whitespace-pre-wrap text-xs text-neutral-300 font-sans overflow-x-auto">{ch.text}</pre>
                 </div>

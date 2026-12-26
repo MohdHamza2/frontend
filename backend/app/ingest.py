@@ -235,7 +235,7 @@ def _ingest(db: Session, job: Job, doc: Document):
     kinds: dict[str, int] = {}
     for k in kids:
         kinds[k.kind] = kinds.get(k.kind, 0) + 1
-    doc.meta = {**doc.meta, "parser": parsed.parser, "warnings": parsed.warnings, "kinds": kinds, "suspicious_chunks": flagged, "pictures": len(pics),
+    doc.meta = {**doc.meta, **parsed.media, "parser": parsed.parser, "warnings": parsed.warnings, "kinds": kinds, "suspicious_chunks": flagged, "pictures": len(pics),
                 **sensitive.scan_chunks(kids),  # counts and pages only, never the values
                 "tables": _store_tables(doc, parsed.elements),
                 "chunking": {"chunk_strategy": cfg["chunk_strategy"], "chunk_size": cfg["chunk_size"], "chunk_overlap": cfg["chunk_overlap"], "parent_child": cfg["parent_child"]}}

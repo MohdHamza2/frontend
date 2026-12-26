@@ -511,6 +511,26 @@ def download(doc_id: int, request: Request, ctx: Ctx = Depends(require("read")),
                     headers={"Content-Disposition": f'attachment; filename="{safe}"', "X-Content-Type-Options": "nosniff"})
 
 
+@r.get("/documents/{doc_id}/media")
+def media(doc_id: int, request: Request, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    """A recording, for the player on its page. Answers byte ranges, which a browser needs to jump to the time a citation names."""
+    d = get_doc(db, ctx, doc_id)
+    if d.ext not in parsing.MEDIA_TYPES:
+        raise HTTPException(404, "Not a recording")
+    data, head = ingest.load_file(d), {"Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"}
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", request.headers.get("range", ""))
+    if not m or not (m.group(1) or m.group(2)):
+        audit(db, ctx, "document.download", d.filename, request, doc_id=d.id)  # once per play, not once per seek
+        return Response(data, media_type=parsing.MEDIA_TYPES[d.ext], headers=head)
+    a, b = (int(m.group(1)), int(m.group(2) or len(data) - 1)) if m.group(1) else (max(0, len(data) - int(m.group(2))), len(data) - 1)
+    b = min(b, len(data) - 1)
+    if a > b:
+        raise HTTPException(416, "Range not satisfiable", headers={"Content-Range": f"bytes */{len(data)}"})
+    if a == 0:
+        audit(db, ctx, "document.download", d.filename, request, doc_id=d.id)
+    return Response(data[a:b + 1], 206, media_type=parsing.MEDIA_TYPES[d.ext], headers={**head, "Content-Range": f"bytes {a}-{b}/{len(data)}"})
+
+
 class ReindexIn(BaseModel):
     chunk_strategy: str | None = None
     chunk_size: int | None = None
