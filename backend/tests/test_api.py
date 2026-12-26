@@ -331,7 +331,7 @@ def test_versioning_reindex_and_complete_deletion(admin):
     v2 = admin.upload("handbook.txt", b"The office cat is called Pixel and visits on Thursdays.").json()
     d2 = admin.get(f"/documents/{v2['document_id']}").json()
     assert d2["version"] == 2 and [v["status"] for v in d2["versions"]] == ["ready", "superseded"]
-    assert vectorstore.count(1, v1["document_id"]) == 0  # old version is out of the index
+    assert vectorstore.count(1, v1["document_id"]) == 1  # the old version stays for "as of" questions, hidden from ordinary searches (next line)
     assert not any("Biscuit" in x["text"] for x in top(admin, "What is the office dog called?", dynamic_k=False)["final"])
     assert "Pixel" in top(admin, "What is the office cat called?")["final"][0]["text"]
 
@@ -343,7 +343,7 @@ def test_versioning_reindex_and_complete_deletion(admin):
         path = db.get(Document, v2["document_id"]).path
     assert admin.delete(f"/documents/{v2['document_id']}").status_code == 200
     import os
-    assert not os.path.exists(path) and vectorstore.count(1, v2["document_id"]) == 0
+    assert not os.path.exists(path) and vectorstore.count(1, v2["document_id"]) == 0 and vectorstore.count(1, v1["document_id"]) == 0
     with SessionLocal() as db:
         assert db.query(Document).filter_by(filename="handbook.txt").count() == 0  # every version gone
     assert not any("Pixel" in x["text"] for x in top(admin, "What is the office cat called?", dynamic_k=False)["final"])
