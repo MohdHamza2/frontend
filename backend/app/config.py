@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     # Audio and video (app/parsing.py): a Whisper model size for faster-whisper (tiny, base, small, medium), or empty to refuse these files.
     # Needs requirements-audio.txt; without the package the file types are not offered.
     transcribe_model: str = "small"
-    transcribe_max_minutes: int = 180  # longer recordings are refused: decoded audio is held in memory (about 2 MB a minute)
+    transcribe_max_minutes: int = 60  # longer recordings are refused: decoded audio is held in memory (about 6 MB a minute at its peak)
     # Knowledge health reports (app/health.py)
     health_report_hours: int = 168  # how often a workspace gets a scheduled report, for organizations with a webhook on knowledge.report
     health_max_documents: int = 2000  # newest documents compared for disagreements in one report

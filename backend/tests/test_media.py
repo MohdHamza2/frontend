@@ -31,6 +31,29 @@ def test_decoding_stops_at_the_length_cap():
             parsing.decode_audio(bad, 60)
 
 
+def test_a_playlist_cannot_point_the_decoder_at_another_file(tmp_path, monkeypatch):
+    """An upload named .mp3 that is really a playlist would have another file on the server decoded into its transcript."""
+    pytest.importorskip("av")
+    (tmp_path / "victim.wav").write_bytes(tone(1))
+    monkeypatch.chdir(tmp_path)
+    for playlist in (b"ffconcat version 1.0\nfile victim.wav\n", b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nvictim.wav\n#EXT-X-ENDLIST\n"):
+        with pytest.raises(ValueError, match="could not be read"):
+            parsing.decode_audio(playlist, 60)
+
+
+def test_a_frame_that_would_unpack_past_the_cap_is_refused_before_it_is_resampled(monkeypatch):
+    """A second of sound declared at 1 Hz is 16,000 samples once resampled: a small file of them is gigabytes."""
+    av = pytest.importorskip("av")
+
+    class Never:
+        def __init__(self, **kw): pass
+        def resample(self, frame): raise AssertionError("resampled a frame that runs past the cap")
+
+    monkeypatch.setattr(av, "AudioResampler", Never)
+    with pytest.raises(ValueError, match="longer than"):
+        parsing.decode_audio(tone(5, rate=1), 0)  # every frame here is past a cap of nothing: none may reach the resampler
+
+
 def test_passages_carry_the_time_they_start_at(monkeypatch):
     monkeypatch.setattr(parsing, "transcribe", lambda data: (SPEECH, {"duration_s": 110, "language": "en"}))
     out = parsing.parse(b"x", "mp3")
@@ -63,9 +86,14 @@ def test_a_recording_is_answered_from_and_played_by_time(admin, people, outsider
     assert part.status_code == 206 and part.content == data[100:200] and part.headers["content-range"] == f"bytes 100-199/{len(data)}"
     assert ranged("bytes=-50").content == data[-50:]
     assert ranged(f"bytes={len(data) + 5}-").status_code == 416
+    assert ranged("bytes=" + "9" * 5000 + "-").status_code == 200  # not a range this server reads: the whole file, not an error
+    played = [a for a in admin.get("/admin/audit", params={"action": "document.download"}).json() if a["detail"].get("doc_id") == doc]
+    assert len(played) == 1  # one play, however many seeks
     assert outsider.get(f"/documents/{doc}/media").status_code == 404
 
     private = admin.upload("board_call.wav", data, visibility="private").json()["document_id"]
+    assert admin.c.get(f"/api/v1/documents/{private}/media", headers={**admin.h, "Range": "bytes=1-"}).content == data[1:]
+    assert [a for a in admin.get("/admin/audit", params={"action": "document.download"}).json() if a["detail"].get("doc_id") == private]  # skipping the first byte does not skip the audit
     assert viewer.get(f"/documents/{private}/media").status_code == 404  # the recording follows the document's permissions
     note = admin.upload("not_audio.md", b"A plain note about bay seven.").json()["document_id"]
     assert admin.get(f"/documents/{note}/media").status_code == 404

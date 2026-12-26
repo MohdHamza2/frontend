@@ -534,36 +534,46 @@ def _whisper():
     return WhisperModel(settings.transcribe_model, device="cpu", compute_type="int8", cpu_threads=settings.model_threads or 4, download_root=str(settings.data / "models" / "whisper"))
 
 
+# Containers that hold their own sound. A playlist format (concat, HLS, DASH) only names other files and addresses, and the
+# decoder would open them: an upload could then be transcribed from another tenant's recording on this disk.
+_CONTAINERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,ogg,flac"
+
+
 def decode_audio(data: bytes, max_s: int):
     """The sound track as 16 kHz mono samples. Stops as soon as the recording runs past max_s, so a small file that
     unpacks to days of silence costs a bounded amount of memory. A header's stated length is not trusted."""
     import av
     import numpy as np
-    parts, n = [], 0
+    parts, n, cap = [], 0, max_s * 16000
+    too_long = ValueError(f"Recordings longer than {max_s // 60} minutes are not transcribed (TRANSCRIBE_MAX_MINUTES)")
     try:
-        with av.open(io.BytesIO(data), metadata_errors="ignore") as c:
+        with av.open(io.BytesIO(data), metadata_errors="ignore", options={"format_whitelist": _CONTAINERS}) as c:
             stream = next((s for s in c.streams if s.type == "audio"), None)
             if stream is None:
                 raise ValueError("This file has no sound track to transcribe")
             rs = av.AudioResampler(format="s16", layout="mono", rate=16000)
             for frame in c.decode(stream):
+                if n + frame.samples * 16000 / max(frame.sample_rate, 1) > cap:  # before resampling: one frame at a claimed 1 Hz would unpack to gigabytes
+                    raise too_long
                 for f in rs.resample(frame):
                     a = f.to_ndarray().reshape(-1)
                     parts.append(a)
                     n += a.size
-                if n > max_s * 16000:
-                    raise ValueError(f"Recordings longer than {max_s // 60} minutes are not transcribed (TRANSCRIBE_MAX_MINUTES)")
     except av.error.FFmpegError as e:
         raise ValueError(f"This recording could not be read: {type(e).__name__}") from e
     if not n:
         raise ValueError("This recording has no sound in it")
-    return np.concatenate(parts).astype(np.float32) / 32768
+    pcm = np.concatenate(parts)
+    parts.clear()  # one copy at a time: an hour is 115 MB as 16-bit samples and 230 MB as the floats the model takes
+    audio = pcm.astype(np.float32)
+    audio /= 32768
+    return audio
 
 
 def transcribe(data: bytes) -> tuple[list[tuple[float, float, str]], dict]:
     """[(start seconds, end seconds, text)] and {duration_s, language}."""
-    audio = decode_audio(data, settings.transcribe_max_minutes * 60)
-    with _whisper_lock:
+    with _whisper_lock:  # decoding too, so a process holds one decoded recording at a time
+        audio = decode_audio(data, settings.transcribe_max_minutes * 60)
         segs, info = _whisper().transcribe(audio, vad_filter=True, condition_on_previous_text=False)  # no carry-over: a misheard passage cannot repeat itself down the recording
         out = [(s.start, s.end, s.text.strip()) for s in segs if s.text.strip()]
     return out, {"duration_s": round(len(audio) / 16000), "language": info.language}
