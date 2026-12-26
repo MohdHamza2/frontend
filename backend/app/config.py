@@ -69,6 +69,7 @@ class Settings(BaseSettings):
     health_same_topic: float = 0.6  # similarity above which two passages are compared sentence by sentence
     health_same_question: float = 0.82  # similarity above which two refused questions count as the same question
     health_deep_pairs: int = 20  # passage pairs put to the language model in a deep report
+    health_budget_s: int = 300  # seconds a report may spend comparing passages; it then reports how far it got
     clip_text_model: str = "Qdrant/clip-ViT-B-32-text"
     clip_vision_model: str = "Qdrant/clip-ViT-B-32-vision"
     visual_min_score: float = 0.28  # question-to-picture similarity below which a picture is not shown: keeps 82% of true matches, shows a picture for 6% of unrelated questions (benchmarks/RESULTS_VISUAL.md)

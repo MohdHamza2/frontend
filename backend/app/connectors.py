@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 
-from . import api, ingest, parsing, telemetry, vectorstore
+from . import api, ingest, parsing, telemetry, temporal, vectorstore
 from .config import settings
 from .db import Connector, Document, SessionLocal, User, get_db, now
 from .security import ROLE_SCOPES, Ctx, audit, require
@@ -455,10 +455,15 @@ def sync(db: Session, conn: Connector, allow_mass_delete: bool = False) -> dict:
         item.name = re.sub(r"[\x00-\x1f]", "", item.name.replace("\\", "/").replace("/", "_"))[:200] or "untitled"  # a name is never a path: "x/Handbook.pdf" must not land on Handbook.pdf
         cur, acl = have.get(item.id), _acl(db, conn, item)
         for d in mine:  # every version of the item, also one that is being replaced or whose replacement fails: an unshare at the source holds for all of them
-            if d.external_id == item.id and list(d.acl) != acl:
-                d.acl = acl
+            if d.external_id != item.id:
+                continue
+            # the sharing at the source is for the revision it holds now: text it no longer holds (an older version, or
+            # one this sync is about to replace) can lose readers by it, never gain them
+            want = acl if d.status != "superseded" and d.external_rev == item.rev else temporal.narrow(list(d.acl), acl)
+            if list(d.acl) != want:
+                d.acl = want
                 db.commit()
-                vectorstore.set_acl(d.id, acl)
+                vectorstore.set_acl(d.id, want)
         if cur and cur.external_rev == item.rev and cur.status != "failed":
             stats["unchanged"] += 1
             continue

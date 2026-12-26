@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from . import agent, evals, graph, ingest, parsing, providers, rag, telemetry, temporal, vectorstore
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ApiKey, AuditLog, ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, Trace, User, Workspace,
-                 SessionLocal, get_db, now)
+                 SessionLocal, get_db, now, serialized)
 from .security import (DUMMY_HASH, ROLE_SCOPES, Ctx, audit, check_query_quota, check_upload_quota, client_ip, current, hash_pw, hold, looks_like_injection, make_token, new_api_key,
                        rate_limit, require, revoke, session_claims, verify_pw)
 
@@ -438,6 +438,7 @@ def task_status(task_id: str, ctx: Ctx = Depends(require("read")), db: Session =
 
 def _doc_out(d: Document, job: Job | None = None) -> dict:
     out = d.dict("path", "sha256")
+    out["meta"] = {k: v for k, v in out["meta"].items() if not k.startswith("sensitive")}  # what was found in it is for the governance report, not for every reader
     if job:
         out["job"] = {"id": job.id, "kind": job.kind, "status": job.status, "stage": job.stage, "progress": round(job.progress, 3), "error": job.error, "attempts": job.attempts}
     return out
@@ -589,6 +590,8 @@ class AclIn(BaseModel):
 def set_permissions(doc_id: int, body: AclIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     d = get_doc(db, ctx, doc_id)
     _owner_or_admin(ctx, [d], "change permissions on")
+    if d.status == "superseded":  # an older version follows the current one, and only ever towards fewer readers (temporal.follow_acl)
+        raise HTTPException(409, "This version has been replaced. Change the permissions of the current version.")
     d.acl = _acl(ctx, body.visibility, body.department, d.uploaded_by, body.group)
     temporal.follow_acl(db, d)  # older versions kept for "as of" answers never outlive a restriction
     db.commit()
@@ -604,10 +607,13 @@ def delete_document(ref: str, request: Request, ctx: Ctx = Depends(require("writ
         docs = db.query(Document).filter_by(workspace_id=d.workspace_id, filename=d.filename).all()  # every version
     else:  # legacy: delete by filename in the default workspace
         docs = db.query(Document).filter_by(workspace_id=get_ws(db, ctx, None).id, filename=ref).all()
+    hidden = [d for d in docs if not rag.can_read(ctx, d)]
     docs = [d for d in docs if rag.can_read(ctx, d)]
     if not docs:
         raise HTTPException(404, "Document not found")
     _owner_or_admin(ctx, docs, "delete")
+    if hidden:  # older versions stay answerable for "as of" questions: a delete that left one behind would not be a delete
+        raise HTTPException(403, "This file has earlier versions you cannot open, so you cannot delete all of it. A signed-in admin can.")
     name = docs[0].filename
     for d in docs:
         ingest.purge_document(db, d)
@@ -879,6 +885,19 @@ def delete_dataset(did: int, ctx: Ctx = Depends(require("write")), db: Session =
     return {"ok": True}
 
 
+def queue_run(db: Session, ctx: Ctx, d: EvalDataset, name: str, config: dict, queries: int) -> EvalRun:
+    """The quota and the limit of two runs at a time are checked and the run recorded as one step: requests sent together
+    cannot all pass the check before any of them counts."""
+    with serialized(db, 741200 + ctx.user.org_id % 1000):
+        check_query_quota(db, db.get(Org, ctx.user.org_id), queries)
+        if db.query(EvalRun).filter(EvalRun.org_id == ctx.user.org_id, EvalRun.status.in_(["queued", "running"])).count() >= 2:
+            raise HTTPException(409, "Two evaluation runs are already in progress. Wait for one to finish.")
+        run = EvalRun(org_id=ctx.user.org_id, dataset_id=d.id, user_id=ctx.user.id, name=name, config=config)
+        db.add(run)
+        db.commit()
+    return run
+
+
 class RunIn(BaseModel):
     dataset_id: int
     name: str = Field(min_length=1, max_length=200)
@@ -890,13 +909,8 @@ def start_run(body: RunIn, ctx: Ctx = Depends(require("write")), db: Session = D
     d = _own_eval(db, ctx, EvalDataset, body.dataset_id)
     if not d.items:
         raise HTTPException(422, "The dataset has no questions")
-    check_query_quota(db, db.get(Org, ctx.user.org_id), len(d.items))  # every question is a query and is recorded as one
-    if db.query(EvalRun).filter(EvalRun.org_id == ctx.user.org_id, EvalRun.status.in_(["queued", "running"])).count() >= 2:
-        raise HTTPException(409, "Two evaluation runs are already in progress. Wait for one to finish.")
     cfg = {k: v for k, v in _overrides(ctx, get_ws(db, ctx, d.workspace_id), body.config).items() if k in DEFAULT_RETRIEVAL or k in ("generate", "judge")}
-    run = EvalRun(org_id=ctx.user.org_id, dataset_id=d.id, user_id=ctx.user.id, name=body.name, config=cfg)
-    db.add(run)
-    db.commit()
+    run = queue_run(db, ctx, d, body.name, cfg, len(d.items))  # every question is a query and is recorded as one
     threading.Thread(target=evals.run_eval, args=(run.id, ctx.user.id, set(ctx.scopes), ctx.via), daemon=True, name=f"eval-{run.id}").start()
     return run.dict("results")
 

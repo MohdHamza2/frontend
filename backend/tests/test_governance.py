@@ -1,5 +1,6 @@
 """Sensitive-data discovery, exposure, and the access reports."""
 from app import sensitive
+from app.db import Document, SessionLocal
 
 CARD = "4111 1111 1111 1111"
 PAYROLL = f"Payroll note\n\nCorporate card {CARD} is held by finance. Contact pay@aldermoor.example or +44 20 7946 0958.\n".encode()
@@ -22,7 +23,8 @@ def test_detector_validates_what_it_finds():
 def test_exposure_follows_permissions_and_never_quotes_values(admin, people, outsider):
     hr, viewer = people
     doc = admin.upload("payroll_note.md", PAYROLL, visibility="org").json()
-    assert admin.get(f"/documents/{doc['document_id']}").json()["meta"]["sensitive"] == {"card": 1, "email": 1, "phone": 1}
+    with SessionLocal() as db:
+        assert db.get(Document, doc["document_id"]).meta["sensitive"] == {"card": 1, "email": 1, "phone": 1}
     for who in (hr, viewer, outsider):  # the reports are for admins of this organization
         assert who.get("/admin/governance").status_code in (403, 404) or who is outsider
     assert hr.get("/admin/governance").status_code == 403 and viewer.get(f"/admin/governance/documents/{doc['document_id']}/audience").status_code == 403

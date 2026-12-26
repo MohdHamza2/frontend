@@ -3,11 +3,14 @@ WORKDIR /srv
 # libgl1/libglib are needed by the OCR dependency (opencv). The fonts are for PDFs that do not embed theirs (Helvetica, Times,
 # Courier): without any, pages render in a fallback face, which changes previews and what the layout model makes of a page.
 RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 fonts-liberation && rm -rf /var/lib/apt/lists/*
-COPY requirements.txt requirements-docling.txt ./
+COPY requirements.txt requirements-docling.txt requirements-audio.txt ./
 # WITH_DOCLING=1 adds the layout and table models for PDF tables without ruling lines (PDF_TABLES=docling); about 2.2 GB more
 ARG WITH_DOCLING=0
+# WITH_AUDIO=1 adds transcription of audio and video files (faster-whisper); about 0.3 GB more, and the model downloads to /data on first use
+ARG WITH_AUDIO=0
 RUN pip install --no-cache-dir -r requirements.txt \
-    && if [ "$WITH_DOCLING" = "1" ]; then pip install --no-cache-dir -r requirements-docling.txt; fi
+    && if [ "$WITH_DOCLING" = "1" ]; then pip install --no-cache-dir -r requirements-docling.txt; fi \
+    && if [ "$WITH_AUDIO" = "1" ]; then pip install --no-cache-dir -r requirements-audio.txt; fi
 COPY app ./app
 COPY migrations ./migrations
 COPY alembic.ini .

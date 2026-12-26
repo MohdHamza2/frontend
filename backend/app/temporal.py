@@ -21,10 +21,10 @@ def parse_when(s) -> datetime | None:
         s = str(s).strip()
         day = len(s) == 10
         t = datetime.fromisoformat(s.replace("Z", "+00:00"))
-    except (TypeError, ValueError):
+        t = t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t.astimezone(timezone.utc)
+        return t + timedelta(days=1) - timedelta(microseconds=1) if day else t
+    except (TypeError, ValueError, OverflowError):  # OverflowError: the last day the calendar has
         return None
-    t = t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t.astimezone(timezone.utc)
-    return t + timedelta(days=1) - timedelta(microseconds=1) if day else t
 
 
 def utc(t: datetime) -> datetime:
@@ -66,6 +66,8 @@ def _units(db: Session, doc_id: int) -> list[str]:
     return out[:5000]  # shortcut: the first 5,000 sentences of a version; compare section by section for longer documents
 
 
+PAIR_LIMIT = 2500  # 50 changed sentences against 50
+MAX_SENTENCE = 600  # characters of a sentence that are compared
 _VALUE = re.compile(r"\d[\d,.:/-]*\d%?|\d%?")
 
 
@@ -76,9 +78,17 @@ def diff(a: list[str], b: list[str]) -> dict:
         if op == "equal":
             continue
         olds, news = a[i1:i2], b[j1:j2]
-        for o in list(olds):
-            best = max(news, key=lambda n: difflib.SequenceMatcher(None, o, n).ratio(), default=None)
-            if best is not None and difflib.SequenceMatcher(None, o, best).ratio() >= 0.6:
+        # shortcut: a rewritten stretch larger than PAIR_LIMIT sentence pairs is reported as removed and added, not paired
+        # up sentence by sentence; pairing costs a string comparison per pair, and a document can be built to make that hours
+        for o in list(olds) if len(olds) * len(news) <= PAIR_LIMIT else []:
+            m = difflib.SequenceMatcher(None, None, o[:MAX_SENTENCE])
+            near = []
+            for n in news:
+                m.set_seq1(n[:MAX_SENTENCE])
+                if m.real_quick_ratio() >= 0.6 and m.quick_ratio() >= 0.6:
+                    near.append((m.ratio(), n))
+            score, best = max(near, key=lambda x: x[0], default=(0, None))
+            if score >= 0.6:
                 was, now_ = _VALUE.findall(o), _VALUE.findall(best)
                 changed.append({"before": o, "after": best, "values_before": [v for v in was if v not in now_], "values_after": [v for v in now_ if v not in was]})
                 olds.remove(o)

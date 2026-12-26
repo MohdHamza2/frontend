@@ -58,10 +58,16 @@ def split_recursive(text: str, size: int, overlap: int, seps=SEPARATORS) -> list
     return [o.strip() for o in out if o.strip()]
 
 
+def _hard(pieces: list[str], size: int) -> list[str]:
+    """A table with one enormous row has nowhere good to split. It is cut anyway: no passage may be unbounded."""
+    cap = max(4 * size, 8000)
+    return [p[i:i + cap] for p in pieces for i in range(0, len(p), cap)]
+
+
 def split_table(md: str, size: int) -> list[str]:
     lines = md.split("\n")
     if len(md) <= size or len(lines) < 4:
-        return [md]
+        return _hard([md], size)
     head, body, out, cur = lines[:2], lines[2:], [], []
     for row in body:
         if cur and sum(map(len, cur)) + len(row) + len(head[0]) + len(head[1]) > size:
@@ -70,7 +76,7 @@ def split_table(md: str, size: int) -> list[str]:
         cur.append(row)
     if cur:
         out.append("\n".join(head + cur))
-    return out
+    return _hard(out, size)
 
 
 _DEF = re.compile(r"^(?=(?:async\s+def|def|class|function|export\s|public\s|private\s|func\s|fn\s|impl\s)\b)", re.M)

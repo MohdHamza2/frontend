@@ -25,7 +25,7 @@ from . import providers, telemetry, temporal, vectorstore, sensitive
 from .chunking import chunk
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ChatSession, Chunk, Connector, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, SessionLocal, Trace, Triple, Workspace,
-                 now, only_one)
+                 HealthReport, now, only_one)
 from .parsing import VISUAL_ONLY, parse
 from .security import looks_like_injection
 
@@ -155,6 +155,7 @@ def purge_document(db: Session, doc: Document):
     """Complete deletion: vectors, chunks, graph triples, structured tables, jobs, quoted passages in chat history, stored original, row."""
     drop_index(db, doc.id)
     _redact_quotes(db, doc)
+    db.query(HealthReport).filter_by(workspace_id=doc.workspace_id).delete()  # its reports quote sentences of its documents; the next one is made without this one
     _tell(db, doc, "document.deleted")
     db.query(Job).filter_by(doc_id=doc.id).delete()
     if doc.path:
@@ -453,7 +454,7 @@ def start_housekeeping():
                         if mine:
                             purge_expired()
                     from . import health  # health imports the API helpers, which import this module
-                    health.scheduled()
+                    threading.Thread(target=health.scheduled, daemon=True, name="health-schedule").start()  # returns at once if the last one is still going
             except Exception:
                 log.exception("housekeeping failed")
             n += 1

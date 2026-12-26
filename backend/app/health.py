@@ -16,9 +16,10 @@ from sqlalchemy.orm import Session
 from . import providers, rag, temporal, vectorstore, webhooks
 from .config import settings
 from .db import ChatSession, Chunk, Document, HealthReport, Message, Org, SessionLocal, Trace, User, Webhook, Workspace, get_db, now, only_one
-from .security import Ctx, audit, require
+from .security import Ctx, audit, signed_in_admin
 
 log = logging.getLogger("health")
+STALE_MIN = 45  # a report still "running" after this is taken to have died; conflicts() itself stops at health_budget_s
 router = APIRouter(prefix="/knowledge/health", tags=["knowledge health"])
 EVENT = "knowledge.report"
 
@@ -59,8 +60,10 @@ def _statements(text: str) -> list[tuple[str, str, list[str]]]:
         s = " ".join(s.split())
         vals = _NUM.findall(s)
         masked = _NUM.sub("#", s).lower()
-        if vals and len(re.findall(r"[a-z]{3,}", masked)) >= 4:  # a number in a real sentence, not "Page 3 of 10" or a table row
+        if vals and len(s) <= 400 and len(re.findall(r"[a-z]{3,}", masked)) >= 4:  # a number in a real sentence, not "Page 3 of 10" or a table row
             out.append((s, masked, vals))
+            if len(out) == 40:  # per passage: sentences are compared pairwise
+                break
     return out
 
 
@@ -77,14 +80,18 @@ def disagreements(a: str, b: str) -> list[dict]:
 def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None = None) -> tuple[list[dict], int]:
     """Pairs of passages in different documents that state the same thing with different figures. Each passage's nearest
     neighbours in other documents are compared sentence by sentence; with `deep`, the closest pairs that the sentence
-    test did not settle are also put to the language model. Returns (findings, passages looked at)."""
+    test did not settle are also put to the language model. Returns (findings, passages looked at, passages that state a figure)."""
     docs = {d.id: d for d in db.query(Document).filter_by(org_id=ws.org_id, workspace_id=ws.id, status="ready").order_by(Document.created.desc()).limit(settings.health_max_documents)}
     if len(docs) < 2:
-        return [], 0
+        return [], 0, 0
     chunks = {c.id: c for c in db.query(Chunk).filter(Chunk.doc_id.in_(docs), Chunk.kind.in_(("text", "table")), Chunk.suspicious.is_(False)).limit(20000) if _NUM.search(c.text)}
     flt = vectorstore.build_filter(ws.org_id, ws.id, None, list(docs))
-    found, seen, unsettled = [], set(), []
+    found, seen, unsettled, looked = [], set(), [], 0
+    t0 = time.monotonic()
     for c in list(chunks.values())[:settings.health_max_passages]:
+        if time.monotonic() - t0 > settings.health_budget_s:  # the report says how far it got
+            break
+        looked += 1
         for h in vectorstore.neighbours(c.id, flt, 6):
             o = chunks.get(h["chunk_id"])
             pair = tuple(sorted((c.id, h["chunk_id"])))
@@ -114,13 +121,13 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
                                   "how": "read by the language model", "similarity": round(score, 3),
                                   "a": {"doc_id": first.doc_id, "filename": docs[first.doc_id].filename, "page": first.page},
                                   "b": {"doc_id": second.doc_id, "filename": docs[second.doc_id].filename, "page": second.page}})
-    return found[:200], min(len(chunks), settings.health_max_passages)
+    return found[:200], looked, len(chunks)
 
 
 # ------------------------------------------------------------------ text that says it has expired
 _MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
 _DATE = r"(\d{4}-\d{2}-\d{2}|\d{1,2}(?:st|nd|rd|th)? [A-Z][a-z]{2,8},? \d{4}|[A-Z][a-z]{2,8} \d{1,2}(?:st|nd|rd|th)?,? \d{4})"
-_EXPIRY = re.compile(r"(?i:\b(valid (?:until|through|till)|expir(?:es|y|ation)(?: date)?(?: on)?|effective until|ends on|review (?:by|before|date)|superseded on|no longer valid after))\s*[:\-]?\s*" + _DATE)
+_EXPIRY = re.compile(r"(?i:\b(valid (?:until|through|till)|expir(?:es|y|ation)(?: date)?(?: on)?|effective until|ends on|review (?:by|before|date)|superseded on|no longer valid after))\s{0,5}[:\-]?\s{0,5}" + _DATE)
 
 
 def _date(s: str) -> datetime | None:
@@ -203,9 +210,9 @@ def duplicates(db: Session, ws: Workspace) -> list[dict]:
 # ------------------------------------------------------------------ the report
 def build(db: Session, ws: Workspace, deep: bool = False) -> dict:
     t0, usage = time.perf_counter(), {}
-    found, looked = conflicts(db, ws, deep, usage)
+    found, looked, with_figures = conflicts(db, ws, deep, usage)
     data = {"gaps": gaps(db, ws), "conflicts": found, "expired": expired(db, ws), "outdated_answers": outdated_answers(db, ws), "duplicates": duplicates(db, ws),
-            "scanned": {"documents": db.query(Document).filter_by(workspace_id=ws.id, status="ready").count(), "passages_compared": looked, "deep": deep}}
+            "scanned": {"documents": db.query(Document).filter_by(workspace_id=ws.id, status="ready").count(), "passages_compared": looked, "passages_with_figures": min(with_figures, settings.health_max_passages), "deep": deep}}
     data["summary"] = {k: len(data[k]) for k in ("gaps", "conflicts", "expired", "outdated_answers", "duplicates")}
     data["took_ms"] = round((time.perf_counter() - t0) * 1000)
     return data
@@ -229,16 +236,33 @@ def run(report_id: int, deep: bool = False):
             db.commit()
 
 
+_scheduling = threading.Lock()
+
+
 def scheduled():
-    """From housekeeping: a report per workspace for organizations that asked to be told (a webhook on knowledge.report),
-    at most every health_report_hours. Nobody listening means no work."""
+    """A report per workspace for organizations that asked to be told (a webhook on knowledge.report), at most every
+    health_report_hours. Nobody listening means no work. Housekeeping starts it on its own thread: a long report must
+    not hold up retention or the clean-up of interrupted runs."""
+    if not _scheduling.acquire(blocking=False):
+        return
+    try:
+        _scheduled()
+    finally:
+        _scheduling.release()
+
+
+def _scheduled():
     with only_one(741102) as mine:
         if not mine:
             return
         with SessionLocal() as db:
+            # a report whose process died would otherwise read as being worked out for ever
+            db.query(HealthReport).filter(HealthReport.status == "running", HealthReport.created < now() - timedelta(minutes=STALE_MIN)).update(
+                {"status": "failed", "error": "Interrupted, run it again"}, synchronize_session=False)
+            db.commit()
             orgs = {h.org_id for h in db.query(Webhook).filter_by(enabled=True) if EVENT in (h.events or [])}
             for ws in db.query(Workspace).filter(Workspace.org_id.in_(orgs)) if orgs else []:
-                last = db.query(HealthReport).filter_by(workspace_id=ws.id).order_by(HealthReport.id.desc()).first()
+                last = db.query(HealthReport).filter(HealthReport.workspace_id == ws.id, HealthReport.status != "failed").order_by(HealthReport.id.desc()).first()
                 if last and temporal.utc(last.created) > now() - timedelta(hours=settings.health_report_hours):
                     continue
                 rep = HealthReport(org_id=ws.org_id, workspace_id=ws.id, status="running")
@@ -252,11 +276,11 @@ def scheduled():
 
 
 def _out(rep: HealthReport | None) -> dict | None:
-    return rep and {"id": rep.id, "status": rep.status, "error": rep.error, "created": rep.created, "data": rep.data or None}
+    return rep and {"id": rep.id, "status": rep.status, "error": rep.error, "created": rep.created, "data": rep.data if rep.status == "done" else None}
 
 
 @router.get("")
-def latest(workspace_id: int | None = None, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+def latest(workspace_id: int | None = None, ctx: Ctx = Depends(signed_in_admin), db: Session = Depends(get_db)):
     from .api import get_ws  # api imports ingest, which starts this module's schedule
     ws = get_ws(db, ctx, workspace_id)
     reps = db.query(HealthReport).filter_by(org_id=ctx.user.org_id, workspace_id=ws.id).order_by(HealthReport.id.desc()).limit(10).all()
@@ -266,17 +290,20 @@ def latest(workspace_id: int | None = None, ctx: Ctx = Depends(require("admin"))
 
 
 @router.post("")
-def start(request: Request, workspace_id: int | None = None, deep: bool = False, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+def start(request: Request, workspace_id: int | None = None, deep: bool = False, ctx: Ctx = Depends(signed_in_admin), db: Session = Depends(get_db)):
     """Start a report. `deep` also puts the closest unsettled passage pairs to the language model (slower)."""
     from .api import get_ws
     ws = get_ws(db, ctx, workspace_id)
     busy = db.query(HealthReport).filter_by(workspace_id=ws.id, status="running").order_by(HealthReport.id.desc()).first()
-    if busy and temporal.utc(busy.created) > now() - timedelta(minutes=30):
+    if busy and temporal.utc(busy.created) > now() - timedelta(minutes=STALE_MIN):
         raise HTTPException(409, "A report for this workspace is already being worked out")
     if deep:
         from .security import check_query_quota
         check_query_quota(db, db.get(Org, ctx.user.org_id), settings.health_deep_pairs)  # each pair is one model call
-    rep = HealthReport(org_id=ctx.user.org_id, workspace_id=ws.id, status="running")
+        recent = db.query(HealthReport).filter(HealthReport.workspace_id == ws.id, HealthReport.created > now() - timedelta(hours=1)).all()
+        if any((r.data or {}).get("scanned", {}).get("deep") for r in recent):  # the model calls are not counted as queries: this is their limit
+            raise HTTPException(429, "A report that asks the language model can be made once an hour per workspace")
+    rep = HealthReport(org_id=ctx.user.org_id, workspace_id=ws.id, status="running", data={"scanned": {"deep": deep}})
     db.add(rep)
     db.commit()
     audit(db, ctx, "workspace.health_report", ws.name, request, report_id=rep.id, deep=deep)

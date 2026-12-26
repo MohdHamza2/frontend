@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from . import rag, sensitive
 from .db import Chunk, Document, User, Workspace, get_db
-from .security import ROLE_SCOPES, Ctx, audit, require
+from .security import Ctx, ROLE_SCOPES, audit, signed_in_admin
 
 router = APIRouter(prefix="/admin/governance", tags=["governance"])
 
@@ -39,7 +39,7 @@ def _mine(db: Session, ctx: Ctx, model, id_: int):
 
 
 @router.get("")
-def overview(ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+def overview(ctx: Ctx = Depends(signed_in_admin), db: Session = Depends(get_db)):
     org = ctx.user.org_id
     wss = {w.id: w for w in db.query(Workspace).filter_by(org_id=org)}
     people = _people(db, org)
@@ -74,7 +74,7 @@ def overview(ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)
 
 
 @router.post("/scan")
-def scan_existing(request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+def scan_existing(request: Request, ctx: Ctx = Depends(signed_in_admin), db: Session = Depends(get_db)):
     """Documents indexed before the scan existed. Up to 1,000 a call; `remaining` says whether to call again."""
     todo = [d for d in db.query(Document).filter_by(org_id=ctx.user.org_id, status="ready") if "sensitive" not in d.meta]
     for d in todo[:1000]:
@@ -85,7 +85,7 @@ def scan_existing(request: Request, ctx: Ctx = Depends(require("admin")), db: Se
 
 
 @router.get("/access/{user_id}")
-def access(user_id: int, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+def access(user_id: int, ctx: Ctx = Depends(signed_in_admin), db: Session = Depends(get_db)):
     """What one person can open: workspace by workspace, and how much of it is sensitive."""
     u = _mine(db, ctx, User, user_id)
     p, rows, names = _As(u), [], []
@@ -99,7 +99,7 @@ def access(user_id: int, ctx: Ctx = Depends(require("admin")), db: Session = Dep
 
 
 @router.get("/documents/{doc_id}/audience")
-def audience(doc_id: int, visibility: str = "", department: str = "", group: str = "", ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+def audience(doc_id: int, visibility: str = "", department: str = "", group: str = "", ctx: Ctx = Depends(signed_in_admin), db: Session = Depends(get_db)):
     """Who can read a document now, and, with `visibility`, who would gain and lose it. Nothing is changed."""
     d = _mine(db, ctx, Document, doc_id)
     ws, people = db.get(Workspace, d.workspace_id), _people(db, d.org_id)

@@ -15,8 +15,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from . import evals, rag
-from .db import ChatSession, EvalDataset, EvalRun, Feedback, Message, Org, SessionLocal, Trace, User, Workspace, get_db, now
-from .security import Ctx, check_query_quota, require
+from .db import ChatSession, EvalDataset, EvalRun, Feedback, Message, SessionLocal, Trace, User, Workspace, get_db, now
+from .security import Ctx, require
 
 log = logging.getLogger("tuning")
 router = APIRouter(tags=["evaluation"])
@@ -115,16 +115,11 @@ def run(run_id: int, user_id: int, scopes: set[str], via: str):
 @router.post("/evals/datasets/{did}/tune")
 def tune(did: int, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     """Try the retrieval settings on this dataset and say whether any is worth switching to. Applies nothing."""
-    from .api import _own_eval  # api registers this router
+    from .api import _own_eval, queue_run  # api imports ingest and the routers
     d = _own_eval(db, ctx, EvalDataset, did)
     if len(d.items) < MIN_QUESTIONS:
         raise HTTPException(422, f"Tuning needs at least {MIN_QUESTIONS} questions: half of them check the choice made on the other half")
-    check_query_quota(db, db.get(Org, ctx.user.org_id), len(d.items) * len(GRID))
-    if db.query(EvalRun).filter(EvalRun.org_id == ctx.user.org_id, EvalRun.status.in_(["queued", "running"])).count() >= 2:
-        raise HTTPException(409, "Two evaluation runs are already in progress. Wait for one to finish.")
-    job = EvalRun(org_id=ctx.user.org_id, dataset_id=d.id, user_id=ctx.user.id, name=f"Tuning on {d.name}"[:200], config={"tune": True})
-    db.add(job)
-    db.commit()
+    job = queue_run(db, ctx, d, f"Tuning on {d.name}"[:200], {"tune": True}, len(d.items) * len(GRID))
     threading.Thread(target=run, args=(job.id, ctx.user.id, set(ctx.scopes), ctx.via), daemon=True, name=f"tune-{job.id}").start()
     return job.dict("results")
 

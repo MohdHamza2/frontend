@@ -33,7 +33,7 @@ export default function Health() {
               {TILES.map(([k, label]) => (
                 <div key={k} className="rounded-lg border border-neutral-800 p-3"><div className="text-xs text-neutral-400">{label}</div><div className="text-lg text-neutral-100">{d.summary[k]}</div></div>))}
             </div>
-            <p className="text-[11px] text-neutral-500 mt-3">Checked {fmtDate(rep.data!.last_done.created)}: {d.scanned.documents} documents, {d.scanned.passages_compared} passages compared with their nearest neighbours in other documents{d.scanned.deep ? ", closest pairs read by the language model" : ""}, in {(d.took_ms / 1000).toFixed(1)} s. A webhook on the event knowledge.report receives this summary on a schedule.</p>
+            <p className="text-[11px] text-neutral-500 mt-3">Checked {fmtDate(rep.data!.last_done.created)}: {d.scanned.documents} documents, {d.scanned.passages_compared} of {d.scanned.passages_with_figures} passages that state a figure compared with their nearest neighbours in other documents{d.scanned.passages_compared < d.scanned.passages_with_figures ? " (the time allowed ran out)" : ""}{d.scanned.deep ? ", closest pairs read by the language model" : ""}, in {(d.took_ms / 1000).toFixed(1)} s. A webhook on the event knowledge.report receives this summary on a schedule.</p>
           </>
         )}
       </Card>
