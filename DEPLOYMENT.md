@@ -180,7 +180,7 @@ Three reports read across every workspace and document, so they are for signed-i
   people can read the document; what one person can open; who would gain or lose access before a permission change is made.
   Pattern-based: it does not find names or addresses, and it is not a compliance scan. Values are never stored, only counts and pages.
   Documents indexed before this version are scanned with the button on that page.
-- **Knowledge health** (`/health`): questions nobody could answer, documents that state the same thing with different figures,
+- **Knowledge health** (`/knowledge-health`): questions nobody could answer, documents that state the same thing with different figures,
   documents past a date they state, and answers whose source has since changed. A workspace gets one on a schedule
   (`HEALTH_REPORT_HOURS`, default weekly) when the organization has a webhook on `knowledge.report`; the webhook carries counts,
   never text. Every finding is a lead for a person; see `backend/benchmarks/RESULTS_HEALTH.md` for how much it misses.

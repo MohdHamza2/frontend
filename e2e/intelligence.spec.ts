@@ -16,7 +16,7 @@ test("governance, knowledge health, tuning and the as-of date are there for an a
   await expect(page.getByRole("heading", { name: /^Exposure/ })).toBeVisible();
   await expect(page.getByRole("heading", { name: "What can one person open" })).toBeVisible();
 
-  await page.goto("/health");
+  await page.goto("/knowledge-health");
   await page.getByRole("button", { name: "Run a check now" }).click();
   await expect(page.getByText(/^Checked /)).toBeVisible({ timeout: 120_000 });
   for (const tile of ["Questions with no answer", "Possible disagreements", "Documents past a date they state", "Answers whose source changed"])

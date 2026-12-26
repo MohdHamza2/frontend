@@ -14,7 +14,7 @@ Branch `feat/knowledge-intelligence`, on top of `RAG-PDF` at `c2dc9b0`, 2026-12-
   up; a permission change shows who would gain and lose access before it is made.
 - **Document history**: a replaced version stays in the index, hidden, so a question can be asked "as of" a date (chat and
   search). The document page shows what changed between versions, with the figures that moved. A replaced version only ever loses readers.
-- **Knowledge health** (`/health`, admins): refused questions grouped by meaning, passages in different documents that state the
+- **Knowledge health** (`/knowledge-health`, admins): refused questions grouped by meaning, passages in different documents that state the
   same thing with different figures (optionally read by the model), documents past a date they state, answers that quoted a
   passage the current version no longer has, duplicate files. Kept per workspace; sent as counts to a `knowledge.report` webhook on a schedule.
 - **Self-tuning retrieval** (Evaluation studio): 12 retrieval settings are run over an evaluation set; the best on half the
