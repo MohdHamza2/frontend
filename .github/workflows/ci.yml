@@ -148,6 +148,7 @@ jobs:
       - name: Build and start from empty volumes
         run: |
           printf 'BOOTSTRAP_ADMIN_EMAIL=%s\nBOOTSTRAP_ADMIN_PASSWORD=%s\nWORKER_REPLICAS=2\nPUBLIC_URL=%s\n' "$EMAIL" "$PASSWORD" "$BASE" >> ci.env
+          echo 'RATE_LIMIT_PER_MIN=2000' >> ci.env  # every browser test signs in as the one admin: together they pass 300 requests a minute
           $COMPOSE up -d --build --wait --wait-timeout 900
       - name: Smoke test
         run: KEEP_DOC=1 sh deploy/test/smoke.sh | tee smoke.log

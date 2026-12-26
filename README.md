@@ -15,6 +15,11 @@ See `ARCHITECTURE.md` for how it works, `PROJECT_AUDIT.md` for where it started,
 | Documents | PDF (scanned pages are OCR'd, tables drawn with ruling lines are read as tables, across page breaks), DOCX, PPTX, XLSX, CSV, HTML, Markdown, text, source code, images. URL import. Versioning, re-indexing with different chunking, complete deletion, retention |
 | Connectors | A workspace kept in step with a website, a PostgreSQL database, Google Drive, OneDrive, SharePoint, Dropbox, Notion or Confluence: only what changed is fetched, what was deleted at the source is removed, and for the drives the readers of each file can be copied |
 | Pictures | Optional image search (`VISUAL_SEARCH`): photos, charts and diagrams are found by what they show, from a question in words or from another picture, and shown with the answer |
+| Recordings | Optional (`requirements-audio.txt`): audio and video are transcribed locally and cited by time; the document page plays from the cited moment |
+| History | A replaced version of a file stays searchable for questions "as of" a date, and the document page shows what changed between versions, with the figures that moved |
+| Knowledge health | For admins: questions nobody could answer, documents that state the same thing with different figures, documents past a date they state, answers whose source has since changed; on a schedule to a webhook |
+| Governance | For admins: card numbers, bank accounts, IDs and credentials found at indexing, ranked by how many people can read them; what one person can open; who gains and loses access before a permission change |
+| Self-tuning | Retrieval settings tried on an evaluation set and recommended only when they hold up on held-out questions; an evaluation set made from the answers people marked as good |
 | Inspection | Per-page preview next to the extracted chunks, parser warnings, table list, version history |
 | Retrieval | Dense + BM25 hybrid with RRF, cross-encoder reranking, dynamic top-K, query rewrite / expansion / decomposition / HyDE, parent-child chunks, optional knowledge graph with one or two steps |
 | Answers | Streaming, numbered citations with evidence cards and page images, citation verification, confidence, abstention when evidence is insufficient |
@@ -72,6 +77,10 @@ All settings are environment variables (or `backend/.env`); `backend/.env.exampl
 | `JOB_MAX_SECONDS` | `7200` | A job running longer is treated as hung and handed to another worker |
 | `PDF_TABLES` | `ruled` | How tables in PDFs are read: `ruled` (tables with drawn lines, about 30 ms a page), `docling` (also tables without lines, seconds a page, needs `requirements-docling.txt` or the image built with `WITH_DOCLING=1`), `off` (page text only) |
 | `VISUAL_SEARCH` | `false` | Also index pictures by what they show (CLIP, about 600 MB of models on first use, about 50 ms a picture). Changing it affects documents indexed afterwards |
+| `HISTORY_VERSIONS` | `3` | Replaced versions of a file kept searchable for questions "as of" a date. `0` drops a version from the index when it is replaced |
+| `TRANSCRIBE_MODEL` | `small` | Whisper model for audio and video files (`tiny`, `base`, `small`, `medium`); empty refuses them. Needs `requirements-audio.txt` (`WITH_AUDIO=1` in Docker) |
+| `TRANSCRIBE_MAX_MINUTES` | `60` | Longer recordings are refused (decoded audio is held in memory, about 6 MB a minute) |
+| `HEALTH_REPORT_HOURS` | `168` | How often a workspace gets a scheduled knowledge health report, for organizations with a webhook on `knowledge.report` |
 | `SECRETS_KEY` | derived | Encrypts connector passwords and tokens in the database. Empty = derived from the session secret; changing either means entering them again |
 | `CONNECTOR_ALLOWED_HOSTS` | empty | Internal services connectors may reach, as `host:port`, comma separated (a database, a self-hosted Confluence). Everything else must be a public address |
 | `GRAPH_BUILDS_PER_HOUR` | `20` | Knowledge-graph extractions one organization may start in an hour (each costs a model call per chunk) |

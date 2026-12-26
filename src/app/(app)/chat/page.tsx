@@ -85,7 +85,7 @@ export default function Chat() {
                 <option value="">All documents</option>
                 {(docs.data || []).filter((d) => d.status === "ready").map((d) => <option key={d.id} value={d.id}>{d.filename}</option>)}
               </Select>
-              <Input type="date" className="w-40" aria-label="As of date (answer from the versions that stood then)" title="As of date: answer from the document versions that stood then" disabled={mode !== "chat"} max={new Date().toISOString().slice(0, 10)} value={asOf} onChange={(e) => setAsOf(e.target.value)} />
+              <Input type="date" className="w-40 focus-within:ring-2 focus-within:ring-indigo-500/50" aria-label="As of date (answer from the versions that stood then)" title="As of date: answer from the document versions that stood then" disabled={mode !== "chat"} max={new Date().toISOString().slice(0, 10)} value={asOf} onChange={(e) => setAsOf(e.target.value)} />
             </div>
           </form>
         </div>
