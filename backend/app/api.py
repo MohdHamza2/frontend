@@ -443,14 +443,18 @@ def _doc_out(d: Document, job: Job | None = None) -> dict:
     return out
 
 
+def _like(q: str) -> str:
+    """A contains-pattern for ILIKE, with backslash as the escape: what the user typed is matched literally."""
+    return "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 @r.get("/documents")
 def documents(workspace_id: int | None = None, q: str = "", limit: int = 0, offset: int = 0, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
     """Readable documents of a workspace, newest first. `q` filters by name; `limit` pages the result (0 = everything)."""
     ws = get_ws(db, ctx, workspace_id)
     qs = db.query(Document).filter(Document.workspace_id == ws.id, Document.status != "superseded")
     if q.strip():
-        like = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        qs = qs.filter(Document.filename.ilike(f"%{like}%", escape="\\"))
+        qs = qs.filter(Document.filename.ilike(_like(q), escape="\\"))
     # shortcut: the ACL is checked in Python, so every row of the workspace is read; move it into SQL past ~50k documents
     docs = [d for d in qs.order_by(Document.created.desc(), Document.id.desc()) if rag.can_read(ctx, d)]
     if limit > 0:
@@ -1003,8 +1007,15 @@ def _user_out(u: User) -> dict:
 
 
 @r.get("/admin/users")
-def users(ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
-    return [_user_out(u) for u in db.query(User).filter_by(org_id=ctx.user.org_id).order_by(User.id)]
+def users(q: str = "", limit: int = 0, offset: int = 0, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+    """Accounts of the organization, oldest first. `q` filters by email or name; `limit` pages the result (0 = everything)."""
+    qs = db.query(User).filter_by(org_id=ctx.user.org_id)
+    if q.strip():
+        qs = qs.filter(or_(User.email.ilike(_like(q), escape="\\"), User.name.ilike(_like(q), escape="\\")))
+    qs = qs.order_by(User.id)
+    if limit > 0:
+        qs = qs.offset(max(offset, 0)).limit(min(limit, 1000))
+    return [_user_out(u) for u in qs]
 
 
 @r.post("/admin/users")

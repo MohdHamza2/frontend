@@ -35,6 +35,8 @@ Branches `feat/pilot-verification` and `feat/workspace-access`, on top of `RAG-P
 
 - An open prompt-injection classifier (ProtectAI DeBERTa v3 base v2) beside the rule-based detector: much better on attacks typed at chatbots (1.00 against 0.45 on Lakera's set, 0.41 against 0.06 on deepset's), but it flags 41% of ordinary sentences that talk about instructions, costs 159 ms per passage, and the answering model already followed 0 of 30 attacks. Table and reasoning in `backend/benchmarks/RESULTS_INJECTION.md`.
 
+**After the merge: the account list is paged.** Rebuilding the pilot stack (375 accounts) showed the Administration page drawing every account at once, about 1,500 controls, and the keyboard test ran out of time there. `GET /admin/users` now takes `q` (name or email), `limit` and `offset` like the document list (no `limit` still returns everything), and the page shows 50 accounts with a find box and "Show more". A new account is shown by filtering to it. Tested by `test_account_list_is_filtered_and_paged` and the browser suite on the dev app (22 accounts); the page has not been opened against several hundred accounts since the change.
+
 ### Findings in phase D
 
 An independent read-only review of both branches (static, nothing run): 0 critical, 0 high, 2 medium, 5 low. All but one are fixed with a regression test in `tests/test_workspace_access.py`.

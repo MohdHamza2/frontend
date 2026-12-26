@@ -11,7 +11,9 @@ const BLANK = { email: "", name: "", password: "", role: "viewer", department: "
 export default function Admin() {
   const { user, can } = useApp();
   const admin = can("admin");
-  const users = useLoad<J[]>(admin ? "/admin/users" : null);
+  const [find, setFind] = useState("");
+  const [shown, setShown] = useState(50);  // an organization can hold hundreds of accounts: page them instead of rendering every row
+  const users = useLoad<J[]>(admin ? `/admin/users?limit=${shown}&q=${encodeURIComponent(find)}` : null);
   const org = useLoad<J>(admin ? "/admin/org" : null);
   const [action, setAction] = useState("");
   const audit = useLoad<J[]>(admin ? `/admin/audit?limit=100&action=${encodeURIComponent(action)}` : null);
@@ -37,9 +39,10 @@ export default function Admin() {
     <Page title="Administration" sub="Users, roles, quotas, retention and the audit log for your organization.">
       <ErrorNote error={err || users.error || org.error || audit.error} />
       {msg && <div className="text-xs text-emerald-400" role="status">{msg}</div>}
-      <Card title="Users">
-        {users.loading ? <Spinner /> : (
-          <Table head={["User", "Role", "Department", "Status", "Joined", ""]} rows={(users.data || []).map((u) => [
+      <Card title={`Users${users.data ? ` (${users.data.length === shown ? `first ${shown}` : users.data.length})` : ""}`} action={
+        <Input aria-label="Find a user by name or email" placeholder="Find by name or email..." className="w-56" value={find} onChange={(e) => { setFind(e.target.value); setShown(50); }} />}>
+        {users.loading && !users.data ? <Spinner /> : (
+          <Table empty={<Empty title="No users match" />} head={["User", "Role", "Department", "Status", "Joined", ""]} rows={(users.data || []).map((u) => [
             <div key="u"><div className="text-neutral-200">{u.name}{u.id === user.id ? " (you)" : ""}</div><div className="text-xs text-neutral-500">{u.email}</div></div>,
             <Select key="r" aria-label={`Role for ${u.email}`} className="w-28" value={u.role} onChange={(e) => patch(u, { role: e.target.value })}>{ROLES.map((r) => <option key={r}>{r}</option>)}</Select>,
             <Input key={`d${u.department}`} aria-label={`Department for ${u.email}`} className="w-36" defaultValue={u.department} onBlur={(e) => e.target.value.trim() && e.target.value.trim().toLowerCase() !== u.department && patch(u, { department: e.target.value })} />,
@@ -47,7 +50,8 @@ export default function Admin() {
             fmtDate(u.created),
             <Button key="p" small variant="ghost" onClick={() => reset(u)}>Reset password</Button>])} />
         )}
-        <form className="grid md:grid-cols-6 gap-3 items-end mt-4 pt-4 border-t border-neutral-800" onSubmit={(e) => { e.preventDefault(); run(async () => { await api("/admin/users", { body: nu }); setNu(BLANK); }, "User created"); }}>
+        {users.data?.length === shown && <div className="mt-3"><Button small variant="ghost" onClick={() => setShown(shown + 50)}>Show more</Button></div>}
+        <form className="grid md:grid-cols-6 gap-3 items-end mt-4 pt-4 border-t border-neutral-800" onSubmit={(e) => { e.preventDefault(); run(async () => { await api("/admin/users", { body: nu }); setFind(nu.email); setShown(50); setNu(BLANK); }, "User created"); }}>
           <div className="md:col-span-2"><Field label="Email"><Input required type="email" autoComplete="off" value={nu.email} onChange={(e) => setNu({ ...nu, email: e.target.value })} /></Field></div>
           <Field label="Name"><Input value={nu.name} onChange={(e) => setNu({ ...nu, name: e.target.value })} /></Field>
           <Field label="Initial password"><Input required type="password" minLength={8} autoComplete="new-password" value={nu.password} onChange={(e) => setNu({ ...nu, password: e.target.value })} /></Field>
