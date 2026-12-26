@@ -1,4 +1,5 @@
 """Webhooks: signed, per organization, to public addresses only, retried and given up. The receiver is a real local server."""
+import os
 import sys
 import time
 from datetime import timedelta
@@ -198,7 +199,7 @@ def test_a_slow_or_dead_endpoint_cannot_hold_the_loop_or_the_table(admin, fake, 
     assert "being dropped" in admin.get("/admin/webhooks").json()["webhooks"][0]["last_error"]
 
 
-def test_a_finished_sync_is_reported_and_test_deliveries_are_limited(admin, fake, loopback, hook, monkeypatch):  # noqa: F811
+def test_a_finished_sync_is_reported_and_test_deliveries_are_limited(admin, client, fake, loopback, hook, monkeypatch):  # noqa: F811
     made, got = hook
     fake.routes["GET /site/(.*)"] = lambda q, b, h, path: page("Quay rules", "Mooring lines are checked at every tide.") if path == "" else (404, {}, b"gone")
     cid = make(admin, "website", {"url": fake.url + "/site/", "max_pages": 3})
@@ -209,5 +210,30 @@ def test_a_finished_sync_is_reported_and_test_deliveries_are_limited(admin, fake
         monkeypatch.setattr(webhooks, "SENDS", (1, 600))  # an organization cannot use test deliveries to pour requests on an address
         assert 429 in [admin.post(f"/admin/webhooks/{made['id']}/test").status_code for _ in range(2)]
         assert synced["data"]["connector_id"] == cid and synced["data"]["status"] == "idle" and synced["data"]["stats"]["added"] == 1
+        metrics = client.get("/metrics").text  # both are countable, so both can be alerted on
+        assert 'connector_syncs_total{kind="website",outcome="ok"}' in metrics and 'webhook_deliveries_total{outcome="delivered"}' in metrics
     finally:
         admin.delete(f"/connectors/{cid}")
+
+
+@pytest.mark.skipif(not os.environ.get("INTERNET_CHECKS"), reason="talks to public hosts; run with INTERNET_CHECKS=1")
+def test_delivery_over_the_real_internet(admin):
+    """The parts a local receiver cannot show: real DNS through the address guard, and TLS to the checked address with the
+    certificate still verified against the host name. The body sent is a test ping from the test organization."""
+    import httpx
+    from fastapi import HTTPException
+
+    from app import api
+    made = admin.post("/admin/webhooks", json={"url": "https://postman-echo.com/post", "events": ["document.indexed"]}).json()
+    did = admin.post(f"/admin/webhooks/{made['id']}/test").json()["delivery_id"]
+    until(lambda: delivery(did).status != "pending" or (delivery(did).attempts and delivery(did).locked_until is None), timeout=60)
+    assert (delivery(did).status, delivery(did).response_code, delivery(did).error) == ("delivered", 200, "")
+    # connecting to an address instead of a name must not switch certificate checks off
+    for bad in ("https://wrong.host.badssl.com/", "https://expired.badssl.com/", "https://self-signed.badssl.com/"):
+        with pytest.raises(httpx.HTTPError):
+            webhooks._post(bad, b"{}", {})
+        with pytest.raises((httpx.HTTPError, HTTPException)):
+            api.fetch_public(bad, 10_000)
+    # a redirect is reported as it is, never followed
+    assert webhooks._post("https://httpbin.org/redirect-to?url=https%3A%2F%2Fexample.com%2F&status_code=302", b"{}", {}) == 302
+    admin.delete(f"/admin/webhooks/{made['id']}")

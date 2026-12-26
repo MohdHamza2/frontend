@@ -18,8 +18,8 @@ import uuid
 from datetime import timedelta
 from pathlib import Path
 
-from sqlalchemy import and_, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, exists, or_, select, update
+from sqlalchemy.orm import Session, aliased
 
 from . import providers, telemetry, vectorstore
 from .chunking import chunk
@@ -139,6 +139,16 @@ def _tell(db: Session, doc: Document, event: str):
     from . import webhooks  # imports the API module, which imports this one
     webhooks.emit(db, doc.org_id, event, {"document_id": doc.id, "filename": doc.filename, "workspace_id": doc.workspace_id, "version": doc.version,
                                           "status": doc.status, "pages": doc.pages, "chunks": doc.n_chunks, **({"error": doc.error} if doc.error else {})})
+
+
+def prune_jobs(db: Session, days: int = 30) -> int:
+    """Finished jobs are history. A document keeps its newest one, which is where its pages read the outcome from; the
+    older ones go after a month."""
+    newer = aliased(Job)
+    n = db.query(Job).filter(Job.status.in_(["done", "failed"]), Job.created < now() - timedelta(days=days),
+                             exists().where(newer.doc_id == Job.doc_id, newer.created > Job.created)).delete(synchronize_session=False)
+    db.commit()
+    return n
 
 
 def purge_document(db: Session, doc: Document):

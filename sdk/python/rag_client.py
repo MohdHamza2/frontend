@@ -88,10 +88,14 @@ class RagClient:
         raise AssertionError("unreachable")
 
     # ---- documents ----
-    def upload(self, file: str | Path, data: bytes | None = None, *, wait: bool = True, timeout: float = 900) -> dict:
+    def workspaces(self) -> list[dict]:
+        """The workspaces this key can open. Calls that take no workspace_id use the organization's first one."""
+        return self._send("GET", "/workspaces").json()
+
+    def upload(self, file: str | Path, data: bytes | None = None, *, workspace_id: int | None = None, wait: bool = True, timeout: float = 900) -> dict:
         """Uploads a file (a path, or a name with its bytes) and, by default, waits until it is indexed."""
         name, data = Path(file).name, data if data is not None else Path(file).read_bytes()
-        out = self._send("POST", "/documents/upload-doc", files={"file": (name, data)}).json()
+        out = self._send("POST", "/documents/upload-doc", files={"file": (name, data)}, data={"workspace_id": str(workspace_id)} if workspace_id else None).json()
         return {**out, **self.wait(out["task_id"], timeout)} if wait and out.get("task_id") else out
 
     def wait(self, task_id: str, timeout: float = 900) -> dict:
@@ -107,8 +111,19 @@ class RagClient:
                 raise RagError(504, f"indexing did not finish in {timeout:.0f} s ({job['details'].get('status')})")
             time.sleep(1)
 
-    def documents(self) -> list[dict]:
-        return self._send("GET", "/documents").json()
+    def documents(self, workspace_id: int | None = None) -> list[dict]:
+        return self._send("GET", "/documents", params={"workspace_id": workspace_id} if workspace_id else None).json()
+
+    def export(self, to: str | Path) -> Path:
+        """Saves the organization export (a ZIP of the original files and JSON; needs the admin scope) and returns its path."""
+        r = self._send("GET", "/admin/export", stream=True)
+        try:
+            with open(to, "wb") as f:
+                for chunk in r.iter_bytes():
+                    f.write(chunk)
+        finally:
+            r.close()
+        return Path(to)
 
     def delete(self, document_id: int) -> None:
         self._send("DELETE", f"/documents/{document_id}")

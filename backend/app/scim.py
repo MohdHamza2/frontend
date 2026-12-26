@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from . import identity, vectorstore
 from .config import settings
-from .db import Document, Group, Org, User, get_db, now
+from .db import Document, Group, Org, User, Workspace, get_db, now
 from .security import audit, rate_limit
 
 router = APIRouter(prefix="/scim/v2", tags=["scim"])
@@ -623,6 +623,11 @@ def _regroup_documents(db: Session, org: Org, old: str, new: str | None):
             d.acl = list(dict.fromkeys(x if x != was else to for x in d.acl if x != was or to))
             db.commit()
             vectorstore.set_acl(d.id, d.acl)
+    for w in db.query(Workspace).filter_by(org_id=org.id):
+        if was in (w.members or []):
+            # an emptied list would open the workspace to everybody, so a list that loses its last entry keeps one nobody matches
+            w.members = list(dict.fromkeys(x if x != was else to for x in w.members if x != was or to)) or ["nobody"]
+            db.commit()
 
 
 def _move(db: Session, org: Org, g: Group, name: str, request: Request | None):

@@ -31,6 +31,22 @@ def test_client_uploads_searches_asks_and_deletes(client, admin, key):
     assert not any(d["filename"] == "sdk_pump.txt" for d in rag.documents())
 
 
+def test_client_names_a_workspace_and_saves_the_export(client, admin, tmp_path):
+    import zipfile
+    made = admin.post("/apikeys", json={"name": "sdk admin", "scopes": ["read", "write", "admin"]}).json()
+    rag = RagClient("", made["key"], client=client)
+    wid = admin.post("/workspaces", json={"name": "SDK space"}).json()["id"]
+    try:
+        assert wid in {w["id"] for w in rag.workspaces()}
+        doc = rag.upload("sdk_space.txt", b"The SDK space note says valve V-9 is green.", workspace_id=wid)
+        assert [d["filename"] for d in rag.documents(wid)] == ["sdk_space.txt"] and all(d["id"] != doc["document_id"] for d in rag.documents())
+        z = zipfile.ZipFile(rag.export(tmp_path / "out.zip"))
+        assert any(n.endswith("sdk_space.txt") for n in z.namelist()) and "manifest.json" in z.namelist()
+    finally:
+        admin.delete(f"/workspaces/{wid}")
+        admin.delete(f"/apikeys/{made['id']}")
+
+
 def test_client_reports_refusals_and_waits_when_told_to(client, key, admin, monkeypatch):
     with pytest.raises(RagError) as bad:
         RagClient("", "rk_not_a_key", client=client).documents()

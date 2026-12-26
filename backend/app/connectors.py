@@ -36,7 +36,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 
-from . import api, ingest, parsing, vectorstore
+from . import api, ingest, parsing, telemetry, vectorstore
 from .config import settings
 from .db import Connector, Document, SessionLocal, User, get_db, now
 from .security import ROLE_SCOPES, Ctx, audit, require
@@ -528,6 +528,7 @@ def run(conn_id: int, allow_mass_delete: bool = False) -> bool:
             told = conn.error if isinstance(e, RuntimeError) else "The sync failed. The details are on the Connectors page."
             conn.stats = {k: v for k, v in (conn.stats or {}).items() if k != "allow_mass_delete"}  # permission to delete is for one sync
         conn.status, conn.locked_until, conn.last_sync = status, None, now()
+        telemetry.SYNCS.labels(conn.kind, "ok" if status == "idle" else "error").inc()
         conn.next_sync = now() + timedelta(minutes=conn.interval_minutes) if conn.interval_minutes else None
         from . import webhooks  # imports this module
         webhooks.emit(db, conn.org_id, "connector.synced", {"connector_id": conn.id, "name": conn.name, "kind": conn.kind, "status": status, "error": told if status == "error" else "",

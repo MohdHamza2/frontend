@@ -225,7 +225,9 @@ A backup is three files that belong together, plus a marker: `db.dump` (PostgreS
 30 2 * * *  cd /srv/rag && ENV_FILE=prod.env BACKUP_KEEP=14 deploy/backup.sh >> /var/log/rag-backup.log 2>&1
 ```
 
-Copy the folder off the host afterwards; a backup on the same disk does not survive losing the disk. Nothing in this repository does that copy or alerts when a nightly backup is missing: add both to your own monitoring.
+Only one backup or restore runs at a time per stack: both scripts take a lock (a directory `.rag-stack-<project>.lock` in the project folder) before they stop anything, and a second one started meanwhile exits at once without touching the services. If a host crash leaves the lock behind, the message names the directory to remove.
+
+Copy the folder off the host afterwards; a backup on the same disk does not survive losing the disk. Set `BACKUP_COPY_CMD` to a command or script of yours (it is called with the backup folder as its last argument, for example a two-line script around `rclone copy` or `aws s3 sync`); if it fails, the backup run fails and says so. Nothing in this repository alerts when a nightly backup is missing: watch the cron log or add that to your own monitoring.
 
 **Restore** checks that the three files are present and readable before it replaces anything, and restores the database into an empty one. A backup does not know what was revoked after it was taken, so by default a restore:
 
@@ -296,6 +298,16 @@ Measured on one laptop (20 logical cores, 32 GB; Docker Desktop with 15 GB), eve
 
 Reading: reranking is what a search costs. Without it two replicas serve 40 searches a second at about 100 ms; with it they serve 3 a second, and doubling the replicas added only about 20% on this machine because the CPU was already the limit. Past capacity the excess is refused with 503 while the accepted requests slow down to several seconds; nothing fails with 500 and latency does not grow without bound.
 
+**Sustained runs and failures** (2026-12-26, same laptop and data, 2 API replicas and 2 workers):
+
+| Run | Sent | Answered | p50 | p95 | p99 | Refused or failed |
+|---|---|---|---|---|---|---|
+| 5 minutes at 20 a second, no reranking | 6,000 | 6,000 | 64 ms | 114 ms | 176 ms | 0 |
+| 10 minutes at 2 a second, reranked; one replica's process killed at 200 s and restarted by Docker | 1,200 | 1,200 | 563 ms | 764 ms | 950 ms | 0 (slowest 2.2 s) |
+| 10 minutes at 2 a second, reranked; one replica stopped at 200 s and left down | 1,200 | 1,089 | 4.2 s | 8.5 s | 11.0 s | 107 refused with 503, 4 failed with 502 |
+
+Reading: a crashed replica is back and healthy within 45 seconds (`restart: unless-stopped`) and nobody notices at this load. A replica that stays down halves the capacity for reranked search, and one replica serves about 1.8 a second, so plan replicas for the load you need to carry with one of them missing. The four 502s are requests that were inside the stopped replica. Memory at rest after the runs: about 0.5 GB per API replica, 0.15 to 0.4 GB per worker. Ten minutes is the longest run so far.
+
 **Answers** (retrieval, reranking and generation by `qwen3:8b` on the same machine's GPU), one question every 5 seconds for a minute: 12 of 12 answered, p50 2.8 s, slowest 13.8 s (the first, which loaded the model). Answer throughput is set by the model server, not by this stack, and was not pushed further.
 
 **Indexing** (SciFact abstracts, 3.5 chunks each; queue filled first, then workers started):
@@ -320,6 +332,29 @@ No job failed in any run (3,700 documents). Memory: 400 to 520 MB per API or wor
 | Database stopped | 157 of 160 refused with 503, one timed out; normal again after its restart (4 more 503s in the first seconds) |
 | A worker killed while indexing | Its job was finished by the other worker on the second attempt (`deploy/test/worker_failover.sh`) |
 
+## Checks that need your accounts
+
+Everything below was built and tested against local stand-ins (Keycloak, a fake drive, the services' real addresses with a made-up token). Proving it against the real services needs accounts only you can create. None of them needs a public address: Google, Microsoft, Okta and Dropbox all accept `http://localhost` as a redirect address, so the running stack on `http://localhost:3100` is enough. Set `PUBLIC_URL=http://localhost:3100` in the env file and restart first.
+
+| To prove | You create | You enter it | Then |
+|---|---|---|---|
+| Sign-in with Entra ID | An app registration (Web), redirect `http://localhost:3100/api/v1/auth/sso/callback`, a client secret, optional `groups` claim | Identity page, Add provider: issuer `https://login.microsoftonline.com/<tenant id>/v2.0`, client ID, secret | Sign out, use the provider's button on the sign-in page |
+| Sign-in with Google | An OAuth client (Web application) in Google Cloud with the same redirect form | Identity page: issuer `https://accounts.google.com` | Same |
+| Sign-in with Okta | An OIDC web app integration (a free developer organization is enough), a `groups` claim | Identity page: issuer `https://<org>.okta.com` | Same |
+| SCIM from a directory | Provisioning on the Entra ID or Okta app: tenant URL and bearer token from the Identity page. The directory must reach the stack, so this one needs a public address or a tunnel | the directory's own console | Assign one person, then unassign them |
+| Google Drive, OneDrive, SharePoint, Dropbox | An OAuth app at each, redirect `http://localhost:3100/api/v1/connectors/oauth/callback`, the scopes listed under Connectors | Connectors page, then the Connect button | Sync; change a file's sharing at the source; sync again |
+| Notion, Confluence | An integration secret; an API token | Connectors page | Sync |
+| Alerts reaching a person | A Slack incoming webhook or an SMTP account | `deploy/monitoring/alertmanager.yml` receiver | `deploy/test/alert_delivery.sh` |
+| A public certificate | A domain whose DNS points at the host, ports 80 and 443 open | `SITE_ADDRESS=` in the env file (see TLS) | `deploy/test/tls_check.sh` against it |
+
+The Identity page shows the exact redirect address to register for each provider once it is saved. Secrets are typed into the pages by you; they are stored encrypted and never shown again.
+
+Afterwards one command reports what the real accounts proved, from the deployment's own audit log and connector records (it changes nothing):
+
+```bash
+RAG_API_KEY=<an admin key from the Integrations page> backend/.venv/Scripts/python deploy/test/live_account_check.py --base http://localhost:3100 --expect entra google okta gdrive
+```
+
 ## Limits
 
 - Organization quotas (documents, storage, questions per day) are soft under concurrency: simultaneous requests at the limit can exceed it by a few.
@@ -343,7 +378,11 @@ Each line names the script that checks it; all were run on Docker Desktop for Wi
 | A worker killed while indexing | `deploy/test/worker_failover.sh` |
 | TLS by ACME, redirect, headers, protocol versions, cookie flags | `deploy/test/tls_check.sh` |
 | Client address behind one proxy and behind two | `deploy/test/proxy_check.sh` |
-| Backup, pruning, damaged backup refused, restore, sessions and keys revoked | `deploy/test/backup_drill.sh` |
+| Backup, pruning, damaged backup refused, restore, sessions and keys revoked, a second run refused while one is running | `deploy/test/backup_drill.sh` |
+| Restore of a real data set | The stack's own backup (76 MB: 5,113 documents, 22,621 chunks, 314 accounts) restored into an empty stack under another project name: healthy 34 s after the restore began, row counts equal, sign-in and search over the restored index work, `smoke.sh` passes on it |
+| Keyboard use: skip link, a title per page, every control on 14 pages reachable with Tab and visibly focused, an answer announced to screen readers | `e2e/keyboard.spec.ts` (automated; no person has used it with a screen reader) |
+| Webhook delivery over the real internet, and refusal of wrong-host, expired and self-signed certificates and of redirects | `tests/test_webhooks.py` with `INTERNET_CHECKS=1` |
+| Monitoring containers recreated from the current files: both scrape targets up, 10 rules loaded, Grafana dashboard and data sources, traces in Jaeger | by hand, 2026-12-26 |
 | Load, overload and failures under load | `backend/benchmarks/loadtest.py` (figures above) |
 | Single sign-on against Keycloak 26: sign-in, repeat sign-in, unverified email refused | `deploy/test/sso_check.py` |
 | SAML 2.0 and an organization's own OpenID Connect provider against Keycloak 26: group roles, a copied answer and an altered answer refused | `deploy/test/identity_check.py` |

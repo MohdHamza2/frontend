@@ -1,7 +1,35 @@
-# Where alerts go. As shipped they are only shown in the Alertmanager UI: add a receiver for your pager, chat or mail, e.g.
+# Where alerts go. As shipped they are only shown in the Alertmanager UI (the receiver below has no destination).
+# To reach a person, replace everything below with the block that fits and restart the alertmanager container.
+# `page` alerts mean users are affected now; `ticket` alerts can wait for working hours (docs/runbooks.md).
+#
+# Slack (an incoming-webhook URL from your workspace; keep it out of git, e.g. in a file mounted next to this one):
+#   route:
+#     receiver: tickets
+#     group_by: [alertname]
+#     group_wait: 30s
+#     repeat_interval: 4h
+#     routes:
+#       - matchers: [severity="page"]
+#         receiver: pages
+#         repeat_interval: 30m
 #   receivers:
-#     - name: default
-#       webhook_configs: [{ url: "https://example.invalid/your-hook" }]
+#     - name: pages
+#       slack_configs: [{ api_url_file: /etc/alertmanager/slack-url, channel: "#rag-oncall", send_resolved: true }]
+#     - name: tickets
+#       slack_configs: [{ api_url_file: /etc/alertmanager/slack-url, channel: "#rag-alerts", send_resolved: true }]
+#
+# Email (any SMTP account):
+#   global:
+#     smtp_smarthost: smtp.example.com:587
+#     smtp_from: rag-alerts@example.com
+#     smtp_auth_username: rag-alerts@example.com
+#     smtp_auth_password_file: /etc/alertmanager/smtp-password
+#   route: { receiver: mail, group_by: [alertname], group_wait: 30s, repeat_interval: 4h }
+#   receivers:
+#     - name: mail
+#       email_configs: [{ to: oncall@example.com, send_resolved: true }]
+#
+# Check a changed file before restarting: docker run --rm -v "$PWD/deploy/monitoring:/c" --entrypoint amtool prom/alertmanager check-config /c/alertmanager.yml
 route:
   receiver: default
   group_by: [alertname]

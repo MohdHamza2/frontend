@@ -337,7 +337,8 @@ def compare_stream(ctx: Ctx, ws_id: int, doc_a: int, doc_b: int, question: str):
     cfg = {}
     try:
         ws, a, b = db.get(Workspace, ws_id), db.get(Document, doc_a), db.get(Document, doc_b)
-        if not a or not b or not rag.can_read(ctx, a) or not rag.can_read(ctx, b):
+        # both documents must be in the workspace the caller opened: otherwise a document of a closed workspace is named in a trace
+        if not a or not b or not rag.can_read(ctx, a) or not rag.can_read(ctx, b) or {a.workspace_id, b.workspace_id} != {ws_id}:
             raise PermissionError("document not found or not accessible")
         cfg = {**rag.ws_config(ws), "rewrite": False, "decompose": False, "top_k": 5, "dynamic_k": False}
         yield _ev(type="status", stage="Retrieving evidence from both documents")

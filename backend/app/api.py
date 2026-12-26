@@ -65,15 +65,22 @@ def ndjson(gen, ctx: Ctx):
 
 def get_ws(db: Session, ctx: Ctx, ws_id: int | None) -> Workspace:
     q = db.query(Workspace).filter_by(org_id=ctx.user.org_id)
+    # No id means the organization's first workspace, never "the first one open to you": an upload that silently lands
+    # in another workspace would be readable by people the sender did not mean.
     ws = q.filter_by(id=ws_id).first() if ws_id else q.order_by(Workspace.id).first()
-    if not ws:
-        raise HTTPException(404, "Workspace not found")
+    if not rag.ws_open(ctx, ws):  # same answer for "missing" and "not a member": no existence oracle
+        raise HTTPException(404, "Workspace not found" if ws_id else "The default workspace is not open to you: pass workspace_id")
     return ws
+
+
+def open_ws_ids(db: Session, ctx: Ctx) -> set[int]:
+    """The workspaces this caller may open: what anything fetched by its own id is checked against."""
+    return {w.id for w in db.query(Workspace).filter_by(org_id=ctx.user.org_id) if rag.ws_open(ctx, w)}
 
 
 def get_doc(db: Session, ctx: Ctx, doc_id: int) -> Document:
     doc = db.get(Document, doc_id)
-    if not doc or not rag.can_read(ctx, doc):  # same answer for "missing" and "forbidden": no existence oracle
+    if not doc or not rag.can_read(ctx, doc) or not rag.ws_open(ctx, db.get(Workspace, doc.workspace_id)):  # same answer for "missing" and "forbidden": no existence oracle
         raise HTTPException(404, "Document not found")
     return doc
 
@@ -195,6 +202,23 @@ def me(ctx: Ctx = Depends(current), db: Session = Depends(get_db)):
 class WorkspaceIn(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=200)
     settings: dict | None = None
+    members: list[str] | None = Field(None, max_length=200)  # user:<email>, dept:<name>, group:<name>; [] opens it to the organization
+
+
+def _members(db: Session, ctx: Ctx, given: list[str]) -> list[str]:
+    out = []
+    for m in given:
+        kind, _, name = m.strip().partition(":")
+        name = name.strip().lower()
+        if kind not in ("user", "dept", "group") or not name or len(name) > 200:
+            raise HTTPException(422, f"'{m[:80]}' is not user:<email>, dept:<name> or group:<name>")
+        if kind == "user":
+            u = db.query(User).filter(User.org_id == ctx.user.org_id, func.lower(User.email) == name).first()
+            if not u:
+                raise HTTPException(422, f"No account with the address {name[:120]} in this organization")
+            name = str(u.id)
+        out.append(f"{kind}:{name}")
+    return list(dict.fromkeys(out))
 
 
 def _clean_settings(s: dict) -> dict:
@@ -218,18 +242,20 @@ def _clean_settings(s: dict) -> dict:
 @r.get("/workspaces")
 def workspaces(ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
     counts = dict(db.query(Document.workspace_id, func.count(Document.id)).filter(Document.org_id == ctx.user.org_id, Document.status != "superseded").group_by(Document.workspace_id))
-    return [{**w.dict(), "settings": {**DEFAULT_RETRIEVAL, **(w.settings or {})}, "documents": counts.get(w.id, 0)}
-            for w in db.query(Workspace).filter_by(org_id=ctx.user.org_id).order_by(Workspace.id)]
+    names = {f"user:{u.id}": f"user:{u.email}" for u in db.query(User).filter_by(org_id=ctx.user.org_id)} if "admin" in ctx.scopes else {}
+    return [{**w.dict("members"), "settings": {**DEFAULT_RETRIEVAL, **(w.settings or {})}, "documents": counts.get(w.id, 0), "restricted": bool(w.members),
+             **({"members": [names.get(m, m) for m in w.members or []]} if "admin" in ctx.scopes else {})}  # who else is on the list is for admins
+            for w in db.query(Workspace).filter_by(org_id=ctx.user.org_id).order_by(Workspace.id) if rag.ws_open(ctx, w)]
 
 
 @r.post("/workspaces")
 def create_workspace(body: WorkspaceIn, request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
     if not body.name:
         raise HTTPException(422, "name is required")
-    ws = Workspace(org_id=ctx.user.org_id, name=body.name, settings=_clean_settings(body.settings or {}))
+    ws = Workspace(org_id=ctx.user.org_id, name=body.name, settings=_clean_settings(body.settings or {}), members=_members(db, ctx, body.members or []))
     db.add(ws)
     db.commit()
-    audit(db, ctx, "workspace.create", ws.name, request)
+    audit(db, ctx, "workspace.create", ws.name, request, members=ws.members)
     return ws.dict()
 
 
@@ -240,8 +266,10 @@ def update_workspace(ws_id: int, body: WorkspaceIn, request: Request, ctx: Ctx =
         ws.name = body.name
     if body.settings is not None:
         ws.settings = {**(ws.settings or {}), **_clean_settings(body.settings)}
+    if body.members is not None:
+        ws.members = _members(db, ctx, body.members)
     db.commit()
-    audit(db, ctx, "workspace.update", ws.name, request, settings=body.settings)
+    audit(db, ctx, "workspace.update", ws.name, request, settings=body.settings, **({"members": ws.members} if body.members is not None else {}))
     return {**ws.dict(), "settings": {**DEFAULT_RETRIEVAL, **ws.settings}}
 
 
@@ -600,12 +628,14 @@ def ask(body: AskIn, ctx: Ctx = Depends(require("query")), db: Session = Depends
 @r.get("/chat/sessions")
 def sessions(ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
     return [{"id": s.id, "title": s.title, "mode": s.mode, "updated_at": s.updated_at, "workspace_id": s.workspace_id}
-            for s in db.query(ChatSession).filter_by(user_id=ctx.user.id, org_id=ctx.user.org_id).order_by(ChatSession.updated_at.desc()).limit(100)]
+            for s in db.query(ChatSession).filter(ChatSession.user_id == ctx.user.id, ChatSession.org_id == ctx.user.org_id, ChatSession.workspace_id.in_(open_ws_ids(db, ctx)))
+            .order_by(ChatSession.updated_at.desc()).limit(100)]
 
 
 def _own_session(db, ctx, sid) -> ChatSession:
     s = db.get(ChatSession, sid)
-    if not s or s.user_id != ctx.user.id:
+    # a conversation quotes its workspace's documents: it closes with the workspace for somebody taken off the list
+    if not s or s.user_id != ctx.user.id or not rag.ws_open(ctx, db.get(Workspace, s.workspace_id)):
         raise HTTPException(404, "Session not found")
     return s
 
@@ -757,6 +787,9 @@ def _own(db, ctx, model, oid):
     o = db.get(model, oid)
     if not o or o.org_id != ctx.user.org_id:
         raise HTTPException(404, "Not found")
+    ds = o if isinstance(o, EvalDataset) else db.get(EvalDataset, o.dataset_id) if isinstance(o, EvalRun) else None
+    if ds is not None and not rag.ws_open(ctx, db.get(Workspace, ds.workspace_id)):  # an evaluation belongs to its workspace
+        raise HTTPException(404, "Not found")
     return o
 
 
@@ -775,7 +808,7 @@ def _own_eval(db, ctx, model, oid):
 @r.get("/evals/datasets")
 def datasets(ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
     return [{"id": d.id, "name": d.name, "workspace_id": d.workspace_id, "n": len(d.items), "created": d.created, "mine": _mine(ctx, d),
-             "types": sorted({i.get("qtype", "standard") for i in d.items})} for d in db.query(EvalDataset).filter_by(org_id=ctx.user.org_id).order_by(EvalDataset.id.desc())]
+             "types": sorted({i.get("qtype", "standard") for i in d.items})} for d in db.query(EvalDataset).filter(EvalDataset.org_id == ctx.user.org_id, EvalDataset.workspace_id.in_(open_ws_ids(db, ctx))).order_by(EvalDataset.id.desc())]
 
 
 @r.post("/evals/datasets")
@@ -833,7 +866,8 @@ def start_run(body: RunIn, ctx: Ctx = Depends(require("write")), db: Session = D
 
 @r.get("/evals/runs")
 def runs(dataset_id: int | None = None, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
-    q = db.query(EvalRun).filter_by(org_id=ctx.user.org_id)
+    mine = db.query(EvalDataset.id).filter(EvalDataset.org_id == ctx.user.org_id, EvalDataset.workspace_id.in_(open_ws_ids(db, ctx)))
+    q = db.query(EvalRun).filter(EvalRun.org_id == ctx.user.org_id, EvalRun.dataset_id.in_(mine))
     if dataset_id:
         q = q.filter_by(dataset_id=dataset_id)
     return [x.dict("results") for x in q.order_by(EvalRun.id.desc()).limit(100)]
@@ -857,7 +891,11 @@ def delete_run(rid: int, ctx: Ctx = Depends(require("write")), db: Session = Dep
 # ------------------------------------------------------------------ observability
 def _trace_scope(db: Session, ctx: Ctx):
     q = db.query(Trace).filter(Trace.org_id == ctx.user.org_id)
-    return q if "admin" in ctx.scopes else q.filter(Trace.user_id == ctx.user.id)  # non-admins only see their own activity
+    if ctx.principals is None:  # a signed-in admin
+        return q
+    # everyone else, an admin's API key included, stays out of workspaces closed to them; non-admins see their own activity only
+    q = q.filter(Trace.workspace_id.in_(open_ws_ids(db, ctx) | {0}))
+    return q if "admin" in ctx.scopes else q.filter(Trace.user_id == ctx.user.id)
 
 
 def _pct(xs: list, p: float):
@@ -877,7 +915,7 @@ def analytics(days: int = 14, ctx: Ctx = Depends(require("read")), db: Session =
         d["cost"] += t.cost
         d["errors"] += t.status == "error"
         d["lat"].append(t.latency_ms)
-    fb = db.query(Feedback.rating, func.count(Feedback.id)).filter(Feedback.org_id == ctx.user.org_id).group_by(Feedback.rating).all()
+    fb = db.query(Feedback.rating, func.count(Feedback.id)).filter(Feedback.trace_id.in_(_trace_scope(db, ctx).with_entities(Trace.id))).group_by(Feedback.rating).all()
     answered = [t for t in rows if t.kind in ("chat", "research", "agent", "compare") and t.status == "ok"]
     ok = [t for t in answered if not t.abstained]
     stage: dict[str, list] = {}
@@ -1016,6 +1054,51 @@ def audit_log(limit: int = 100, action: str = "", ctx: Ctx = Depends(require("ad
         q = q.filter(AuditLog.action.like(f"{action}%"))
     names = {u.id: u.email for u in db.query(User).filter_by(org_id=ctx.user.org_id)}
     return [{**a.dict(), "user": names.get(a.user_id, "-")} for a in q.order_by(AuditLog.id.desc()).limit(max(1, min(limit, 500)))]
+
+
+@r.get("/admin/export")
+def export_org(request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
+    """Everything the organization put in, as one ZIP: the original files, and JSON for workspaces, documents with their
+    permissions, accounts (no passwords or keys), conversations and evaluation sets. For moving out or keeping a copy.
+    An API key exports what its owner may read; a signed-in admin exports all of it."""
+    import tempfile
+    import zipfile
+    org = ctx.user.org_id
+    spaces = [w for w in db.query(Workspace).filter_by(org_id=org).order_by(Workspace.id) if rag.ws_open(ctx, w)]
+    open_ids = {w.id for w in spaces}
+    # shortcut: built in one request into a temporary file; move to a background job past a few GB of originals
+    tmp = tempfile.TemporaryFile()
+    dump = lambda rows: json.dumps(rows, default=str, indent=1, ensure_ascii=False)  # noqa: E731
+    missing = []
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        docs = [d for d in db.query(Document).filter(Document.org_id == org, Document.workspace_id.in_(open_ids), Document.status != "superseded").order_by(Document.id) if rag.can_read(ctx, d)]
+        rows = []
+        for d in docs:
+            name = f"files/{d.workspace_id}/{d.id}-" + re.sub(r"[^\w.\- ]", "_", d.filename)
+            try:
+                z.writestr(name, ingest.load_file(d))
+            except Exception:  # a file lost from storage must not cost the rest of the export; the manifest says so
+                missing.append(d.id)
+                name = None
+            rows.append({**d.dict("path"), "file": name})
+        sessions = db.query(ChatSession).filter(ChatSession.org_id == org, ChatSession.workspace_id.in_(open_ids)).order_by(ChatSession.created).all()
+        if ctx.principals is not None:  # a key is not its admin: other people's conversations stay out
+            sessions = [x for x in sessions if x.user_id == ctx.user.id]
+        z.writestr("documents.json", dump(rows))
+        z.writestr("workspaces.json", dump([w.dict() for w in spaces]))
+        z.writestr("accounts.json", dump([_user_out(u) for u in db.query(User).filter_by(org_id=org).order_by(User.id)]))
+        z.writestr("conversations.json", dump([{**x.dict(), "messages": [m.dict("session_id") for m in db.query(Message).filter_by(session_id=x.id).order_by(Message.id)]} for x in sessions]))
+        z.writestr("evaluation_sets.json", dump([x.dict() for x in db.query(EvalDataset).filter(EvalDataset.org_id == org, EvalDataset.workspace_id.in_(open_ids)).order_by(EvalDataset.id)]))
+        z.writestr("manifest.json", dump({"organization": db.get(Org, org).name, "exported": now(), "by": ctx.user.email, "documents": len(rows), "files_missing": missing,
+                                          "conversations": len(sessions), "not_included": "search index (rebuilt by re-indexing), password hashes, API keys, sign-on and connector secrets, audit log (GET /admin/audit)"}))
+    audit(db, ctx, "org.export", "", request, documents=len(rows), conversations=len(sessions), bytes=tmp.tell())
+    tmp.seek(0)
+
+    def body():
+        with tmp:
+            while chunk := tmp.read(1 << 20):
+                yield chunk
+    return StreamingResponse(body(), media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="export-{now():%Y%m%d-%H%M}.zip"', "X-Content-Type-Options": "nosniff"})
 
 
 class OrgPatch(BaseModel):

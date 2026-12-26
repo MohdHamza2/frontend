@@ -32,6 +32,14 @@ groups:
         expr: sum(increase(job_duration_seconds_count{outcome="failed"}[30m])) > 5
         labels: { severity: ticket }
         annotations: { summary: "More than five indexing jobs failed in 30 minutes", runbook: "docs/runbooks.md#jobsfailing" }
+      - alert: WebhookDeliveriesFailing
+        expr: sum(increase(webhook_deliveries_total{outcome="failed"}[1h])) > 5
+        labels: { severity: ticket }
+        annotations: { summary: "More than five webhook deliveries were given up in an hour", runbook: "docs/runbooks.md#webhookdeliveriesfailing" }
+      - alert: ConnectorSyncsFailing
+        expr: sum by (kind) (increase(connector_syncs_total{outcome="error"}[1h])) > 3
+        labels: { severity: ticket }
+        annotations: { summary: "Syncs of one kind of source keep failing", runbook: "docs/runbooks.md#connectorsyncsfailing" }
       - alert: SearchSlow
         expr: histogram_quantile(0.95, sum by (le) (rate(rag_stage_duration_seconds_bucket{stage=~"search|rerank"}[10m]))) > 5
         for: 10m

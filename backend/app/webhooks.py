@@ -27,6 +27,7 @@ from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
+from . import telemetry
 from .connectors import seal, unseal
 from .db import SessionLocal, Webhook, WebhookDelivery, get_db, now
 from .security import Ctx, audit, rate_limit, require
@@ -100,6 +101,7 @@ def _deliver(db: Session, did: int) -> bool:
         # the last case: every earlier attempt was claimed and never came back to record its result (a process that died mid-request each time)
         d.status, d.locked_until = "failed", None
         d.error = "the endpoint was switched off" if not h or not h.enabled else "gave up: earlier attempts did not finish"
+        telemetry.WEBHOOKS.labels("failed").inc()
         db.commit()
         return True
     body = json.dumps({"id": d.id, "event": d.event, "created": d.created.isoformat(), "data": d.payload}, separators=(",", ":"), default=str).encode()
@@ -139,6 +141,7 @@ def _deliver(db: Session, did: int) -> bool:
     else:
         d.error, d.next_try = err, now() + timedelta(seconds=PAUSES[d.attempts - 1] * random.uniform(0.8, 1.2))  # nosec B311 - spreading retries, not a secret
     h.last_error, h.last_delivery, d.locked_until = err, now(), None
+    telemetry.WEBHOOKS.labels("retry" if d.status == "pending" else d.status).inc()
     log.info("webhook delivery", extra={"event": "webhook_delivery", "webhook": hid, "delivery": did, "outcome": d.status, "attempt": d.attempts, "status_code": code})
     try:
         db.commit()
@@ -170,10 +173,12 @@ def start():
             try:
                 while deliver_due():
                     pass
-                if n % 360 == 0:  # about once an hour: finished deliveries are history, kept for a month
+                if n % 360 == 0:  # about once an hour: finished deliveries and superseded jobs are history, kept for a month
                     with SessionLocal() as db:
                         db.query(WebhookDelivery).filter(WebhookDelivery.status != "pending", WebhookDelivery.created < now() - timedelta(days=KEEP_DAYS)).delete(synchronize_session=False)
                         db.commit()
+                        from .ingest import prune_jobs  # imports this module
+                        prune_jobs(db)
             except Exception:
                 log.exception("webhook loop failed")
             n += 1

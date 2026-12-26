@@ -151,7 +151,9 @@ export function Answer({ turn }: { turn: Turn }) {
         </div>
       ))}
       {turn.content && <Rich text={turn.content} onCite={cite} max={sources.length} />}
-      {turn.status && <div className="flex items-center gap-2 text-xs text-neutral-500"><span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse" />{turn.status}...</div>}
+      {/* said by a screen reader: what is happening, then that the answer has arrived (the text itself streams in silently) */}
+      <div role="status" className="sr-only">{turn.status ? `${turn.status}…` : turn.error ? "" : m.trace_id ? "Answer ready" : ""}</div>
+      {turn.status && <div aria-hidden className="flex items-center gap-2 text-xs text-neutral-500"><span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse" />{turn.status}...</div>}
       {turn.error && <div role="alert" className="text-sm text-red-300 bg-red-500/10 border border-red-500/20 rounded-lg px-3 py-2">{turn.error}</div>}
 
       {m.trace_id && (

@@ -134,6 +134,8 @@ class Workspace(Base):
     org_id: Mapped[int] = org_fk()
     name: Mapped[str] = mapped_column(String(200))
     settings: Mapped[dict] = mapped_column(JSON, default=dict)
+    # who may open it, as the principals documents use (user:7, dept:finance, group:legal); empty = everyone in the organization
+    members: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
     created: Mapped[datetime] = ts()
 
 

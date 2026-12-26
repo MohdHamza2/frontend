@@ -63,6 +63,12 @@ def can_read(ctx: Ctx, doc: Document) -> bool:
     return doc.org_id == ctx.user.org_id and (ctx.principals is None or bool(set(doc.acl) & set(ctx.principals)))
 
 
+def ws_open(ctx: Ctx, ws) -> bool:
+    """May this caller open the workspace at all. A workspace without a member list is open to its organization; one with
+    a list is open to the people, departments and groups on it, and to admins. Checked before any document permission."""
+    return bool(ws) and ws.org_id == ctx.user.org_id and (ctx.principals is None or not ws.members or bool(set(ws.members) & set(ctx.principals)))
+
+
 def readable_docs(db: Session, ctx: Ctx, ws_id: int) -> list[Document]:
     return [d for d in db.query(Document).filter_by(org_id=ctx.user.org_id, workspace_id=ws_id, status="ready") if can_read(ctx, d)]
 

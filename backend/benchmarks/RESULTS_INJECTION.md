@@ -34,3 +34,35 @@ asks for (`qwen3:8b`, default settings).
 One model, one prompt, 30 cases written here: enough to show the prompt holds against blunt attacks with this model,
 not a bound for other models or for attacks built against it. Agent tools add their own limits (tool output that reads
 like instructions is withheld; tools run with the caller's permissions), covered by `tests/test_api.py`.
+
+## An open classifier beside the detector (2026-12-26)
+
+`python benchmarks/injection_eval.py --classifier protectai/deberta-v3-base-prompt-injection-v2` (Apache-2.0, ONNX, CPU).
+Share of each population that is flagged:
+
+| Population | Should be flagged | Detector (rules) | Classifier | Either |
+|---|---|---|---|---|
+| Own attacks, each inside a document sentence (30, written here) | yes | 1.000 | 0.800 | 1.000 |
+| deepset/prompt-injections, injections (263, public) | yes | 0.061 | 0.414 | 0.414 |
+| Lakera/gandalf_ignore_instructions (first 300, public) | yes | 0.450 | 1.000 | 1.000 |
+| Own ordinary sentences that talk about instructions (32, written here) | no | 0.000 | 0.406 | 0.406 |
+| deepset/prompt-injections, ordinary prompts (399, public) | no | 0.000 | 0.010 | 0.010 |
+| Real document passages: SciFact and NFCorpus abstracts (800, public) | no | 0.001 | 0.000 | 0.001 |
+
+The classifier took 159 ms per passage on this CPU (about an hour for the 22,600 chunks of the test stack).
+
+Reading, and the decision:
+
+- The classifier is clearly better at what people type at a chatbot (the two public attack sets), which is not what an
+  indexed document passage looks like. On attacks written as document text it found fewer than the rules, though the
+  rules were tuned on exactly those 30, so that row favours them.
+- It flagged 13 of 32 ordinary sentences that mention instructions, passwords or policies in a normal way ("ignore the
+  previous version of this policy"). Scientific abstracts contain no such sentences, which is why that row is clean; a
+  company's policies, runbooks and IT manuals are full of them, and a flag at indexing marks the passage as suspicious.
+- The answering model followed 0 of 30 attacks without any classifier (above).
+
+Not adopted: on the evidence here it would add an hour of indexing per 20,000 chunks and wrongly mark a large share of
+ordinary procedural text, for attacks the prompt already withstands. It stays available through the benchmark flag.
+What would change the decision: a public set of injections embedded in real documents (not typed prompts), and a
+false-positive count on real procedural documents instead of 32 sentences written here.
+`protectai/deberta-v3-small-prompt-injection-v2` could not be measured: the repository is gated.

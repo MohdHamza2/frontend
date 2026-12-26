@@ -37,14 +37,27 @@ KEY=$(curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/j
 echo "--- backups, keeping the newest 2"
 mkdir -p "$OUT/20200101-000000" "$OUT/keep-me"  # an unfinished backup and somebody else's folder: neither may be pruned
 for n in 1 2 3; do
-  BACKUP_KEEP=2 sh deploy/backup.sh "$OUT/$(date +%Y%m%d-%H%M%S)" | tail -n 2
+  # the off-host copy command fails the first time: the run must fail and say so, with the backup itself finished
+  if [ $n = 1 ]; then COPY=false; else COPY="test -d"; fi
+  LOG=$(BACKUP_KEEP=2 BACKUP_COPY_CMD="$COPY" sh deploy/backup.sh "$OUT/$(date +%Y%m%d-%H%M%S)" 2>&1) && RC=0 || RC=$?
+  echo "$LOG" | tail -n 2
+  if [ $n = 1 ]; then { [ $RC -ne 0 ] && echo "$LOG" | grep -q "NOT COPIED"; } || fail "a failed off-host copy did not fail the backup run"
+  else { [ $RC -eq 0 ] && echo "$LOG" | grep -q "backup copied"; } || fail "the off-host copy command was not run"; fi
   healthy
 done
 [ "$(ls -1d "$OUT"/2*/complete | wc -l)" -eq 2 ] || fail "expected 2 finished backups, found: $(ls "$OUT")"
 [ -d "$OUT/20200101-000000" ] && [ -d "$OUT/keep-me" ] || fail "pruning removed a folder that was not a finished backup"
 LATEST=$(dirname "$(ls -1d "$OUT"/2*/complete | sort | tail -n 1)")
-echo "ok: 3 backups taken, the oldest was pruned, the unfinished one and the foreign folder were left alone"
+echo "ok: 3 backups taken, the oldest was pruned, the unfinished one and the foreign folder were left alone; a failing copy command failed its run"
 echo "    newest: $(du -sh "$LATEST" | cut -f1) in $(ls "$LATEST" | tr '\n' ' ')"
+
+echo "--- a second backup or restore is refused while one is running"
+LOCKDIR="$PWD/.rag-stack-$COMPOSE_PROJECT_NAME.lock"; mkdir "$LOCKDIR"
+if sh deploy/restore.sh "$LATEST" >/dev/null 2>&1 || sh deploy/backup.sh "$OUT/never" >/dev/null 2>&1; then rmdir "$LOCKDIR"; fail "a backup or restore ran beside another one"; fi
+[ -d "$LOCKDIR" ] || fail "a refused run removed the other run's lock"
+rmdir "$LOCKDIR"; [ ! -e "$OUT/never/db.dump" ] || fail "a refused backup wrote a dump"; rm -rf "$OUT/never"
+healthy; cites "$TOKEN" || fail "a refused run changed the running stack"
+echo "ok: both refused, the stack is untouched"
 
 echo "--- a damaged backup is refused before anything is replaced"
 cp -r "$LATEST" "$OUT/damaged"; head -c 2000 "$LATEST/qdrant.tgz" > "$OUT/damaged/qdrant.tgz"

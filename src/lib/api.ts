@@ -12,23 +12,29 @@ export class ApiError extends Error {
 
 const BASE = "/api/v1";
 
+// A request sent just before a password change carries the session that the change replaced: it is refused although the
+// person is still signed in. So a 401 is checked against the session as it is now before anybody is sent to sign in.
+const signedIn = () => fetch(BASE + "/auth/me", { credentials: "same-origin" }).then((r) => r.ok, () => false);
+
 async function fail(res: Response): Promise<never> {
   let msg = res.statusText || `HTTP ${res.status}`;
   try {
     const d = await res.json();
     msg = typeof d.detail === "string" ? d.detail : Array.isArray(d.detail) ? d.detail.map((x: J) => x.msg).join("; ") : msg;
   } catch {}
-  if (res.status === 401 && !window.location.pathname.startsWith("/login")) window.location.href = "/login";
+  if (res.status === 401 && !window.location.pathname.startsWith("/login") && !(await signedIn())) window.location.href = "/login";
   throw new ApiError(res.status, msg);
 }
 
 export async function api<T = any>(path: string, opts: { method?: string; body?: unknown; form?: FormData } = {}): Promise<T> {
-  const res = await fetch(BASE + path, {
+  const send = () => fetch(BASE + path, {
     method: opts.method || (opts.body !== undefined || opts.form ? "POST" : "GET"),
     credentials: "same-origin",
     headers: opts.body !== undefined ? { "Content-Type": "application/json" } : undefined,
     body: opts.form ?? (opts.body !== undefined ? JSON.stringify(opts.body) : undefined),
   });
+  let res = await send();
+  if (res.status === 401 && !path.startsWith("/auth/") && (await signedIn())) res = await send();  // refused, so not carried out: safe to send again with the new session
   if (!res.ok) await fail(res);
   return res.json();
 }
