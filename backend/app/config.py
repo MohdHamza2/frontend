@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     # Image search (app/providers.py embed_images): pictures get a CLIP vector of their own, so a question can find a photo,
     # chart or diagram that has no readable text. Off by default: two more models (about 600 MB) and about 0.1 s a picture.
     visual_search: bool = False
+    # Older versions of a document that stay searchable for "as of" questions (app/temporal.py). Each kept version costs its
+    # share of the index; 0 drops a version's index the moment a newer one replaces it, as before.
+    history_versions: int = 3
     clip_text_model: str = "Qdrant/clip-ViT-B-32-text"
     clip_vision_model: str = "Qdrant/clip-ViT-B-32-vision"
     visual_min_score: float = 0.28  # question-to-picture similarity below which a picture is not shown: keeps 82% of true matches, shows a picture for 6% of unrelated questions (benchmarks/RESULTS_VISUAL.md)

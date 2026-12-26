@@ -15,6 +15,7 @@ export default function Chat() {
   const [q, setQ] = useState("");
   const [mode, setMode] = useState("chat");
   const [docId, setDocId] = useState("");
+  const [asOf, setAsOf] = useState("");  // a date: answer from the document versions that stood then
   const [err, setErr] = useState("");
   const { busy, run, stop } = useStream();
   const end = useRef<HTMLDivElement>(null);
@@ -41,8 +42,9 @@ export default function Chat() {
     const query = q.trim();
     if (!query || busy) return;
     setQ("");
-    setTurns((t) => [...t, { role: "user", content: query }, { role: "assistant", content: "", status: "starting" }]);
-    await run("/chat/ask", { query, session_id: sid, workspace_id: ws.id, mode, doc_ids: docId ? [Number(docId)] : null },
+    const when = mode === "chat" ? asOf : "";
+    setTurns((t) => [...t, { role: "user", content: when ? `${query} (as the documents stood on ${when})` : query }, { role: "assistant", content: "", status: "starting" }]);
+    await run("/chat/ask", { query, session_id: sid, workspace_id: ws.id, mode, doc_ids: docId ? [Number(docId)] : null, as_of: when || null },
       (fn) => setTurns((t) => [...t.slice(0, -1), fn(t[t.length - 1])]), setSid);
     sessions.reload();
   };
@@ -77,12 +79,13 @@ export default function Chat() {
               {busy ? <Button type="button" variant="ghost" onClick={stop}><Square className="w-4 h-4" />Stop</Button>
                 : <Button type="submit" disabled={!q.trim()}><Send className="w-4 h-4" />Send</Button>}
             </div>
-            <div className="flex gap-2 max-w-xl">
+            <div className="flex gap-2 max-w-2xl">
               <Select aria-label="Mode" value={mode} onChange={(e) => setMode(e.target.value)}><option value="chat">Chat</option><option value="agent">Agent (tools)</option></Select>
               <Select aria-label="Limit to document" value={docId} onChange={(e) => setDocId(e.target.value)}>
                 <option value="">All documents</option>
                 {(docs.data || []).filter((d) => d.status === "ready").map((d) => <option key={d.id} value={d.id}>{d.filename}</option>)}
               </Select>
+              <Input type="date" className="w-40" aria-label="As of date (answer from the versions that stood then)" title="As of date: answer from the document versions that stood then" disabled={mode !== "chat"} max={new Date().toISOString().slice(0, 10)} value={asOf} onChange={(e) => setAsOf(e.target.value)} />
             </div>
           </form>
         </div>

@@ -21,7 +21,7 @@ from pathlib import Path
 from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.orm import Session, aliased
 
-from . import providers, telemetry, vectorstore, sensitive
+from . import providers, telemetry, temporal, vectorstore, sensitive
 from .chunking import chunk
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ChatSession, Chunk, Connector, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, SessionLocal, Trace, Triple, Workspace,
@@ -247,8 +247,20 @@ def _ingest(db: Session, job: Job, doc: Document):
     # a new version replaces older ones only after it indexed successfully
     for old in db.query(Document).filter(Document.workspace_id == doc.workspace_id, Document.filename == doc.filename,
                                          Document.id != doc.id, Document.status == "ready"):
-        drop_index(db, old.id)
+        doc.meta = {**doc.meta, "changes": temporal.summary(db, old, doc)}
+        if settings.history_versions > 0:  # the old version stays answerable "as of" a date; the graph and the SQL tables describe the current one
+            db.query(Triple).filter_by(doc_id=old.id).delete()
+            tables_path(old.id).unlink(missing_ok=True)
+            old.acl = temporal.narrow(old.acl, doc.acl)
+            vectorstore.retire(old.id, old.acl)
+            old.meta = {**old.meta, "superseded_at": temporal.utc(doc.created).isoformat(), "history": True}  # from the moment the newer one arrived
+        else:
+            drop_index(db, old.id)
         old.status = "superseded"
+    kept = db.query(Document).filter(Document.workspace_id == doc.workspace_id, Document.filename == doc.filename, Document.status == "superseded").order_by(Document.version.desc(), Document.id.desc()).all()
+    for old in [d for d in kept if d.meta.get("history")][max(settings.history_versions, 0):]:
+        drop_index(db, old.id)
+        old.meta = {**old.meta, "history": False}
     db.commit()
 
 

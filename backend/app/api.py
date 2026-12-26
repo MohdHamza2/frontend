@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from . import agent, evals, graph, ingest, parsing, providers, rag, telemetry, vectorstore
+from . import agent, evals, graph, ingest, parsing, providers, rag, telemetry, temporal, vectorstore
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ApiKey, AuditLog, ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, Trace, User, Workspace,
                  SessionLocal, get_db, now)
@@ -570,6 +570,7 @@ def set_permissions(doc_id: int, body: AclIn, request: Request, ctx: Ctx = Depen
     d = get_doc(db, ctx, doc_id)
     _owner_or_admin(ctx, [d], "change permissions on")
     d.acl = _acl(ctx, body.visibility, body.department, d.uploaded_by, body.group)
+    temporal.follow_acl(db, d)  # older versions kept for "as of" answers never outlive a restriction
     db.commit()
     vectorstore.set_acl(d.id, d.acl)
     audit(db, ctx, "document.permissions", d.filename, request, doc_id=d.id, acl=d.acl)
@@ -602,6 +603,7 @@ class AskIn(BaseModel):
     mode: str = "chat"  # chat | research | agent
     doc_ids: list[int] | None = None
     config: dict | None = None
+    as_of: str | None = None  # a date or time: answer from the document versions that stood then
 
 
 def _overrides(ctx: Ctx, ws: Workspace, cfg: dict | None) -> dict:
@@ -611,6 +613,16 @@ def _overrides(ctx: Ctx, ws: Workspace, cfg: dict | None) -> dict:
         if k in cfg and cfg[k] != base[k] and "admin" not in ctx.scopes:
             raise HTTPException(403, f"Only an admin can change {k} for a request")
     return cfg
+
+
+def _as_of(when: str | None, mode: str = "chat") -> dict:
+    if not when:
+        return {}
+    if not temporal.parse_when(when):
+        raise HTTPException(422, "as_of must be a date (2026-03-01) or an ISO time")
+    if mode == "agent":
+        raise HTTPException(422, "Questions about an earlier date work in chat and research mode: the agent's table tools hold current data only")
+    return {"as_of": when}
 
 
 def _readable_ids(db, ctx, ws, doc_ids):
@@ -626,7 +638,7 @@ def ask(body: AskIn, ctx: Ctx = Depends(require("query")), db: Session = Depends
     check_query_quota(db, db.get(Org, ctx.user.org_id))
     if body.mode not in ("chat", "research", "agent"):
         raise HTTPException(422, "mode must be chat, research or agent")
-    return ndjson(agent.answer_stream(ctx, ws.id, body.query.strip(), body.session_id, body.mode, _overrides(ctx, ws, body.config), _readable_ids(db, ctx, ws, body.doc_ids)), ctx)
+    return ndjson(agent.answer_stream(ctx, ws.id, body.query.strip(), body.session_id, body.mode, {**_overrides(ctx, ws, body.config), **_as_of(body.as_of, body.mode)}, _readable_ids(db, ctx, ws, body.doc_ids)), ctx)
 
 
 @r.get("/chat/sessions")
@@ -705,13 +717,14 @@ class ExploreIn(BaseModel):
     workspace_id: int | None = None
     doc_ids: list[int] | None = None
     config: dict | None = None
+    as_of: str | None = None
 
 
 @r.post("/search/explore")
 def explore(body: ExploreIn, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
     ws, tr = get_ws(db, ctx, body.workspace_id), rag.Tracer()
     check_query_quota(db, db.get(Org, ctx.user.org_id))
-    cfg = rag.ws_config(ws, _overrides(ctx, ws, body.config))
+    cfg = rag.ws_config(ws, {**_overrides(ctx, ws, body.config), **_as_of(body.as_of)})
     release = org_place(ctx)
     try:
         out = rag.retrieve(db, ctx, ws, body.query, cfg, tr, _readable_ids(db, ctx, ws, body.doc_ids), explore=True)

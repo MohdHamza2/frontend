@@ -59,7 +59,7 @@ def _client() -> QdrantClient:
 
 def _index(c: QdrantClient, name: str):
     for field, schema in [("org_id", qm.KeywordIndexParams(type="keyword", is_tenant=True)), ("workspace_id", "integer"),
-                          ("doc_id", "integer"), ("acl", "keyword"), ("kind", "keyword"), ("suspicious", "bool")]:
+                          ("doc_id", "integer"), ("acl", "keyword"), ("kind", "keyword"), ("suspicious", "bool"), ("superseded", "bool")]:
         try:  # payload indexes are a no-op in embedded mode
             c.create_payload_index(name, field, field_schema=schema)
         except Exception:
@@ -124,6 +124,13 @@ def set_acl(doc_id: int, acl: list[str]):
             client().set_payload(name, payload={"acl": acl}, points=qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=doc_id))]))
 
 
+def retire(doc_id: int, acl: list[str]):
+    """A version that was replaced stays in the index for "as of" questions, marked so that ordinary searches skip it."""
+    for name in _collections():
+        with _lock:
+            client().set_payload(name, payload={"superseded": True, "acl": acl}, points=qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchValue(value=doc_id))]))
+
+
 def delete_doc(doc_id: int):
     for name in _collections():
         with _lock:
@@ -139,7 +146,8 @@ def count(org_id: int, doc_id: int | None = None) -> int:
 
 
 def build_filter(org_id: int, workspace_id: int, principals: list[str] | None, doc_ids: list[int] | None = None,
-                 kinds: list[str] | None = None, exclude_suspicious: bool = True) -> qm.Filter:
+                 kinds: list[str] | None = None, exclude_suspicious: bool = True, history: bool = False) -> qm.Filter:
+    """`history` lets replaced versions through; the caller then names the documents (the versions that stood at a date)."""
     must = [qm.FieldCondition(key="org_id", match=qm.MatchValue(value=str(org_id))),
             qm.FieldCondition(key="workspace_id", match=qm.MatchValue(value=workspace_id))]
     if principals is not None:
@@ -148,8 +156,10 @@ def build_filter(org_id: int, workspace_id: int, principals: list[str] | None, d
         must.append(qm.FieldCondition(key="doc_id", match=qm.MatchAny(any=doc_ids)))
     if kinds:
         must.append(qm.FieldCondition(key="kind", match=qm.MatchAny(any=kinds)))
-    must_not = [qm.FieldCondition(key="suspicious", match=qm.MatchValue(value=True))] if exclude_suspicious else None
-    return qm.Filter(must=must, must_not=must_not)
+    must_not = [qm.FieldCondition(key="suspicious", match=qm.MatchValue(value=True))] if exclude_suspicious else []
+    if not history:
+        must_not.append(qm.FieldCondition(key="superseded", match=qm.MatchValue(value=True)))
+    return qm.Filter(must=must, must_not=must_not or None)
 
 
 def search(mode: str, dense: list[float], sparse: tuple[list[int], list[float]], flt: qm.Filter, limit: int) -> list[dict]:

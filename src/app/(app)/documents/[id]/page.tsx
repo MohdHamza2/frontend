@@ -18,6 +18,7 @@ function Inspector() {
   const visual = !!d && (d.ext === "pdf" || ["png", "jpg", "jpeg", "webp"].includes(d.ext));
   const chunks = useLoad<J>(d?.status === "ready" ? `/documents/${id}/chunks?${paged ? `page=${page}` : `offset=${offset}&limit=20`}` : null);
   const [re, setRe] = useState<J | null>(null);
+  const [diff, setDiff] = useState<J | null>(null);  // what this version says differently from the one before
   const [acl, setAcl] = useState({ visibility: "org", department: user.department });
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
@@ -91,6 +92,16 @@ function Inspector() {
         <Card title="Versions">
           <Table head={["Version", "Status", "Size", "Uploaded"]} rows={d.versions.map((v: J) => [v.id === d.id ? `v${v.version} (this)` : <Link key="v" className="text-indigo-300 hover:underline" href={`/documents/${v.id}`}>v{v.version}</Link>,
             <Badge key="s" tone={statusTone(v.status)}>{v.status}</Badge>, fmtBytes(v.size), fmtDate(v.created)])} />
+          {d.version > 1 && d.status !== "failed" && !diff && <div className="mt-3"><Button small variant="ghost" onClick={() => api<J>(`/documents/${id}/changes`).then(setDiff).catch((e) => setErr(e.message))}>What changed since v{d.version - 1}</Button></div>}
+          {diff && (
+            <div className="mt-3 text-xs space-y-2" role="status">
+              <p className="text-neutral-400">v{diff.from.version} to v{diff.to.version}: {diff.counts.changed} sentences changed, {diff.counts.added} added, {diff.counts.removed} removed, {diff.unchanged} unchanged.</p>
+              {diff.changed.slice(0, 40).map((c: J, i: number) => <div key={`c${i}`} className="border-l-2 border-amber-500/60 pl-2"><div className="text-neutral-500 line-through">{c.before}</div><div className="text-neutral-200">{c.after}</div>
+                {c.values_after.length > 0 && <div className="text-amber-300">{c.values_before.join(", ") || "(none)"} became {c.values_after.join(", ")}</div>}</div>)}
+              {diff.added.slice(0, 40).map((s: string, i: number) => <div key={`a${i}`} className="border-l-2 border-emerald-500/60 pl-2 text-neutral-200">Added: {s}</div>)}
+              {diff.removed.slice(0, 40).map((s: string, i: number) => <div key={`r${i}`} className="border-l-2 border-red-500/60 pl-2 text-neutral-500">Removed: {s}</div>)}
+            </div>
+          )}
         </Card>
         {can("write") && d.status !== "superseded" && (
           <Card title="Re-index and permissions">
