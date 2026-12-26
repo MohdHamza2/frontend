@@ -35,6 +35,17 @@ def test_cookie_session(client, admin):
     client.cookies.clear()
 
 
+def test_account_list_is_filtered_and_paged(people, admin):
+    every = admin.get("/admin/users").json()  # no limit: everything, as before
+    ids = [u["id"] for u in every]
+    assert len(ids) == 3 and ids == sorted(ids)
+    assert [u["id"] for u in admin.get("/admin/users?limit=2").json()] == ids[:2]
+    assert [u["id"] for u in admin.get("/admin/users?limit=2&offset=2").json()] == ids[2:]
+    assert [u["email"] for u in admin.get("/admin/users?q=VIEWER@").json()] == ["viewer@aldermoor.example"]
+    assert admin.get("/admin/users?q=%25").json() == [] and admin.get("/admin/users?q=_").json() == []  # typed characters are matched literally
+    assert people[1].get("/admin/users?limit=2").status_code == 403
+
+
 def test_roles(people, admin):
     hr, viewer = people
     assert viewer.upload("release_notes_helix.md").status_code == 403  # viewers cannot write

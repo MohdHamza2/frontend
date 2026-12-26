@@ -163,6 +163,8 @@ test("admin cleans up: documents deleted, viewer deactivated", async ({ page }) 
     await expect(page.getByRole("row").filter({ hasText: name })).toHaveCount(0);
   }
   await page.goto("/admin");
+  await page.getByLabel("Find a user by name or email").fill(VIEWER.email);  // the list is paged: an account past the first page is found by name
+  await expect(page.getByRole("row").filter({ hasText: "(you)" })).toHaveCount(0);  // the admin's own row is filtered out
   await page.getByRole("row").filter({ hasText: VIEWER.email }).getByTitle("Deactivate").click();
   await expect(page.getByRole("row").filter({ hasText: VIEWER.email }).getByTitle("Reactivate")).toContainText("disabled");
   const res = await page.request.post("/api/v1/auth/login", { form: { username: VIEWER.email, password: VIEWER.password } });
