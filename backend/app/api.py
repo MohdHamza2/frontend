@@ -882,12 +882,13 @@ def start_run(body: RunIn, ctx: Ctx = Depends(require("write")), db: Session = D
 
 
 @r.get("/evals/runs")
-def runs(dataset_id: int | None = None, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+def runs(dataset_id: int | None = None, tune: bool = False, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
     mine = db.query(EvalDataset.id).filter(EvalDataset.org_id == ctx.user.org_id, EvalDataset.workspace_id.in_(open_ws_ids(db, ctx)))
     q = db.query(EvalRun).filter(EvalRun.org_id == ctx.user.org_id, EvalRun.dataset_id.in_(mine))
     if dataset_id:
         q = q.filter_by(dataset_id=dataset_id)
-    return [x.dict("results") for x in q.order_by(EvalRun.id.desc()).limit(100)]
+    # a tuning run (app/tuning.py) is an evaluation run with other contents: listed apart, with its table of configurations
+    return [x.dict() if tune else x.dict("results") for x in q.order_by(EvalRun.id.desc()).limit(200) if bool(x.config.get("tune")) == tune][:100]
 
 
 @r.get("/evals/runs/{rid}")
