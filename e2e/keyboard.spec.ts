@@ -5,7 +5,7 @@ import { signIn } from "./session";
 // and showing where focus is, a title per page, and an announcement when an answer arrives. Driven by a script, so it
 // holds the mechanics; whether the order and the wording make sense still needs a person with a screen reader.
 const ADMIN = { email: process.env.E2E_EMAIL || "", password: process.env.E2E_PASSWORD || "" };
-const PAGES = ["/", "/knowledge", "/chat", "/research", "/compare", "/search", "/evals", "/analytics", "/traces", "/settings", "/connectors", "/integrations", "/identity", "/governance", "/admin"];
+const PAGES = ["/", "/knowledge", "/chat", "/research", "/compare", "/search", "/evals", "/analytics", "/traces", "/health", "/settings", "/connectors", "/integrations", "/identity", "/governance", "/admin"];
 
 test.skip(!ADMIN.email || !ADMIN.password, "set E2E_EMAIL and E2E_PASSWORD");
 

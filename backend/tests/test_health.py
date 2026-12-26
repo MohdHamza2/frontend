@@ -1,0 +1,78 @@
+"""Knowledge health: refused questions, documents that disagree, passed dates, answers whose source changed."""
+import time
+
+from app import health
+from app.db import SessionLocal, Webhook, WebhookDelivery
+
+GAP = ["Who won the regional chess olympiad of 1987?", "Which team won the 1987 regional chess olympiad?"]
+
+
+def _report(api, **params):
+    r = api.post("/knowledge/health", params=params)
+    assert r.status_code == 200, r.text
+    for _ in range(300):
+        got = api.get("/knowledge/health").json()
+        if got["latest"]["id"] == r.json()["id"] and got["latest"]["status"] != "running":
+            assert got["latest"]["status"] == "done", got["latest"]
+            return got["latest"]["data"]
+        time.sleep(0.2)
+    raise TimeoutError
+
+
+def test_sentence_test_and_dates():
+    one = health.disagreements("Our terms. Invoices are payable within 30 days of receipt.", "Invoices are payable within 45 days of receipt. Thank you.")
+    assert [(d["a_values"], d["b_values"]) for d in one] == [(["30"], ["45"])]
+    assert health.disagreements("Invoices are payable within 30 days of receipt.", "Invoices are payable within 30 days of receipt.") == []
+    assert health.disagreements("Page 3 of 10", "Page 4 of 10") == []  # a figure, but not a statement
+    assert health.disagreements("The meeting room on floor 3 seats 12 people.", "Backups of the main database are kept for 35 days.") == []
+    assert health._date("31 March 2024").date().isoformat() == "2024-03-31" and health._date("March 3rd, 2024").day == 3 and health._date("31 Smarch 2024") is None
+
+
+def test_report_finds_gaps_disagreements_passed_dates_and_outdated_answers(admin, people, outsider):
+    hr, viewer = people
+    up = lambda name, text: admin.upload(name, text.encode(), visibility="org").json()["document_id"]  # noqa: E731
+    a = up("supplier_terms_north.md", "Supplier terms, north region\n\nInvoices are payable within 30 days of receipt. Deliveries are made on weekdays.\n")
+    b = up("supplier_terms_south.md", "Supplier terms, south region\n\nInvoices are payable within 45 days of receipt. Deliveries are made on weekdays.\n")
+    c = up("fire_certificate.md", "Fire safety certificate\n\nThis certificate is valid until 31 March 2024. The inspector was satisfied.\n")
+    rota = up("shift_rota.md", "Shift rota\n\nThe night shift starts at 22:00 and ends at 06:00. Handover takes fifteen minutes.\n")
+    for q in GAP:
+        assert viewer.ask(q)["final"]["abstained"]
+    said = viewer.ask("When does the night shift start?")
+    assert rota in {s["doc_id"] for s in said["sources"]}
+    rota2 = up("shift_rota.md", "Shift rota\n\nThe night shift starts at 23:00 and ends at 07:00. Handover takes fifteen minutes.\n")
+
+    assert hr.post("/knowledge/health").status_code == 403 and viewer.get("/knowledge/health").status_code == 403
+    d = _report(admin)
+    gap = next(g for g in d["gaps"] if "chess olympiad" in g["question"])
+    assert gap["asked"] == 2 and gap["people"] == 1 and len(gap["also"]) == 1  # two wordings, one gap
+    con = next(x for x in d["conflicts"] if {x["a"]["doc_id"], x["b"]["doc_id"]} == {a, b})
+    assert {tuple(con["a_values"]), tuple(con["b_values"])} == {("30",), ("45",)} and "Deliveries" not in con["a_text"]
+    assert not any({x["a"]["doc_id"], x["b"]["doc_id"]} == {rota, rota2} for x in d["conflicts"])  # two versions of one file are history, not a disagreement
+    assert next(e for e in d["expired"] if e["doc_id"] == c)["date"] == "2024-03-31"
+    old = next(o for o in d["outdated_answers"] if o["question"] == "When does the night shift start?")
+    assert old["asked_by"] == "viewer@aldermoor.example" and old["changed"][0]["filename"] == "shift_rota.md" and "22:00" in " ".join(old["changed"][0]["no_longer_says"])
+    assert d["summary"]["conflicts"] == len(d["conflicts"]) and d["scanned"]["documents"] >= 5
+
+    theirs = _report(outsider)  # another organization sees nothing of this one
+    assert theirs["summary"] == {"gaps": 0, "conflicts": 0, "expired": 0, "outdated_answers": 0, "duplicates": 0}
+
+    # an organization that listens for the event gets a scheduled report once per period
+    with SessionLocal() as db:
+        hook = Webhook(org_id=1, url="https://hooks.example.org/x", events=[health.EVENT], secret="x", enabled=True)
+        db.add(hook)
+        db.query(health.HealthReport).delete()
+        db.commit()
+        hid = hook.id
+    try:
+        health.scheduled()
+        health.scheduled()
+        with SessionLocal() as db:
+            sent = db.query(WebhookDelivery).filter_by(webhook_id=hid).all()
+            assert len(sent) == 1 and sent[0].event == "knowledge.report" and sent[0].payload["summary"]["conflicts"] >= 1 and "question" not in str(sent[0].payload)
+    finally:
+        with SessionLocal() as db:
+            db.query(WebhookDelivery).filter_by(webhook_id=hid).delete()
+            db.query(Webhook).filter_by(id=hid).delete()
+            db.commit()
+    for i in (a, b, c, rota2):
+        assert admin.delete(f"/documents/{i}").status_code == 200

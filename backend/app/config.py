@@ -58,6 +58,13 @@ class Settings(BaseSettings):
     # Older versions of a document that stay searchable for "as of" questions (app/temporal.py). Each kept version costs its
     # share of the index; 0 drops a version's index the moment a newer one replaces it, as before.
     history_versions: int = 3
+    # Knowledge health reports (app/health.py)
+    health_report_hours: int = 168  # how often a workspace gets a scheduled report, for organizations with a webhook on knowledge.report
+    health_max_documents: int = 2000  # newest documents compared for disagreements in one report
+    health_max_passages: int = 5000  # passages with figures whose neighbours are looked up
+    health_same_topic: float = 0.6  # similarity above which two passages are compared sentence by sentence
+    health_same_question: float = 0.82  # similarity above which two refused questions count as the same question
+    health_deep_pairs: int = 20  # passage pairs put to the language model in a deep report
     clip_text_model: str = "Qdrant/clip-ViT-B-32-text"
     clip_vision_model: str = "Qdrant/clip-ViT-B-32-vision"
     visual_min_score: float = 0.28  # question-to-picture similarity below which a picture is not shown: keeps 82% of true matches, shows a picture for 6% of unrelated questions (benchmarks/RESULTS_VISUAL.md)

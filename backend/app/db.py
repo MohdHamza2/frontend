@@ -301,6 +301,18 @@ class Feedback(Base):
     created: Mapped[datetime] = ts()
 
 
+class HealthReport(Base):
+    """A knowledge health report of one workspace (app/health.py). The last 20 per workspace are kept."""
+    __tablename__ = "health_reports"
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(12), default="running")  # running|done|failed
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created: Mapped[datetime] = ts()
+
+
 class EvalDataset(Base):
     __tablename__ = "eval_datasets"
     id: Mapped[int] = pk()

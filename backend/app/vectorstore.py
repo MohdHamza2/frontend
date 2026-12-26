@@ -162,6 +162,13 @@ def build_filter(org_id: int, workspace_id: int, principals: list[str] | None, d
     return qm.Filter(must=must, must_not=must_not or None)
 
 
+def neighbours(chunk_id: str, flt: qm.Filter, limit: int) -> list[dict]:
+    """The passages most like a stored one, by its own vector (nothing is embedded again)."""
+    with _lock:
+        res = client().query_points(COLLECTION, query=chunk_id, using="dense", query_filter=flt, limit=limit, with_payload=True)
+    return [{"chunk_id": p.payload["chunk_id"], "score": float(p.score), **p.payload} for p in res.points]
+
+
 def search(mode: str, dense: list[float], sparse: tuple[list[int], list[float]], flt: qm.Filter, limit: int) -> list[dict]:
     """mode: dense | sparse | hybrid (reciprocal rank fusion of both). Returns [{chunk_id, score, **payload}]."""
     sv = qm.SparseVector(indices=sparse[0], values=sparse[1])

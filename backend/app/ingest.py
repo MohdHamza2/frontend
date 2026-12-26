@@ -452,6 +452,8 @@ def start_housekeeping():
                     with only_one(741101) as mine:
                         if mine:
                             purge_expired()
+                    from . import health  # health imports the API helpers, which import this module
+                    health.scheduled()
             except Exception:
                 log.exception("housekeeping failed")
             n += 1
