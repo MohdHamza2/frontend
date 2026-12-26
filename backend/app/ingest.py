@@ -21,7 +21,7 @@ from pathlib import Path
 from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.orm import Session, aliased
 
-from . import providers, telemetry, vectorstore
+from . import providers, telemetry, vectorstore, sensitive
 from .chunking import chunk
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ChatSession, Chunk, Connector, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, SessionLocal, Trace, Triple, Workspace,
@@ -236,6 +236,7 @@ def _ingest(db: Session, job: Job, doc: Document):
     for k in kids:
         kinds[k.kind] = kinds.get(k.kind, 0) + 1
     doc.meta = {**doc.meta, "parser": parsed.parser, "warnings": parsed.warnings, "kinds": kinds, "suspicious_chunks": flagged, "pictures": len(pics),
+                **sensitive.scan_chunks(kids),  # counts and pages only, never the values
                 "tables": _store_tables(doc, parsed.elements),
                 "chunking": {"chunk_strategy": cfg["chunk_strategy"], "chunk_size": cfg["chunk_size"], "chunk_overlap": cfg["chunk_overlap"], "parent_child": cfg["parent_child"]}}
     db.refresh(doc, ["acl"])
