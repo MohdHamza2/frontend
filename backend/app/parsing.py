@@ -3,8 +3,10 @@
 PDF (text layer, OCR fallback for scanned pages), DOCX, PPTX, XLSX, CSV, HTML, Markdown/TXT, source code, images.
 """
 import csv
+import importlib.util
 import io
 import re
+import threading
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -47,7 +49,16 @@ def _render(page, scale: float):
 CODE_EXT = {"py", "js", "ts", "tsx", "jsx", "java", "go", "rs", "c", "cpp", "h", "cs", "rb", "php", "sql", "sh", "yaml", "yml", "json"}
 IMAGE_EXT = {"png", "jpg", "jpeg", "webp", "bmp", "tiff"}
 IMAGE_FORMATS = ["PNG", "JPEG", "WEBP", "BMP", "TIFF", "GIF", "MPO"]  # the above plus what office files embed
-SUPPORTED = {"pdf", "docx", "pptx", "xlsx", "csv", "html", "htm", "txt", "md"} | CODE_EXT | IMAGE_EXT
+MEDIA_TYPES = {"mp3": "audio/mpeg", "wav": "audio/wav", "m4a": "audio/mp4", "ogg": "audio/ogg", "flac": "audio/flac",
+               "mp4": "video/mp4", "webm": "video/webm", "mov": "video/quicktime", "mkv": "video/x-matroska"}
+
+
+def can_transcribe() -> bool:
+    return bool(settings.transcribe_model) and importlib.util.find_spec("faster_whisper") is not None
+
+
+MEDIA_EXT = set(MEDIA_TYPES) if can_transcribe() else set()  # offered only where the transcription package is installed
+SUPPORTED = {"pdf", "docx", "pptx", "xlsx", "csv", "html", "htm", "txt", "md"} | CODE_EXT | IMAGE_EXT | MEDIA_EXT
 # magic bytes for the binary formats; a renamed .exe must not pass as a .pdf
 MAGIC = {"pdf": b"%PDF", "docx": b"PK", "pptx": b"PK", "xlsx": b"PK", "png": b"\x89PNG", "jpg": b"\xff\xd8", "jpeg": b"\xff\xd8"}
 
@@ -66,6 +77,7 @@ class Element:
 @dataclass
 class Parsed:
     elements: list[Element] = field(default_factory=list)
+    media: dict = field(default_factory=dict)  # a recording's length and language
     pages: int = 0
     warnings: list[str] = field(default_factory=list)
     parser: str = ""
@@ -511,6 +523,86 @@ def _image(data: bytes, out: Parsed, page: int = 1, section: str = ""):
         out.warnings.append("image produced no text (no OCR text, no VISION_MODEL and VISUAL_SEARCH is off)")
 
 
+# ------------------------------------------------------------------ audio and video
+WINDOW_S = 45  # a passage of the transcript, and how exact a citation's time is
+_whisper_lock = threading.Lock()  # one recording at a time: transcription already uses every core it is given
+
+
+@lru_cache
+def _whisper():
+    from faster_whisper import WhisperModel
+    return WhisperModel(settings.transcribe_model, device="cpu", compute_type="int8", cpu_threads=settings.model_threads or 4, download_root=str(settings.data / "models" / "whisper"))
+
+
+# Containers that hold their own sound. A playlist format (concat, HLS, DASH) only names other files and addresses, and the
+# decoder would open them: an upload could then be transcribed from another tenant's recording on this disk.
+_CONTAINERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,ogg,flac"
+
+
+def decode_audio(data: bytes, max_s: int):
+    """The sound track as 16 kHz mono samples. Stops as soon as the recording runs past max_s, so a small file that
+    unpacks to days of silence costs a bounded amount of memory. A header's stated length is not trusted."""
+    import av
+    import numpy as np
+    parts, n, cap = [], 0, max_s * 16000
+    too_long = ValueError(f"Recordings longer than {max_s // 60} minutes are not transcribed (TRANSCRIBE_MAX_MINUTES)")
+    try:
+        with av.open(io.BytesIO(data), metadata_errors="ignore", options={"format_whitelist": _CONTAINERS}) as c:
+            stream = next((s for s in c.streams if s.type == "audio"), None)
+            if stream is None:
+                raise ValueError("This file has no sound track to transcribe")
+            rs = av.AudioResampler(format="s16", layout="mono", rate=16000)
+            for frame in c.decode(stream):
+                if n + frame.samples * 16000 / max(frame.sample_rate, 1) > cap:  # before resampling: one frame at a claimed 1 Hz would unpack to gigabytes
+                    raise too_long
+                for f in rs.resample(frame):
+                    a = f.to_ndarray().reshape(-1)
+                    parts.append(a)
+                    n += a.size
+    except av.error.FFmpegError as e:
+        raise ValueError(f"This recording could not be read: {type(e).__name__}") from e
+    if not n:
+        raise ValueError("This recording has no sound in it")
+    pcm = np.concatenate(parts)
+    parts.clear()  # one copy at a time: an hour is 115 MB as 16-bit samples and 230 MB as the floats the model takes
+    audio = pcm.astype(np.float32)
+    audio /= 32768
+    return audio
+
+
+def transcribe(data: bytes) -> tuple[list[tuple[float, float, str]], dict]:
+    """[(start seconds, end seconds, text)] and {duration_s, language}."""
+    with _whisper_lock:  # decoding too, so a process holds one decoded recording at a time
+        audio = decode_audio(data, settings.transcribe_max_minutes * 60)
+        segs, info = _whisper().transcribe(audio, vad_filter=True, condition_on_previous_text=False)  # no carry-over: a misheard passage cannot repeat itself down the recording
+        out = [(s.start, s.end, s.text.strip()) for s in segs if s.text.strip()]
+    return out, {"duration_s": round(len(audio) / 16000), "language": info.language}
+
+
+def stamp(seconds: float) -> str:
+    s = int(seconds)
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def _media(data: bytes, out: Parsed):
+    """One passage per WINDOW_S of speech. Its section is the time it starts at ("at 0:12:30"): that is what an answer
+    cites, and what the player seeks to."""
+    segs, out.media = transcribe(data)
+    out.parser = f"whisper-{settings.transcribe_model}"
+    start, buf = 0.0, []
+    for s0, _, text in segs:
+        if buf and s0 - start >= WINDOW_S:
+            out.elements.append(Element(" ".join(buf), 0, f"at {stamp(start)}"))
+            buf = []
+        if not buf:
+            start = s0
+        buf.append(text)
+    if buf:
+        out.elements.append(Element(" ".join(buf), 0, f"at {stamp(start)}"))
+    if not out.elements:
+        out.warnings.append("No speech was found in this recording")
+
+
 def parse(data: bytes, ext: str) -> Parsed:
     out = Parsed()
     if ext in ("docx", "pptx", "xlsx"):
@@ -532,6 +624,8 @@ def parse(data: bytes, ext: str) -> Parsed:
     elif ext in IMAGE_EXT:
         out.parser, out.pages = "ocr" + ("+vlm" if providers.settings.vision_model else ""), 1
         _image(data, out)
+    elif ext in MEDIA_TYPES:
+        _media(data, out)
     elif ext in CODE_EXT:
         out.parser = "code"
         out.elements.append(Element(data.decode("utf-8", errors="replace"), 0, "", "code"))

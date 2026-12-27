@@ -55,6 +55,21 @@ class Settings(BaseSettings):
     # Image search (app/providers.py embed_images): pictures get a CLIP vector of their own, so a question can find a photo,
     # chart or diagram that has no readable text. Off by default: two more models (about 600 MB) and about 0.1 s a picture.
     visual_search: bool = False
+    # Older versions of a document that stay searchable for "as of" questions (app/temporal.py). Each kept version costs its
+    # share of the index; 0 drops a version's index the moment a newer one replaces it, as before.
+    history_versions: int = 3
+    # Audio and video (app/parsing.py): a Whisper model size for faster-whisper (tiny, base, small, medium), or empty to refuse these files.
+    # Needs requirements-audio.txt; without the package the file types are not offered.
+    transcribe_model: str = "small"
+    transcribe_max_minutes: int = 60  # longer recordings are refused: decoded audio is held in memory (about 6 MB a minute at its peak)
+    # Knowledge health reports (app/health.py)
+    health_report_hours: int = 168  # how often a workspace gets a scheduled report, for organizations with a webhook on knowledge.report
+    health_max_documents: int = 2000  # newest documents compared for disagreements in one report
+    health_max_passages: int = 5000  # passages with figures whose neighbours are looked up
+    health_same_topic: float = 0.6  # similarity above which two passages are compared sentence by sentence
+    health_same_question: float = 0.82  # similarity above which two refused questions count as the same question
+    health_deep_pairs: int = 20  # passage pairs put to the language model in a deep report
+    health_budget_s: int = 300  # seconds a report may spend comparing passages; it then reports how far it got
     clip_text_model: str = "Qdrant/clip-ViT-B-32-text"
     clip_vision_model: str = "Qdrant/clip-ViT-B-32-vision"
     visual_min_score: float = 0.28  # question-to-picture similarity below which a picture is not shown: keeps 82% of true matches, shows a picture for 6% of unrelated questions (benchmarks/RESULTS_VISUAL.md)

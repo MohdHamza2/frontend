@@ -155,6 +155,29 @@ Measured with an open-loop load test before any of this existed: above capacity,
 | `app/(app)/*` | Dashboard, knowledge, documents/[id], chat, research, compare, search, evals, analytics, traces, settings, integrations, admin |
 | `app/login` | Sign in / create organization |
 
+## What the platform knows about itself
+
+Five modules report on the knowledge base instead of answering from it. Each reuses what was already stored.
+
+| Module | Reads | Produces |
+|---|---|---|
+| `sensitive.py`, `governance.py` | chunk text at indexing; document ACLs; workspace member lists | counts of findings per document (never values), exposure ranked by audience, a person's reach, a preview of a permission change |
+| `temporal.py` | every version of a file | answers as of a date (a `superseded` flag on index points and a document-id filter), sentence-level differences between versions |
+| `health.py` | refused questions in traces, chunk vectors, chat messages and their sources | a kept report per workspace: gaps, disagreements, passed dates, answers whose source changed |
+| `tuning.py` | an evaluation set, thumbs-up feedback | a recommendation of retrieval settings checked on held-out questions; an evaluation set made from liked answers |
+| `parsing.py` (recordings) | audio and video files | transcript passages whose section is their start time |
+
+Rules these follow:
+
+- **Old versions only lose readers.** `temporal.narrow` is applied when a version is replaced, when the current version's
+  permissions change, and when a connector syncs sharing from the source. Permissions cannot be set on a replaced version.
+- **Cross-workspace reports need a signed-in admin** (`security.signed_in_admin`): an admin API key is limited by its owner's
+  permissions everywhere else, and would see past them here.
+- **Bounded work on hostile input.** Every repeat in the sensitive-data patterns is bounded and a document's scan has a time
+  budget; version comparison pairs sentences only inside small rewritten stretches; the health comparison has a time budget and
+  runs off the housekeeping thread; audio decoding stops at a length cap; no chunk is unbounded.
+- **Nothing is applied automatically.** Tuning recommends, health reports list, governance previews.
+
 ## Decisions and their limits
 
 | Decision | Why | Limit / when to change |

@@ -15,6 +15,11 @@ from .parsing import VISUAL_ONLY
 from .db import Chunk, Document, Trace, Workspace
 from .security import Ctx, looks_like_injection
 
+
+def parse_when(s):
+    from .temporal import parse_when as f  # temporal imports this module
+    return f(s)
+
 ABSTAIN = "I don't have enough evidence in the knowledge base to answer that."
 
 
@@ -56,6 +61,9 @@ def ws_config(ws: Workspace, overrides: dict | None = None) -> dict:
         if k in DEFAULT_RETRIEVAL and v is not None and type(v) in (type(DEFAULT_RETRIEVAL[k]), int, float, bool):
             cfg[k] = v
     cfg["top_k"], cfg["candidate_k"] = max(1, min(int(cfg["top_k"]), 20)), max(5, min(int(cfg["candidate_k"]), 100))
+    when = parse_when((overrides or {}).get("as_of"))
+    if when:
+        cfg["as_of"] = when.isoformat()
     return cfg
 
 
@@ -67,6 +75,20 @@ def ws_open(ctx: Ctx, ws) -> bool:
     """May this caller open the workspace at all. A workspace without a member list is open to its organization; one with
     a list is open to the people, departments and groups on it, and to admins. Checked before any document permission."""
     return bool(ws) and ws.org_id == ctx.user.org_id and (ctx.principals is None or not ws.members or bool(set(ws.members) & set(ctx.principals)))
+
+
+def ids_as_of(db: Session, ctx: Ctx, ws_id: int, when, only: list[int] | None = None) -> list[int]:
+    """The readable document versions that stood at `when`: created by then and not yet replaced. `only` (current document
+    ids) narrows by file, so naming today's handbook asks about the handbook as it was. Never empty: [-1] matches nothing."""
+    names = {d.filename for d in db.query(Document).filter(Document.id.in_(only))} if only else None
+    ids = []
+    for d in db.query(Document).filter(Document.org_id == ctx.user.org_id, Document.workspace_id == ws_id, Document.created <= when,
+                                       Document.status.in_(("ready", "superseded"))):
+        if d.status == "superseded" and not (d.meta.get("history") and (parse_when(d.meta.get("superseded_at")) or when) > when):
+            continue
+        if (names is None or d.filename in names) and can_read(ctx, d):
+            ids.append(d.id)
+    return ids or [-1]
 
 
 def readable_docs(db: Session, ctx: Ctx, ws_id: int) -> list[Document]:
@@ -151,7 +173,10 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
         with tr.span("hyde"):
             hyde_text = hyde(q, model, tr.usage)
 
-    flt = vectorstore.build_filter(ctx.user.org_id, ws.id, ctx.principals, doc_ids, exclude_suspicious=cfg["exclude_suspicious"])
+    as_of = parse_when(cfg.get("as_of"))
+    if as_of:  # the versions that stood then, instead of the current ones
+        doc_ids, out["as_of"] = ids_as_of(db, ctx, ws.id, as_of, doc_ids), as_of.isoformat()
+    flt = vectorstore.build_filter(ctx.user.org_id, ws.id, ctx.principals, doc_ids, exclude_suspicious=cfg["exclude_suspicious"], history=bool(as_of))
     with tr.span("embed_query", n=len(queries)):
         dense = providers.embed_dense(queries, query=True)
         if hyde_text:
@@ -176,7 +201,7 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
             s["hits"] = len(visual)
 
     linked_ids: set[str] = set()  # chunks the knowledge graph points to, whether or not the search also found them
-    if cfg["graph"]:
+    if cfg["graph"] and not as_of:  # the graph is built from current versions only
         from .graph import graph_search
         with tr.span("graph") as s:
             readable = {d.id for d in readable_docs(db, ctx, ws.id)}  # also when the caller names documents: the list is a narrowing, never a grant
@@ -204,7 +229,7 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
         if key in seen:
             continue
         seen.add(key)
-        cands.append({"chunk_id": c.id, "doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "page": c.page, "section": c.section,
+        cands.append({"chunk_id": c.id, "doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "version": docs[c.doc_id].version, "page": c.page, "section": c.section,
                       "kind": c.kind, "text": c.text, "parent_id": c.parent_id, "score": round(h["score"], 4), "via": h.get("via", cfg["mode"])})
     out["images"].sort(key=lambda x: -x["score"])
     if explore:
@@ -361,5 +386,5 @@ def similar_images(db: Session, ctx: Ctx, ws: Workspace, image: bytes, limit: in
 
 
 def public_sources(results: list[dict]) -> list[dict]:
-    return [{"n": i, "chunk_id": r["chunk_id"], "doc_id": r["doc_id"], "filename": r["filename"], "page": r["page"], "section": r["section"],
+    return [{"n": i, "chunk_id": r["chunk_id"], "doc_id": r["doc_id"], "filename": r["filename"], "version": r.get("version"), "page": r["page"], "section": r["section"],
              "kind": r["kind"], "text": r["text"], "score": r.get("rerank", r.get("score"))} for i, r in enumerate(results, 1)]

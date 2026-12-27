@@ -21,11 +21,11 @@ from pathlib import Path
 from sqlalchemy import and_, exists, or_, select, update
 from sqlalchemy.orm import Session, aliased
 
-from . import providers, telemetry, vectorstore
+from . import providers, telemetry, temporal, vectorstore, sensitive
 from .chunking import chunk
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ChatSession, Chunk, Connector, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, SessionLocal, Trace, Triple, Workspace,
-                 now, only_one)
+                 HealthReport, now, only_one)
 from .parsing import VISUAL_ONLY, parse
 from .security import looks_like_injection
 
@@ -155,6 +155,7 @@ def purge_document(db: Session, doc: Document):
     """Complete deletion: vectors, chunks, graph triples, structured tables, jobs, quoted passages in chat history, stored original, row."""
     drop_index(db, doc.id)
     _redact_quotes(db, doc)
+    db.query(HealthReport).filter_by(workspace_id=doc.workspace_id).delete()  # its reports quote sentences of its documents; the next one is made without this one
     _tell(db, doc, "document.deleted")
     db.query(Job).filter_by(doc_id=doc.id).delete()
     if doc.path:
@@ -235,7 +236,8 @@ def _ingest(db: Session, job: Job, doc: Document):
     kinds: dict[str, int] = {}
     for k in kids:
         kinds[k.kind] = kinds.get(k.kind, 0) + 1
-    doc.meta = {**doc.meta, "parser": parsed.parser, "warnings": parsed.warnings, "kinds": kinds, "suspicious_chunks": flagged, "pictures": len(pics),
+    doc.meta = {**doc.meta, **parsed.media, "parser": parsed.parser, "warnings": parsed.warnings, "kinds": kinds, "suspicious_chunks": flagged, "pictures": len(pics),
+                **sensitive.scan_chunks(kids),  # counts and pages only, never the values
                 "tables": _store_tables(doc, parsed.elements),
                 "chunking": {"chunk_strategy": cfg["chunk_strategy"], "chunk_size": cfg["chunk_size"], "chunk_overlap": cfg["chunk_overlap"], "parent_child": cfg["parent_child"]}}
     db.refresh(doc, ["acl"])
@@ -246,8 +248,20 @@ def _ingest(db: Session, job: Job, doc: Document):
     # a new version replaces older ones only after it indexed successfully
     for old in db.query(Document).filter(Document.workspace_id == doc.workspace_id, Document.filename == doc.filename,
                                          Document.id != doc.id, Document.status == "ready"):
-        drop_index(db, old.id)
+        doc.meta = {**doc.meta, "changes": temporal.summary(db, old, doc)}
+        if settings.history_versions > 0:  # the old version stays answerable "as of" a date; the graph and the SQL tables describe the current one
+            db.query(Triple).filter_by(doc_id=old.id).delete()
+            tables_path(old.id).unlink(missing_ok=True)
+            old.acl = temporal.narrow(old.acl, doc.acl)
+            vectorstore.retire(old.id, old.acl)
+            old.meta = {**old.meta, "superseded_at": temporal.utc(doc.created).isoformat(), "history": True}  # from the moment the newer one arrived
+        else:
+            drop_index(db, old.id)
         old.status = "superseded"
+    kept = db.query(Document).filter(Document.workspace_id == doc.workspace_id, Document.filename == doc.filename, Document.status == "superseded").order_by(Document.version.desc(), Document.id.desc()).all()
+    for old in [d for d in kept if d.meta.get("history")][max(settings.history_versions, 0):]:
+        drop_index(db, old.id)
+        old.meta = {**old.meta, "history": False}
     db.commit()
 
 
@@ -439,6 +453,8 @@ def start_housekeeping():
                     with only_one(741101) as mine:
                         if mine:
                             purge_expired()
+                    from . import health  # health imports the API helpers, which import this module
+                    threading.Thread(target=health.scheduled, daemon=True, name="health-schedule").start()  # returns at once if the last one is still going
             except Exception:
                 log.exception("housekeeping failed")
             n += 1

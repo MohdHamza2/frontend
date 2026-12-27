@@ -2,7 +2,7 @@
 import { AlertTriangle, CheckCircle2, ExternalLink, FileText, ShieldQuestion, ThumbsDown, ThumbsUp, Wrench } from "lucide-react";
 import Link from "next/link";
 import React, { useCallback, useRef, useState } from "react";
-import { api, J, stream } from "@/lib/api";
+import { api, atSeconds, J, stream } from "@/lib/api";
 import { Badge, cx } from "./ui";
 
 export type Turn = { role: "user" | "assistant"; content: string; meta?: J; status?: string; plan?: string[]; conflicts?: J[]; tools?: J[]; error?: string };
@@ -75,13 +75,13 @@ function SourceCard({ s, open, onToggle }: { s: J; open: boolean; onToggle: () =
       </button>
       {open && (
         <div className="px-3 pb-3 space-y-2">
-          {s.section && <div className="text-neutral-500">Section: {s.section}</div>}
+          {s.section && <div className="text-neutral-500">{atSeconds(s.section) === null ? `Section: ${s.section}` : `Said ${s.section}`}</div>}
           <pre tabIndex={0} className="whitespace-pre-wrap font-sans text-neutral-300 bg-neutral-950 border border-neutral-800 rounded p-2 max-h-56 overflow-y-auto custom-scrollbar">{s.text}</pre>
           {hasImage && (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={`/api/v1/documents/${s.doc_id}/pages/${s.page}`} alt={`${s.filename} page ${s.page}`} loading="lazy" className="w-full rounded border border-neutral-800 bg-white" />
           )}
-          <Link href={`/documents/${s.doc_id}${s.page ? `?page=${s.page}` : ""}`} className="inline-flex items-center gap-1 text-indigo-400 hover:underline">
+          <Link href={`/documents/${s.doc_id}${s.page ? `?page=${s.page}` : atSeconds(s.section) !== null ? `?t=${atSeconds(s.section)}` : ""}`} className="inline-flex items-center gap-1 text-indigo-400 hover:underline">
             Open in document inspector <ExternalLink className="w-3 h-3" />
           </Link>
         </div>

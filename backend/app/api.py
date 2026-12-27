@@ -18,10 +18,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from . import agent, evals, graph, ingest, parsing, providers, rag, telemetry, vectorstore
+from . import agent, evals, graph, ingest, parsing, providers, rag, telemetry, temporal, vectorstore
 from .config import DEFAULT_RETRIEVAL, settings
 from .db import (ApiKey, AuditLog, ChatSession, Chunk, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, Trace, User, Workspace,
-                 SessionLocal, get_db, now)
+                 SessionLocal, get_db, now, serialized)
 from .security import (DUMMY_HASH, ROLE_SCOPES, Ctx, audit, check_query_quota, check_upload_quota, client_ip, current, hash_pw, hold, looks_like_injection, make_token, new_api_key,
                        rate_limit, require, revoke, session_claims, verify_pw)
 
@@ -438,6 +438,7 @@ def task_status(task_id: str, ctx: Ctx = Depends(require("read")), db: Session =
 
 def _doc_out(d: Document, job: Job | None = None) -> dict:
     out = d.dict("path", "sha256")
+    out["meta"] = {k: v for k, v in out["meta"].items() if not k.startswith("sensitive")}  # what was found in it is for the governance report, not for every reader
     if job:
         out["job"] = {"id": job.id, "kind": job.kind, "status": job.status, "stage": job.stage, "progress": round(job.progress, 3), "error": job.error, "attempts": job.attempts}
     return out
@@ -511,6 +512,33 @@ def download(doc_id: int, request: Request, ctx: Ctx = Depends(require("read")),
                     headers={"Content-Disposition": f'attachment; filename="{safe}"', "X-Content-Type-Options": "nosniff"})
 
 
+@r.get("/documents/{doc_id}/media")
+def media(doc_id: int, request: Request, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+    """A recording, for the player on its page. Answers byte ranges, which a browser needs to jump to the time a citation names."""
+    d = get_doc(db, ctx, doc_id)
+    if d.ext not in parsing.MEDIA_TYPES:
+        raise HTTPException(404, "Not a recording")
+    try:  # once per play, not once per seek, and whichever part is asked for first
+        rate_limit(f"play:{ctx.user.id}:{d.id}", 1, 600)
+        audit(db, ctx, "document.download", d.filename, request, doc_id=d.id)
+    except HTTPException:
+        pass
+    release = hold(f"media:{ctx.user.id}", 4)  # every request, however small its range, reads and decrypts the whole file
+    try:
+        data = ingest.load_file(d)
+    finally:
+        release()
+    head = {"Accept-Ranges": "bytes", "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"}
+    m = re.fullmatch(r"bytes=(\d{0,18})-(\d{0,18})", request.headers.get("range", ""))
+    if not m or not (m.group(1) or m.group(2)):
+        return Response(data, media_type=parsing.MEDIA_TYPES[d.ext], headers=head)
+    a, b = (int(m.group(1)), int(m.group(2) or len(data) - 1)) if m.group(1) else (max(0, len(data) - int(m.group(2))), len(data) - 1)
+    b = min(b, len(data) - 1)
+    if a > b:
+        raise HTTPException(416, "Range not satisfiable", headers={"Content-Range": f"bytes */{len(data)}"})
+    return Response(data[a:b + 1], 206, media_type=parsing.MEDIA_TYPES[d.ext], headers={**head, "Content-Range": f"bytes {a}-{b}/{len(data)}"})
+
+
 class ReindexIn(BaseModel):
     chunk_strategy: str | None = None
     chunk_size: int | None = None
@@ -569,7 +597,10 @@ class AclIn(BaseModel):
 def set_permissions(doc_id: int, body: AclIn, request: Request, ctx: Ctx = Depends(require("write")), db: Session = Depends(get_db)):
     d = get_doc(db, ctx, doc_id)
     _owner_or_admin(ctx, [d], "change permissions on")
+    if d.status == "superseded":  # an older version follows the current one, and only ever towards fewer readers (temporal.follow_acl)
+        raise HTTPException(409, "This version has been replaced. Change the permissions of the current version.")
     d.acl = _acl(ctx, body.visibility, body.department, d.uploaded_by, body.group)
+    temporal.follow_acl(db, d)  # older versions kept for "as of" answers never outlive a restriction
     db.commit()
     vectorstore.set_acl(d.id, d.acl)
     audit(db, ctx, "document.permissions", d.filename, request, doc_id=d.id, acl=d.acl)
@@ -583,10 +614,13 @@ def delete_document(ref: str, request: Request, ctx: Ctx = Depends(require("writ
         docs = db.query(Document).filter_by(workspace_id=d.workspace_id, filename=d.filename).all()  # every version
     else:  # legacy: delete by filename in the default workspace
         docs = db.query(Document).filter_by(workspace_id=get_ws(db, ctx, None).id, filename=ref).all()
+    hidden = [d for d in docs if not rag.can_read(ctx, d)]
     docs = [d for d in docs if rag.can_read(ctx, d)]
     if not docs:
         raise HTTPException(404, "Document not found")
     _owner_or_admin(ctx, docs, "delete")
+    if hidden:  # older versions stay answerable for "as of" questions: a delete that left one behind would not be a delete
+        raise HTTPException(403, "This file has earlier versions you cannot open, so you cannot delete all of it. A signed-in admin can.")
     name = docs[0].filename
     for d in docs:
         ingest.purge_document(db, d)
@@ -602,6 +636,7 @@ class AskIn(BaseModel):
     mode: str = "chat"  # chat | research | agent
     doc_ids: list[int] | None = None
     config: dict | None = None
+    as_of: str | None = None  # a date or time: answer from the document versions that stood then
 
 
 def _overrides(ctx: Ctx, ws: Workspace, cfg: dict | None) -> dict:
@@ -611,6 +646,16 @@ def _overrides(ctx: Ctx, ws: Workspace, cfg: dict | None) -> dict:
         if k in cfg and cfg[k] != base[k] and "admin" not in ctx.scopes:
             raise HTTPException(403, f"Only an admin can change {k} for a request")
     return cfg
+
+
+def _as_of(when: str | None, mode: str = "chat") -> dict:
+    if not when:
+        return {}
+    if not temporal.parse_when(when):
+        raise HTTPException(422, "as_of must be a date (2026-03-01) or an ISO time")
+    if mode == "agent":
+        raise HTTPException(422, "Questions about an earlier date work in chat and research mode: the agent's table tools hold current data only")
+    return {"as_of": when}
 
 
 def _readable_ids(db, ctx, ws, doc_ids):
@@ -626,7 +671,7 @@ def ask(body: AskIn, ctx: Ctx = Depends(require("query")), db: Session = Depends
     check_query_quota(db, db.get(Org, ctx.user.org_id))
     if body.mode not in ("chat", "research", "agent"):
         raise HTTPException(422, "mode must be chat, research or agent")
-    return ndjson(agent.answer_stream(ctx, ws.id, body.query.strip(), body.session_id, body.mode, _overrides(ctx, ws, body.config), _readable_ids(db, ctx, ws, body.doc_ids)), ctx)
+    return ndjson(agent.answer_stream(ctx, ws.id, body.query.strip(), body.session_id, body.mode, {**_overrides(ctx, ws, body.config), **_as_of(body.as_of, body.mode)}, _readable_ids(db, ctx, ws, body.doc_ids)), ctx)
 
 
 @r.get("/chat/sessions")
@@ -705,13 +750,14 @@ class ExploreIn(BaseModel):
     workspace_id: int | None = None
     doc_ids: list[int] | None = None
     config: dict | None = None
+    as_of: str | None = None
 
 
 @r.post("/search/explore")
 def explore(body: ExploreIn, ctx: Ctx = Depends(require("query")), db: Session = Depends(get_db)):
     ws, tr = get_ws(db, ctx, body.workspace_id), rag.Tracer()
     check_query_quota(db, db.get(Org, ctx.user.org_id))
-    cfg = rag.ws_config(ws, _overrides(ctx, ws, body.config))
+    cfg = rag.ws_config(ws, {**_overrides(ctx, ws, body.config), **_as_of(body.as_of)})
     release = org_place(ctx)
     try:
         out = rag.retrieve(db, ctx, ws, body.query, cfg, tr, _readable_ids(db, ctx, ws, body.doc_ids), explore=True)
@@ -846,6 +892,19 @@ def delete_dataset(did: int, ctx: Ctx = Depends(require("write")), db: Session =
     return {"ok": True}
 
 
+def queue_run(db: Session, ctx: Ctx, d: EvalDataset, name: str, config: dict, queries: int) -> EvalRun:
+    """The quota and the limit of two runs at a time are checked and the run recorded as one step: requests sent together
+    cannot all pass the check before any of them counts."""
+    with serialized(db, 741200 + ctx.user.org_id % 1000):
+        check_query_quota(db, db.get(Org, ctx.user.org_id), queries)
+        if db.query(EvalRun).filter(EvalRun.org_id == ctx.user.org_id, EvalRun.status.in_(["queued", "running"])).count() >= 2:
+            raise HTTPException(409, "Two evaluation runs are already in progress. Wait for one to finish.")
+        run = EvalRun(org_id=ctx.user.org_id, dataset_id=d.id, user_id=ctx.user.id, name=name, config=config)
+        db.add(run)
+        db.commit()
+    return run
+
+
 class RunIn(BaseModel):
     dataset_id: int
     name: str = Field(min_length=1, max_length=200)
@@ -857,24 +916,20 @@ def start_run(body: RunIn, ctx: Ctx = Depends(require("write")), db: Session = D
     d = _own_eval(db, ctx, EvalDataset, body.dataset_id)
     if not d.items:
         raise HTTPException(422, "The dataset has no questions")
-    check_query_quota(db, db.get(Org, ctx.user.org_id), len(d.items))  # every question is a query and is recorded as one
-    if db.query(EvalRun).filter(EvalRun.org_id == ctx.user.org_id, EvalRun.status.in_(["queued", "running"])).count() >= 2:
-        raise HTTPException(409, "Two evaluation runs are already in progress. Wait for one to finish.")
     cfg = {k: v for k, v in _overrides(ctx, get_ws(db, ctx, d.workspace_id), body.config).items() if k in DEFAULT_RETRIEVAL or k in ("generate", "judge")}
-    run = EvalRun(org_id=ctx.user.org_id, dataset_id=d.id, user_id=ctx.user.id, name=body.name, config=cfg)
-    db.add(run)
-    db.commit()
+    run = queue_run(db, ctx, d, body.name, cfg, len(d.items))  # every question is a query and is recorded as one
     threading.Thread(target=evals.run_eval, args=(run.id, ctx.user.id, set(ctx.scopes), ctx.via), daemon=True, name=f"eval-{run.id}").start()
     return run.dict("results")
 
 
 @r.get("/evals/runs")
-def runs(dataset_id: int | None = None, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
+def runs(dataset_id: int | None = None, tune: bool = False, ctx: Ctx = Depends(require("read")), db: Session = Depends(get_db)):
     mine = db.query(EvalDataset.id).filter(EvalDataset.org_id == ctx.user.org_id, EvalDataset.workspace_id.in_(open_ws_ids(db, ctx)))
     q = db.query(EvalRun).filter(EvalRun.org_id == ctx.user.org_id, EvalRun.dataset_id.in_(mine))
     if dataset_id:
         q = q.filter_by(dataset_id=dataset_id)
-    return [x.dict("results") for x in q.order_by(EvalRun.id.desc()).limit(100)]
+    # a tuning run (app/tuning.py) is an evaluation run with other contents: listed apart, with its table of configurations
+    return [x.dict() if tune else x.dict("results") for x in q.order_by(EvalRun.id.desc()).limit(200) if bool(x.config.get("tune")) == tune][:100]
 
 
 @r.get("/evals/runs/{rid}")

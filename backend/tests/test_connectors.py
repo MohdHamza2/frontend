@@ -553,8 +553,51 @@ def test_an_unshare_reaches_every_version_and_a_long_sync_is_stopped(admin, peop
     fake.routes["GET /files/([\\w-]+)(/export)?"] = lambda q, b, h, fid, export=None: (500, {}, b"broken")
     connectors.run(cid)
     assert stats(cid)[1]["failed"] == 1
-    assert viewer.get(f"/documents/{first}").status_code in (403, 404) and hr.get(f"/documents/{first}").status_code == 200
+    assert viewer.get(f"/documents/{first}").status_code in (403, 404)
+    # and it does not pass to the new readers either: they were given the new text, which has not arrived (admins still see it)
+    assert hr.get(f"/documents/{first}").status_code in (403, 404) and admin.get(f"/documents/{first}").status_code == 200
     monkeypatch.setattr(connectors, "SYNC_MAX", connectors.timedelta(seconds=-1))
     connectors.run(cid)
     assert stats(cid)[0] == "error" and "was stopped" in stats(cid)[2] and len(docs_of(cid)) == 1
     admin.delete(f"/connectors/{cid}")
+
+
+def test_a_wider_share_at_the_source_does_not_open_older_text(admin, people, fake, monkeypatch):
+    """The source removes the salaries from a file and then shares it with more people. The version that still has the
+    salaries stays with the people who could read it."""
+    hr, viewer = people
+    share = lambda *emails: [{"type": "user", "emailAddress": e} for e in emails]  # noqa: E731
+    files = [{"id": "f1", "parent": "root", "name": "pay.txt", "mimeType": "text/plain", "md5Checksum": "v1", "size": "40",
+              "permissions": share("hr@aldermoor.example"), "body": b"The harbour master earns 61,000 a year."}]
+    drive(fake, files)
+    monkeypatch.setitem(connectors.API, "gdrive", fake.url)
+    monkeypatch.setitem(connectors.OAUTH["gdrive"], "token", fake.url + "/token")
+    cid = make(admin, "gdrive", {"client_id": "cid"}, sync_permissions=True)
+    with SessionLocal() as db:
+        c = db.get(Connector, cid)
+        c.secret = connectors.seal({"refresh_token": "refresh-1"})
+        db.commit()
+    connectors.run(cid)
+    settle()
+    with SessionLocal() as db:
+        first = db.query(Document).filter_by(connector_id=cid, external_id="f1").one().id
+    assert hr.get(f"/documents/{first}").status_code == 200 and viewer.get(f"/documents/{first}").status_code in (403, 404)
+
+    files[0].update(md5Checksum="v2", body=b"Pay bands are published by the harbour board.", permissions=share("hr@aldermoor.example", "viewer@aldermoor.example"))
+    connectors.run(cid)
+    settle()
+    with SessionLocal() as db:
+        old, new = db.get(Document, first), db.query(Document).filter_by(connector_id=cid, external_id="f1", status="ready").one()
+        hr_id = hr.get("/auth/me").json()["id"]
+        assert old.status == "superseded" and old.acl == [f"user:{hr_id}"] and len(new.acl) == 2
+    assert viewer.get(f"/documents/{new.id}").status_code == 200 and viewer.get(f"/documents/{first}").status_code in (403, 404)
+    assert [v["id"] for v in viewer.get(f"/documents/{new.id}/versions").json()] == [new.id]
+    assert viewer.get(f"/documents/{new.id}/changes").status_code in (403, 404)  # the comparison would quote the older text
+
+    # sharing the same revision with more people still reaches it
+    files[0]["permissions"] = share("viewer@aldermoor.example")
+    connectors.run(cid)
+    settle()
+    with SessionLocal() as db:
+        assert db.get(Document, new.id).acl == [f"user:{viewer.get('/auth/me').json()['id']}"] and db.get(Document, first).acl == []  # v1: readers of both, so nobody
+    assert admin.delete(f"/connectors/{cid}", params={"delete_documents": True}).status_code == 200

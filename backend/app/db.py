@@ -2,6 +2,7 @@
 import uuid
 from datetime import datetime, timezone
 
+import threading
 from contextlib import contextmanager
 
 from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, create_engine, text
@@ -301,6 +302,18 @@ class Feedback(Base):
     created: Mapped[datetime] = ts()
 
 
+class HealthReport(Base):
+    """A knowledge health report of one workspace (app/health.py). The last 20 per workspace are kept."""
+    __tablename__ = "health_reports"
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(12), default="running")  # running|done|failed
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
+    error: Mapped[str] = mapped_column(Text, default="")
+    created: Mapped[datetime] = ts()
+
+
 class EvalDataset(Base):
     __tablename__ = "eval_datasets"
     id: Mapped[int] = pk()
@@ -403,6 +416,19 @@ def only_one(key: int):
         finally:
             if got:
                 c.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+
+
+_gate = threading.Lock()
+
+
+@contextmanager
+def serialized(db, key: int):
+    """A check followed by an insert that two requests must not interleave (a limit on runs in progress): one at a time
+    in this process, and across processes on PostgreSQL, where the lock lasts until the caller's commit."""
+    with _gate:
+        if not _sqlite:
+            db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": key})
+        yield
 
 
 def get_db():

@@ -4,6 +4,7 @@ import { useRef, useState } from "react";
 import { Badge, Button, Card, Empty, ErrorNote, Field, Input, Page, Progress, Select, Spinner, statusTone, Table, Textarea, Toggle } from "@/components/ui";
 import { api, fmtDate, J, useLoad } from "@/lib/api";
 import { useApp } from "@/lib/app";
+import { Tuning } from "./Tuning";
 
 const SAMPLE = JSON.stringify([{ question: "How many days of annual leave do employees get?", expected: "24 days", qtype: "ordinary", gold: [{ filename: "hr_leave_policy.pdf", page: 1 }] },
   { question: "What is the CEO's favourite colour?", expected: "", qtype: "unanswerable", gold: [] }], null, 1);
@@ -88,6 +89,8 @@ export default function Evals() {
           </div>
         </Card>
       )}
+
+      <Tuning datasets={datasets.data || []} onDatasets={datasets.reload} />
 
       <Card title="Runs" action={<span className="text-xs text-neutral-500">Tick two or more to compare</span>}>
         {runs.loading ? <Spinner /> : (

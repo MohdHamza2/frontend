@@ -1,6 +1,79 @@
 # Progress
 
-State on 2026-12-23. Phase A is branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`; phase B is branch `feat/advanced-rag`, on top of phase A. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
+State on 2026-12-26; the newest work is Phase E below. Phase A is branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`; phase B is branch `feat/advanced-rag`, on top of phase A. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
+
+## Phase E: the platform reports on itself
+
+Branch `feat/knowledge-intelligence`, on top of `RAG-PDF` at `c2dc9b0`, 2026-12-26. The market scan and the evaluated list of
+16 opportunities are in `docs/opportunities.md`; the eight marked "Built" there are below, plus recordings.
+
+**Built**
+
+- **Governance** (`/governance`, admins): card numbers, bank accounts, national IDs and credentials are counted at indexing (values
+  are never stored). Documents are ranked by what was found and how many people can read them; one person's reach can be looked
+  up; a permission change shows who would gain and lose access before it is made.
+- **Document history**: a replaced version stays in the index, hidden, so a question can be asked "as of" a date (chat and
+  search). The document page shows what changed between versions, with the figures that moved. A replaced version only ever loses readers.
+- **Knowledge health** (`/knowledge-health`, admins): refused questions grouped by meaning, passages in different documents that state the
+  same thing with different figures (optionally read by the model), documents past a date they state, answers that quoted a
+  passage the current version no longer has, duplicate files. Kept per workspace; sent as counts to a `knowledge.report` webhook on a schedule.
+- **Self-tuning retrieval** (Evaluation studio): 12 retrieval settings are run over an evaluation set; the best on half the
+  questions is recommended only if it holds up on the other half. Nothing is applied automatically. An evaluation set can be
+  made from the answers people marked as good.
+- **Audio and video** (optional package): recordings are transcribed into 45-second passages cited by time; the document page
+  plays from a citation's time.
+
+**Measured** (tables in `backend/benchmarks/`)
+
+| What | Data | Result |
+|---|---|---|
+| Sensitive-data detector (`RESULTS_PII.md`) | Public: Nemotron-PII, 1,500 held-out documents | Email, phone, SSN 100% found; cards 95%; API keys 77%; passwords 74%; precision 94–100% on what it reports |
+| Answers as of a date (`RESULTS_TEMPORAL.md`) | Synthetic, 60 questions over three eras | Right version 60/60 with a date; 0/20 for past eras without one; no other era's text in the results |
+| Disagreements, sentence test (`RESULTS_HEALTH.md`) | Synthetic notes / public WikiContradict | 20/20 with 0 false alarms / 2 of 129 |
+| Disagreements, language model | Public: WikiContradict sample | 18 of 60 found, 0 false alarms on 60 unrelated pairs |
+| Self-tuning (`RESULTS_TUNING.md`) | Public: NFCorpus, 323 questions | No change recommended: the settings that won on the tuning half scored 0.020 lower than the default on the held-out half, and the tuner kept the default. One other setting was 0.018 better on the held-out half but was not the one picked |
+| Transcription (`RESULTS_AUDIO.md`) | Public: LibriSpeech test-clean | Word error rate 2.66% on 100 utterances; a 16.5-minute recording transcribed at 7 times real time; the cited time is a median 19 s before what was asked about (passages are 45 s) |
+
+**Security review of this branch** (independent reviewer, static; all fixed with regression tests in `tests/test_review_fixes.py` and `tests/test_connectors.py`)
+
+| Severity | Finding | Fix |
+|---|---|---|
+| High | A connector sync that widened a file's sharing also opened its older versions, which could still hold what was removed | Older versions, and a version about to be replaced, only lose readers on sync |
+| High | Text built for it made the sensitive-data patterns take quadratic time and could stall indexing for everyone | Every repeat in the patterns is bounded; passages are capped; a document's scan has a time budget; a one-row table is cut |
+| High | Comparing two large unrelated versions cost up to 25 million string comparisons per request | Sentences are paired only inside small rewritten stretches, with a cheap pre-check |
+| Medium | Permissions could be changed on a replaced version, opening it up again | Refused with 409 |
+| Medium | An admin API key could read the governance and health reports past its own permissions | Signed-in admins only |
+| Medium | The health comparison could run for hours and held up housekeeping | Time budget, a cap per passage, its own thread |
+| Medium | Runs started together could all pass the limit of two and the quota check | The check and the insert are one locked step |
+| Low | Health reports kept sentences of deleted documents; a delete could leave an unreadable older version behind; deep scans were not limited; a dead report read as "running" for ever; scan findings were visible to every reader of a document; a far-future date gave a 500 | Each fixed |
+
+Not changed: a planted document can still make the model report a contradiction that is not one (findings are leads, and say so),
+and the report quotes document sentences to admins as text.
+
+**Security review of the audio and video code** (a second independent pass, static; the first finding was then reproduced here)
+
+| Severity | Finding | Fix |
+|---|---|---|
+| Critical | An upload named `.mp3` that was really a playlist had the decoder open the file it named: another recording on the same disk could be transcribed into the uploader's document. Reproduced with PyAV 18.1.1 | The decoder accepts only containers that hold their own sound; playlist formats are refused. All nine supported formats still decode |
+| High | The length cap was checked after resampling, so one frame declared at 1 Hz could unpack to gigabytes | Checked before each frame is resampled |
+| Medium | A legitimate three-hour recording needed well over 1 GB, several at once | Default cap is 60 minutes, one decoded recording at a time per process, one copy at a time |
+| Medium | Asking for the recording from its second byte skipped the audit entry | The first request for a recording is audited, whatever part it asks for, once per ten minutes per person |
+| Medium | Each range request read and decrypted the whole file with no limit on how many at once | Four at a time per person |
+| Low | A range with thousands of digits gave a 500; the model revision is not pinned | Answered as an ordinary request; pinning is documented in `DEPLOYMENT.md` |
+
+Tests: `tests/test_media.py` (the playlist, cap and audit tests fail on the code before the fixes).
+
+**Tests on the final code** (this machine, 26 December 2026): backend suite 241 passed and 4 skipped on SQLite, 244 passed and 1 skipped on PostgreSQL with a Qdrant server and Redis; 20 of 20 browser tests on the dev app; type check and lint clean; static scan and the audio dependency audit clean. The browser suite now needs `RATE_LIMIT_PER_MIN` above the default 300, because every test signs in as the same admin: CI sets 2000 for its test stack.
+
+**Not done or not verified in this phase**
+
+- Speakers in a recording are not told apart, and no transcription was run inside the Docker image: the image with `WITH_AUDIO=1` was built (1.85 GB against 1.49 GB) and checked on Linux to offer the file types, decode a recording and stop at the length cap.
+- "As of" is when the platform received a version, not when a rule took effect. Facts are not tracked individually (no bi-temporal fact graph).
+- Contradictions that need reasoning are mostly missed (`RESULTS_HEALTH.md`); a clean report is not proof there are none.
+- The sensitive-data scan is pattern-based: no names, addresses, or account numbers without an IBAN.
+- Tuning covers three settings (search mode, reranking, refusal threshold) and judges retrieval only, not generated answers.
+- Not built from the opportunity list: claim-level verification with an NLI model, a feedback-trained reranker, model-based PII,
+  a live federated connector, a bi-temporal fact graph.
 
 ## Phase D: pilot verification and restricted workspaces
 

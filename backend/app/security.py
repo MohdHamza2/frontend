@@ -257,6 +257,14 @@ def check_upload_quota(db: Session, org: Org, size: int):
         raise HTTPException(402, "Storage quota reached for this organization")
 
 
+def signed_in_admin(ctx: "Ctx" = Depends(require("admin"))) -> "Ctx":
+    """For reports that read across every workspace and document. An admin API key reads only what its own permissions
+    allow everywhere else, so it does not get these."""
+    if ctx.principals is not None:
+        raise HTTPException(403, "Sign in as an admin for this. An API key sees only what its own permissions allow.")
+    return ctx
+
+
 def check_query_quota(db: Session, org: Org, cost: int = 1):
     """`cost` is how many queries the request is about to run (an evaluation run asks every question of its dataset)."""
     since = now() - timedelta(days=1)

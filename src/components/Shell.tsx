@@ -1,5 +1,5 @@
 "use client";
-import { Activity, BarChart3, Bot, FlaskConical, GitCompare, Fingerprint, KeyRound, LayoutDashboard, Library, LogOut, MessageSquare, Plug, Search, Settings, ShieldCheck, Telescope } from "lucide-react";
+import { Activity, BarChart3, Bot, FlaskConical, GitCompare, Fingerprint, HeartPulse, KeyRound, LayoutDashboard, Library, LogOut, MessageSquare, Plug, Search, Settings, ShieldAlert, ShieldCheck, Telescope } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect } from "react";
@@ -10,16 +10,17 @@ import { cx } from "./ui";
 const NAV = [
   ["Overview", [["/", "Dashboard", LayoutDashboard], ["/knowledge", "Knowledge base", Library]]],
   ["Ask", [["/chat", "Chat", MessageSquare], ["/research", "Research", Telescope], ["/compare", "Compare", GitCompare], ["/search", "Search explorer", Search]]],
-  ["Quality", [["/evals", "Evaluation studio", FlaskConical], ["/analytics", "Analytics", BarChart3], ["/traces", "Traces", Activity]]],
-  ["Manage", [["/settings", "Models & retrieval", Settings], ["/integrations", "Integrations", KeyRound], ["/connectors", "Connectors", Plug, "admin"], ["/identity", "Identity", Fingerprint, "admin"], ["/admin", "Admin & security", ShieldCheck, "admin"]]],
+  ["Quality", [["/evals", "Evaluation studio", FlaskConical], ["/analytics", "Analytics", BarChart3], ["/traces", "Traces", Activity], ["/knowledge-health", "Knowledge health", HeartPulse, "admin"]]],
+  ["Manage", [["/settings", "Models & retrieval", Settings], ["/integrations", "Integrations", KeyRound], ["/connectors", "Connectors", Plug, "admin"], ["/identity", "Identity", Fingerprint, "admin"], ["/governance", "Governance", ShieldAlert, "admin"], ["/admin", "Admin & security", ShieldCheck, "admin"]]],
 ] as const;
 
 export function Shell({ children }: { children: React.ReactNode }) {
   const { user, workspaces, ws, setWs, can } = useApp();
   const path = usePathname();
   // every page has its own title: it is what a screen reader says on arrival and what a tab list shows
-  const here = NAV.flatMap(([, items]) => items.map((i) => [i[0], i[1]] as const)).find(([href]) => (href === "/" ? path === "/" : path.startsWith(href)))?.[1]
-    ?? (path.startsWith("/documents") ? "Document" : "");
+  const at = (href: string) => path === href || (href !== "/" && path.startsWith(href + "/"));  // whole segments: /knowledge-health is not under /knowledge
+  const here = NAV.flatMap(([, items]) => items.map((i) => [i[0], i[1]] as const)).find(([href]) => at(href))?.[1]
+    ?? (at("/documents") ? "Document" : "");
   useEffect(() => { document.title = here ? `${here} · LexiScan` : "LexiScan"; }, [here]);
   const logout = async () => {
     await api("/auth/logout", { method: "POST" }).catch(() => {});
@@ -50,7 +51,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
             <div key={group}>
               <div className="px-3 mb-1 text-[10px] font-semibold uppercase tracking-widest text-neutral-500">{group}</div>
               {items.filter((i) => !i[3] || can(i[3])).map(([href, label, Icon]) => {
-                const active = href === "/" ? path === "/" : path.startsWith(href);
+                const active = at(href);
                 return (
                   <Link key={href} href={href} aria-current={active ? "page" : undefined}
                     className={cx("flex items-center gap-3 px-3 py-2 rounded-lg text-sm transition-colors", active ? "bg-indigo-500/10 text-indigo-300 font-medium" : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200")}>

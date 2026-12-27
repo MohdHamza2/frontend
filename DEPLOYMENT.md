@@ -147,6 +147,47 @@ PDF_TABLES=docling
 
 The image grows from 1.5 GB to 3.7 GB, and the models (about 500 MB) are downloaded to the `/data` volume the first time a PDF is indexed, so the workers need outbound HTTPS once. Measured inside that image: 99.5% of table cells read on the benchmark with embedded fonts, borderless tables included, at about 10 s a page on four shared CPUs (`backend/benchmarks/RESULTS_TABLES.md`). PDFs that use a built-in font without embedding it are the weak case: which substitute font the machine has changes what the layout model sees.
 
+## Audio and video
+
+Off unless the transcription package is installed: `pip install -r backend/requirements-audio.txt`, or in Docker:
+
+```
+WITH_AUDIO=1          # read at build time: docker compose --env-file <file> build backend worker
+TRANSCRIBE_MODEL=small
+```
+
+With it, mp3, wav, m4a, ogg, flac, mp4, webm, mov and mkv files are accepted. A recording is transcribed on the worker's CPU into
+45-second passages, each cited by the time it starts at; the document page plays the recording from a citation's time. The model
+(about 250 MB for `small`) is downloaded to `DATA_DIR/models/whisper` on first use, so workers need outbound HTTPS once. Decoded
+audio is held in memory (about 6 MB a minute at its peak, one recording at a time per process), which is why recordings over
+`TRANSCRIBE_MAX_MINUTES` (60) are refused. The model is fetched at whatever revision the Hub serves that day: to pin it, download
+it once, copy `DATA_DIR/models/whisper` to the hosts and set `HF_HUB_OFFLINE=1`. Speakers are not told apart. The image grows from 1.5 GB to 1.85 GB. Measured accuracy and speed: `backend/benchmarks/RESULTS_AUDIO.md`.
+
+## Document history
+
+When a file is uploaded again under the same name, the version it replaces stays in the index, hidden from ordinary searches, so
+a question can be asked "as the documents stood on" a date (`as_of` on `/chat/ask` and `/search/explore`, a date field in chat).
+`HISTORY_VERSIONS` (default 3) is how many replaced versions of a file stay searchable; the index grows by that much for files
+that change. `0` restores the old behaviour. "As of" means when this system received a version, not when a rule took effect.
+A replaced version can only lose readers: restricting the current version restricts the older ones, and opening it up does not
+open them. Deleting a file deletes every version.
+
+## Reports for admins
+
+Three reports read across every workspace and document, so they are for signed-in admins only (an admin API key gets 403):
+
+- **Governance** (`/governance`): card numbers, bank accounts, national IDs and credentials found at indexing, ranked by how many
+  people can read the document; what one person can open; who would gain or lose access before a permission change is made.
+  Pattern-based: it does not find names or addresses, and it is not a compliance scan. Values are never stored, only counts and pages.
+  Documents indexed before this version are scanned with the button on that page.
+- **Knowledge health** (`/knowledge-health`): questions nobody could answer, documents that state the same thing with different figures,
+  documents past a date they state, and answers whose source has since changed. A workspace gets one on a schedule
+  (`HEALTH_REPORT_HOURS`, default weekly) when the organization has a webhook on `knowledge.report`; the webhook carries counts,
+  never text. Every finding is a lead for a person; see `backend/benchmarks/RESULTS_HEALTH.md` for how much it misses.
+- **Tune retrieval** (Evaluation studio): tries 12 retrieval settings on an evaluation set of at least 20 questions and recommends a
+  change only if it holds up on the half of the questions it was not chosen on. It applies nothing. It runs one query per question
+  per setting, all counted against the daily quota.
+
 ## Image search
 
 Off by default. `VISUAL_SEARCH=true` makes the workers store an embedding of each picture (image files, and pictures inside PDF pages) next to the text index. A question then also returns the pictures that show what it describes, the answer lists them under *Related images*, and the Search page accepts a picture to find similar ones.

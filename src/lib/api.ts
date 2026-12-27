@@ -11,6 +11,8 @@ export class ApiError extends Error {
 }
 
 const BASE = "/api/v1";
+/** Seconds into a recording from a transcript passage's section ("at 0:12:30"), or null for any other section. */
+export const atSeconds = (section?: string) => { const m = /^at (\d+):(\d\d):(\d\d)$/.exec(section || ""); return m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : null; };
 
 // A request sent just before a password change carries the session that the change replaced: it is refused although the
 // person is still signed in. So a 401 is checked against the session as it is now before anybody is sent to sign in.

@@ -1,0 +1,4 @@
+# Optional: audio and video files (mp3, wav, m4a, ogg, flac, mp4, webm, mov, mkv) are transcribed with a Whisper model and
+# cited by time. Install on top of requirements.txt. The model (TRANSCRIBE_MODEL, default "small", about 250 MB) is
+# downloaded on first use into DATA_DIR/models/whisper. Without this package these file types are not offered.
+faster-whisper>=1.1
