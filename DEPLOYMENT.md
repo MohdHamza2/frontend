@@ -161,7 +161,45 @@ With it, mp3, wav, m4a, ogg, flac, mp4, webm, mov and mkv files are accepted. A 
 (about 250 MB for `small`) is downloaded to `DATA_DIR/models/whisper` on first use, so workers need outbound HTTPS once. Decoded
 audio is held in memory (about 6 MB a minute at its peak, one recording at a time per process), which is why recordings over
 `TRANSCRIBE_MAX_MINUTES` (60) are refused. The model is fetched at whatever revision the Hub serves that day: to pin it, download
-it once, copy `DATA_DIR/models/whisper` to the hosts and set `HF_HUB_OFFLINE=1`. Speakers are not told apart. The image grows from 1.5 GB to 1.85 GB. Measured accuracy and speed: `backend/benchmarks/RESULTS_AUDIO.md`.
+it once, copy `DATA_DIR/models/whisper` to the hosts and set `HF_HUB_OFFLINE=1`. The image grows from 1.5 GB to 1.85 GB.
+
+Speakers are told apart when `SPEAKERS` is on (the default with the audio package): each transcript line starts with
+"Speaker N:". Two models (32 MB) are fetched from the sherpa-onnx releases on GitHub to `DATA_DIR/models/speakers` on first
+use and checked against a fixed SHA-256; copy that folder to hosts without outbound HTTPS. It adds about a fifth of the
+recording's length to indexing. The speaker count runs high (`SPEAKER_THRESHOLD`, default 0.5; higher merges more), and
+speakers are numbered per recording, never named: `backend/benchmarks/RESULTS_SPEAKERS.md`.
+
+For video, up to `VIDEO_FRAMES` (24) pictures are taken where the picture changes (slides, cuts), read by OCR and the
+vision model like any picture, and cited by their time. A video without sound is indexed from its pictures alone. `0` turns
+it off. Measured accuracy and speed: `backend/benchmarks/RESULTS_AUDIO.md`.
+
+## Claim checking
+
+Every answer's claims are read against the cited passages by an entailment model (`NLI_MODEL`, by default
+`onnx-community/ModernBERT-base-nli-ONNX` pinned to a revision). Plan for:
+
+- **Disk and network**: 600 MB, downloaded from the Hugging Face Hub to `HF_HOME` (`/data/models/hf` in the image) on the
+  first answer. The download runs in the background; until it finishes answers get the earlier word check. For hosts
+  without outbound HTTPS, copy that folder and set `HF_HUB_OFFLINE=1`.
+- **Memory**: 0.6 GB in each API process, and in each worker that runs knowledge health reports.
+- **Time**: about 1 s added after the last word of an answer (0.7 to 1.7 s on 4 threads); a health report reads up to its
+  time budget.
+- **Smaller**: `NLI_MODEL=onnx-community/ModernBERT-base-nli-ONNX:onnx/model_int8.onnx` is 150 MB and about three times
+  faster, and less accurate. `NLI_MODEL=` (empty) turns the model off.
+
+A claim under `NLI_SUPPORT` (0.85) is shown as "Not confirmed". On public data one such flag in five is a real error and
+two real errors in three are flagged, so it is a prompt to check, not a verdict: `backend/benchmarks/RESULTS_CLAIMS.md`.
+`HEALTH_CONTRADICTION` (0.9) is the score from which two passages are reported as contradicting each other:
+`backend/benchmarks/RESULTS_CONTRADICTION.md`.
+
+## MCP endpoint for agents
+
+`POST /api/v1/mcp` speaks the Model Context Protocol (Streamable HTTP, JSON responses, no server-sent stream). Give the
+client the URL and an API key with the `query` scope in the `X-API-Key` header; the Integrations page shows the snippet.
+Two tools: `search` (passages with file, page or time) and `ask` (a cited answer with its claim check). Both take an
+optional `workspace_id`. A key sees what its owner may open and counts against the same daily quota. Each `ask` is saved
+as a chat session of the key's owner. Browser sessions are refused, so a page cannot drive it with a signed-in person's
+cookie.
 
 ## Document history
 
@@ -406,6 +444,9 @@ RAG_API_KEY=<an admin key from the Integrations page> backend/.venv/Scripts/pyth
 - Finished jobs are kept in the `jobs` table as history; nothing prunes them.
 - A job that runs for more than two hours (`JOB_MAX_SECONDS`) is treated as hung: its lease is left to run out and another worker starts it again.
 - Job leases are compared with each worker's own clock. On one host that is one clock; across hosts the clocks would have to agree to well within the lease (120 s).
+- An answer's claim check reads at most 40 claims; the rest of a longer answer gets the word check only.
+- Speakers are numbered within one recording and the count runs high; a video gives at most `VIDEO_FRAMES` pictures.
+- The MCP endpoint answers one message a request (no batches) and does not stream; an `ask` holds the request until the answer is complete.
 - Redis has no password; it is reachable only from the API and worker containers and holds only counters.
 
 ## Verified, and not
@@ -422,6 +463,8 @@ Each line names the script that checks it; all were run on Docker Desktop for Wi
 | Backup, pruning, damaged backup refused, restore, sessions and keys revoked, a second run refused while one is running | `deploy/test/backup_drill.sh` |
 | Restore of a real data set | The stack's own backup (76 MB: 5,113 documents, 22,621 chunks, 314 accounts) restored into an empty stack under another project name: healthy 34 s after the restore began, row counts equal, sign-in and search over the restored index work, `smoke.sh` passes on it |
 | Keyboard use: skip link, a title per page, every control on 14 pages reachable with Tab and visibly focused, an answer announced to screen readers | `e2e/keyboard.spec.ts` (automated; no person has used it with a screen reader) |
+| An MCP client end to end | The official `mcp` Python client 2.4.1 against the dev API: handshake, tool list, `search`, `ask`, a closed workspace refused. By hand, not in CI; `tests/test_mcp.py` covers the protocol and permissions |
+| A real recording with several speakers, and a narrated slide video | Uploaded to the dev app by hand: speaker labels in the transcript, three slides read, an answer cited to the slide's time. Not run in the Docker image |
 | Webhook delivery over the real internet, and refusal of wrong-host, expired and self-signed certificates and of redirects | `tests/test_webhooks.py` with `INTERNET_CHECKS=1` |
 | Monitoring containers recreated from the current files: both scrape targets up, 10 rules loaded, Grafana dashboard and data sources, traces in Jaeger | by hand, 2026-12-26 |
 | Load, overload and failures under load | `backend/benchmarks/loadtest.py` (figures above) |

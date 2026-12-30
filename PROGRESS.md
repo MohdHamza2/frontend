@@ -1,6 +1,82 @@
 # Progress
 
-State on 2026-12-26; the newest work is Phase E below. Phase A is branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`; phase B is branch `feat/advanced-rag`, on top of phase A. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
+State on 2026-12-30; the newest work is Phase F below, then Phase E. Phase A is branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`; phase B is branch `feat/advanced-rag`, on top of phase A. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
+
+## Phase F: answers that show their evidence
+
+Branch `feat/trust-engine`, on top of `RAG-PDF` at `394a00d`, 2026-12-30. The survey of twelve further opportunities and
+what was done with each is the last section of `docs/opportunities.md`.
+
+**Built**
+
+- **Claim check** (`trust.py`, `rag.verify`): every claim of an answer is read against its cited passages by an entailment
+  model. The answer shows a verdict per claim, a calibrated support figure, the passage that decided it, a better source
+  when the cited one does not support it, and a contradiction when a source says otherwise. The confidence figure is now
+  the calibrated probability from the weakest claim. The Evaluation Studio reports `claim_support`.
+- **Conflicts between cited sources** are returned with the answer, and the knowledge health report now also finds
+  documents that contradict each other in words, not only in figures.
+- **Speakers** in a recording are told apart and each transcript line is labelled.
+- **Video pictures**: slides and scene changes are read like any picture and cited by time; a silent video is indexed from
+  its pictures.
+- **MCP endpoint** (`/api/v1/mcp`): `search` and `ask` for any MCP client, under an API key's permissions and quotas.
+
+No database migration. New settings: `NLI_MODEL`, `NLI_SUPPORT`, `HEALTH_CONTRADICTION`, `SPEAKERS`, `SPEAKER_THRESHOLD`,
+`VIDEO_FRAMES`.
+
+**Measured** (all on public data that is independent of this project)
+
+| What | Data | Result |
+|---|---|---|
+| Claim check (`RESULTS_CLAIMS.md`) | RAGTruth, 2,455 test sentences, 195 hallucinated | AUROC 0.791 against 0.708 for the word check; 0.884 against 0.783 on question answering. At the used threshold: 63% of wrong claims flagged, one flag in five correct |
+| Calibration | The same, constants fitted on the train split | Expected calibration error 0.365 before, 0.023 after; per answer 0.046 |
+| Contradictions (`RESULTS_CONTRADICTION.md`) | VitaminC, 900 pairs | 75 of 300 found (the sentence test: 0), 20 false alarms on 600 hard negatives |
+| Contradictions | WikiContradict, 129 pairs | 35 found (sentence test 2; the language model 18 of 60 earlier), 0 false alarms on 129 unrelated pairs |
+| Speakers (`RESULTS_SPEAKERS.md`) | VoxConverse, 3 recordings, 33 minutes | Diarization error 5.3%; the speaker count is exact in 1 of 3 |
+
+Decided by measurement: two smaller entailment models were worse than the word check and were not used; the rule "a figure
+must appear in the source" lowered precision and was removed from the model path; a second speaker model had an error rate
+of 20% and was not used.
+
+**Verification**
+
+- Backend: 258 passed, 4 skipped on SQLite; 261 passed, 1 skipped on PostgreSQL with a Qdrant server and Redis.
+- Browser: 20 of 20 on the dev app with the model on, including the claim panel on a real answer.
+- Type check clean; lint 0 errors; `bandit` clean; `pip-audit` of the audio requirements clean.
+- By hand on the dev app: a 3-minute cut of a VoxConverse recording (4 speakers; 5 found) came out labelled by speaker; a
+  narrated slide video gave 3 pictures and an answer cited to the slide at 0:00:16 with support 0.99; the official `mcp`
+  client 2.4.1 completed handshake, tool list, `search`, `ask` and was refused a closed workspace.
+
+**Found by running real files**: the first scene test compared the average brightness of whole frames and saw one slide
+where a video had three with the same background. It now measures the share of the picture that changed, with a test.
+
+### Findings in phase F
+
+An independent read-only review found no critical or high issue. Fixed, each with a test unless noted:
+
+| Severity | Finding | Fix |
+|---|---|---|
+| Medium | The MCP endpoint was outside the admission control that protects search and chat | Added to `BUSY_ROUTES` |
+| Medium | Up to 100 candidate frames of one video were held in memory | Capped by bytes (96 MB) as well as by number |
+| Medium | A speaker model that could not be fetched was asked for on every recording, inside the transcription lock | A failure is remembered for ten minutes; connect timeout 10 s; download capped at 64 MB |
+| Low | A damaged video returned its frames without the limit applied | The limit applies to what was read |
+| Low | FFmpeg could try decoders outside the list while probing a file | Decoders are listed for both opens; all nine formats still decode |
+| Low | A wrong argument type to an MCP tool gave HTTP 500 | Argument error -32602 |
+| Low | The entailment model held the models' lock for a whole answer; two first requests could load it twice | Lock per batch; one loader; a failed load waits ten minutes (no test for the load path) |
+| Low | A citation-stripping pattern could backtrack on long runs of spaces | Linear pattern |
+
+Checked and found sound: the MCP endpoint's authentication and workspace isolation; evidence quotes come only from
+passages the caller could already read; the health scan stays inside one organization and workspace.
+
+**Limits and what was not done**
+
+- A flag on a claim is right about one time in five on the public set, and a third of wrong claims are not flagged. The
+  calibration comes from another kind of text; it has not been checked on a deployment's own answers.
+- Contradiction recall is about a quarter. A clean health report is still not proof there are none.
+- Speaker counts run high; three English broadcast recordings are a small sample; nobody is named.
+- Not run: any of this in the Docker image (the stack on port 3100 runs the code from before this branch); a recording
+  longer than three minutes with speakers; CI before the pull request.
+- Not built from the survey: risk-controlled abstention, federated search over other MCP servers, a screening classifier
+  for injected text, ColBERT reranking, contextual retrieval, query-time graph summaries, a feedback-trained adapter.
 
 ## Phase E: the platform reports on itself
 

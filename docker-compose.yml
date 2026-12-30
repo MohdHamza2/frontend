@@ -25,6 +25,9 @@ x-app: &app
     HISTORY_VERSIONS: ${HISTORY_VERSIONS:-3}
     TRANSCRIBE_MODEL: ${TRANSCRIBE_MODEL:-small}
     TRANSCRIBE_MAX_MINUTES: ${TRANSCRIBE_MAX_MINUTES:-60}
+    SPEAKERS: ${SPEAKERS:-true}
+    VIDEO_FRAMES: ${VIDEO_FRAMES:-24}
+    NLI_MODEL: ${NLI_MODEL-onnx-community/ModernBERT-base-nli-ONNX@257f45d1807508f060b054de8bd22ce03640ddd3}  # empty: word-overlap check only
     WORKERS_INLINE: "false"  # jobs run in the worker service
     LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
     LLM_MODEL: ${LLM_MODEL:-qwen3:8b}

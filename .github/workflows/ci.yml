@@ -54,6 +54,7 @@ jobs:
       - name: Tests
         env:
           FASTEMBED_CACHE_PATH: /home/runner/models
+          HF_HOME: /home/runner/models/hf  # the entailment model of tests/test_trust.py, kept by the cache step above
           TEST_DATABASE_URL: ${{ matrix.store == 'postgres' && 'postgresql+psycopg://postgres:ci@localhost:5432/ragtest' || '' }}
           TEST_QDRANT_URL: ${{ matrix.store == 'postgres' && 'http://localhost:6333' || '' }}
           TEST_REDIS_URL: ${{ matrix.store == 'postgres' && 'redis://localhost:6379/0' || '' }}
@@ -149,6 +150,7 @@ jobs:
         run: |
           printf 'BOOTSTRAP_ADMIN_EMAIL=%s\nBOOTSTRAP_ADMIN_PASSWORD=%s\nWORKER_REPLICAS=2\nPUBLIC_URL=%s\n' "$EMAIL" "$PASSWORD" "$BASE" >> ci.env
           echo 'RATE_LIMIT_PER_MIN=2000' >> ci.env  # every browser test signs in as the one admin: together they pass 300 requests a minute
+          echo 'NLI_MODEL=' >> ci.env  # the 600 MB entailment model is covered by the backend tests; here two API replicas would each load it
           $COMPOSE up -d --build --wait --wait-timeout 900
       - name: Smoke test
         run: KEEP_DOC=1 sh deploy/test/smoke.sh | tee smoke.log

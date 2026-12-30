@@ -31,6 +31,8 @@ The browser only ever talks to the Next.js origin. Next proxies `/api/v1/*` to t
 | `telemetry.py` | Prometheus metrics, OpenTelemetry tracing set-up, trace context carried from a request to its job |
 | `rag.py` | Query classification, rewrite / expand / decompose / HyDE, retrieval, rerank, dynamic top-K, parent expansion, prompt, citation verification, confidence, tracing |
 | `agent.py` | Chat, research, agent (tool loop) and compare flows as NDJSON event streams; calculator and read-only SQL tools |
+| `trust.py` | Claim against passage: passage windows, entailment and contradiction scores, calibration constants per model (fitted on RAGTruth) |
+| `mcp.py` | Model Context Protocol endpoint (`POST /api/v1/mcp`, JSON-RPC over HTTP): `search` and `ask` tools for an API key, through the same code paths as the search explorer and chat |
 | `graph.py` | Optional entity-relation extraction and graph-assisted retrieval |
 | `webhooks.py` | An organization's endpoints and the outbox of deliveries to them: signing, the pinned public-address check, retries, the delivery loop, the admin routes |
 | `connectors.py` | Sources outside the platform (website, PostgreSQL, Google Drive, OneDrive, SharePoint, Dropbox, Notion, Confluence): listing, incremental sync, permission copy, deletion, encrypted credentials, OAuth sign-in, the sync loop |
@@ -86,7 +88,7 @@ An admin registers up to 10 HTTPS endpoints per organization and picks events: `
 6. Dynamic top-K: keep results above `max(min_score, 5% of the best score)`. If nothing survives, abstain without calling the model.
 7. Expand children to parent sections, deduplicate.
 8. Generate with numbered sources; the system prompt marks sources as untrusted data and fixes the abstention phrase.
-9. Verify: each cited sentence is checked lexically against its sources (content-word overlap and every number present). Unsupported and uncited claims are reported with the answer.
+9. Verify (`rag.verify`, `trust.py`): the answer is split into claims. Each cited claim is read by an entailment model against the three passages of its cited sources that share most words with it; the best gives a calibrated support figure, a verdict (supported, not confirmed, contradicted) and the passage as evidence. A claim its own citation does not support is read against the other sources, and the better one is named. Cited sources from different documents are read against each other, and a contradiction is returned with the answer (`rag.cited_conflicts`). The answer's confidence is the calibrated probability from its weakest claim. While the model is loading, or with `NLI_MODEL` empty, the earlier word check (shared content words and figures) is used and says so (`method: words`).
 10. With image search on, the question is also embedded with CLIP's text model and searched against `images` under the same filter; pictures above `visual_min_score` are returned beside the sources. `POST /search/image` does the same from an uploaded picture.
 11. Save a `Trace` (spans, tokens, cost, latency, abstained, confidence).
 
@@ -165,7 +167,7 @@ Five modules report on the knowledge base instead of answering from it. Each reu
 | `temporal.py` | every version of a file | answers as of a date (a `superseded` flag on index points and a document-id filter), sentence-level differences between versions |
 | `health.py` | refused questions in traces, chunk vectors, chat messages and their sources | a kept report per workspace: gaps, disagreements, passed dates, answers whose source changed |
 | `tuning.py` | an evaluation set, thumbs-up feedback | a recommendation of retrieval settings checked on held-out questions; an evaluation set made from liked answers |
-| `parsing.py` (recordings) | audio and video files | transcript passages whose section is their start time |
+| `parsing.py` (recordings) | audio and video files | transcript passages whose section is their start time, each line labelled with its speaker; a video's key frames at scene changes, read like any picture and cited by time |
 
 Rules these follow:
 
@@ -176,6 +178,14 @@ Rules these follow:
 - **Bounded work on hostile input.** Every repeat in the sensitive-data patterns is bounded and a document's scan has a time
   budget; version comparison pairs sentences only inside small rewritten stretches; the health comparison has a time budget and
   runs off the housekeeping thread; audio decoding stops at a length cap; no chunk is unbounded.
+- **Models are fetched by a pinned name and checked.** The entailment model is pinned to a revision; the speaker models are
+  checked against a SHA-256 before they are saved, with a size cap on the download. A model that cannot be loaded is not
+  asked for again for ten minutes, and the feature degrades (word check, no speaker labels) instead of failing the answer
+  or the upload.
+- **Only listed decoders touch an upload.** `parsing._OPEN` names the containers and the audio and video decoders FFmpeg may
+  use; frames kept from one video are capped by number, by bytes and by time.
+- **An MCP client is an API key.** The endpoint refuses browser sessions, runs under the key's scopes, workspace membership,
+  document permissions, daily quota and stream limit, and is under the same admission control as chat.
 - **Nothing is applied automatically.** Tuning recommends, health reports list, governance previews.
 
 ## Decisions and their limits
