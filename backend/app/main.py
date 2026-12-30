@@ -14,7 +14,7 @@ from qdrant_client.http.exceptions import ResponseHandlingException
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
 
-from . import connectors, governance, health, identity, scim, temporal, tuning, evals, ingest, providers, security, sso, telemetry, vectorstore, webhooks
+from . import connectors, governance, health, identity, mcp, scim, temporal, tuning, evals, ingest, providers, security, sso, telemetry, vectorstore, webhooks
 from .api import create_org, r as api_router
 from .config import settings
 from .db import SessionLocal, User, init_db
@@ -60,7 +60,7 @@ app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in settings.co
 
 BODY_SECONDS = 10  # for at most 2 MB
 METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
-BUSY_ROUTES = {"/api/v1/search/explore", "/api/v1/chat/ask", "/api/v1/compare"}
+BUSY_ROUTES = {"/api/v1/search/explore", "/api/v1/chat/ask", "/api/v1/compare", "/api/v1/mcp"}
 _busy = 0  # touched only on the event loop
 
 
@@ -170,6 +170,7 @@ app.include_router(health.router, prefix="/api/v1")
 app.include_router(tuning.router, prefix="/api/v1")
 app.include_router(scim.router, prefix="/api/v1")
 app.include_router(webhooks.router, prefix="/api/v1")
+app.include_router(mcp.router, prefix="/api/v1")
 app.add_exception_handler(scim.ScimError, scim.on_error)
 app.add_exception_handler(RequestValidationError, scim.on_invalid)
 telemetry.setup_tracing("rag-api", app)
