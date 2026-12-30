@@ -67,7 +67,7 @@ Tests: `tests/test_media.py` (the playlist, cap and audit tests fail on the code
 
 **Not done or not verified in this phase**
 
-- Speakers in a recording are not told apart, and no transcription was run inside the Docker image: the image with `WITH_AUDIO=1` was built (1.85 GB against 1.49 GB) and checked on Linux to offer the file types, decode a recording and stop at the length cap.
+- Speakers in a recording are not told apart. Transcription inside the Docker image was run once, on 30 December 2026, on the local stack built with `WITH_AUDIO=1` (PostgreSQL, Qdrant server, Redis, behind the proxy): a 108-second recording was ready 61 s after upload, including the one-time model download, in three passages cited by time; a search for words from the second passage cited "at 0:00:47"; the player sought to the cited time in a browser; a playlist named `.mp3` was refused. Not run: a long recording, or two workers transcribing at once.
 - "As of" is when the platform received a version, not when a rule took effect. Facts are not tracked individually (no bi-temporal fact graph).
 - Contradictions that need reasoning are mostly missed (`RESULTS_HEALTH.md`); a clean report is not proof there are none.
 - The sensitive-data scan is pattern-based: no names, addresses, or account numbers without an IBAN.
