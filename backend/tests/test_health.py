@@ -88,6 +88,6 @@ def test_the_entailment_model_finds_a_disagreement_that_is_not_about_a_figure(ad
     monkeypatch.setattr(settings, "nli_model", "fake")
     monkeypatch.setattr(providers, "nli", lambda pairs, model="", max_len=512: [(0.0, 0.97 if ("open to" in p and "closed to" in h) or ("closed to" in p and "open to" in h) else 0.01) for p, h in pairs])
     con = next(x for x in _report(admin)["conflicts"] if {x["a"]["doc_id"], x["b"]["doc_id"]} == {a, b})
-    assert con["how"] == "read by the entailment model" and con["score"] == 0.97 and {"open" in con["a_text"], "open" in con["b_text"]} == {True, False}
+    assert con["how"] == "read by the entailment model" and con["score"] == 0.97 and {"open to" in con["a_text"], "open to" in con["b_text"]} == {True, False}  # "open to": the titles say "opening"
     monkeypatch.setattr(providers, "nli", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("could not fetch the model")))
     assert isinstance(_report(admin)["conflicts"], list)  # a model that cannot load leaves the rest of the report standing
