@@ -99,3 +99,108 @@ def test_a_recording_is_answered_from_and_played_by_time(admin, people, outsider
     assert admin.get(f"/documents/{note}/media").status_code == 404
     for i in (doc, private, note):
         assert admin.delete(f"/documents/{i}").status_code == 200
+
+
+def test_a_change_of_speaker_starts_a_labelled_line(monkeypatch):
+    turns = [(0.0, 21.0, 0), (19.0, 45.0, 1), (50.0, 111.0, 0)]
+    assert [parsing.who(a, b, turns) for a, b, _ in SPEECH] == [0, 1, 0, 0] and parsing.who(200, 210, turns) is None
+    talk = [(a, b, t, parsing.who(a, b, turns)) for a, b, t in SPEECH]
+    monkeypatch.setattr(parsing, "transcribe", lambda data: (talk, {"duration_s": 110, "language": "en", "speakers": 2}))
+    out = parsing.parse(b"x", "mp3")
+    assert out.elements[0].text == "Speaker 1: Welcome to the quarterly review of the Harbour Lane warehouse. \nSpeaker 2: Stock accuracy was ninety seven percent."
+    assert out.elements[1].text.startswith("Speaker 1: The forklift") and [e.section for e in out.elements] == ["at 0:00:00", "at 0:00:50", "at 0:01:35"]
+    monkeypatch.setattr(parsing, "transcribe", lambda data: (talk, {"duration_s": 110, "language": "en", "speakers": 1}))
+    assert "Speaker" not in parsing.parse(b"x", "mp3").elements[0].text  # one voice needs no label
+
+
+def test_a_speaker_model_that_fails_its_fingerprint_is_not_saved(tmp_path, monkeypatch):
+    import httpx
+    monkeypatch.setattr(parsing.settings, "data_dir", str(tmp_path))
+    class Sent:
+        def __init__(self, parts): self.parts = parts
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def raise_for_status(self): pass
+        def iter_bytes(self): yield from self.parts
+    monkeypatch.setattr(httpx, "stream", lambda *a, **k: Sent([b"not the model"]))
+    with pytest.raises(RuntimeError, match="fingerprint"):
+        parsing._speaker_model("embedding.onnx")
+    monkeypatch.setattr(httpx, "stream", lambda *a, **k: Sent([bytes(1 << 20)] * 70))  # a server that never stops sending
+    with pytest.raises(RuntimeError, match="larger than expected"):
+        parsing._speaker_model("embedding.onnx")
+    assert not list(tmp_path.rglob("*.onnx")) and not list(tmp_path.rglob("*.part"))
+
+
+def scalable(size):
+    from PIL import ImageFont
+    for name in ("arial.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf"):  # Windows, most Linux images
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            pass
+
+
+def film(scenes, codec="mpeg4", seconds=6, pix_fmt="yuv420p", font=0) -> bytes:
+    av = pytest.importorskip("av")
+    from PIL import Image, ImageDraw, ImageFont
+    face = scalable(font) if font else None
+    buf = io.BytesIO()
+    with av.open(buf, "w", format="mp4") as c:
+        s = c.add_stream(codec, rate=2)
+        s.width, s.height, s.pix_fmt, s.gop_size = 640, 360, pix_fmt, 2
+        for text, colour in scenes:
+            img = Image.new("RGB", (640, 360), colour)
+            ImageDraw.Draw(img).text((40, 150), text, fill="black", font=face)
+            for _ in range(seconds * 2):
+                for p in s.encode(av.VideoFrame.from_image(img)):
+                    c.mux(p)
+        for p in s.encode():
+            c.mux(p)
+    return buf.getvalue()
+
+
+def test_a_video_gives_one_picture_per_change_of_scene_at_its_time(monkeypatch):
+    clip = film([("Budget 2031", "white"), ("Hiring plan", "yellow"), ("Risks", "cyan")])
+    got = parsing.keyframes(clip, 24)
+    assert [round(t / 6) for t, _ in got] == [0, 1, 2] and all(png[:4] == b"\x89PNG" for _, png in got)
+    assert len(parsing.keyframes(clip, 2)) == 2 and parsing.keyframes(clip, 0) == []
+    assert parsing.keyframes(b"ffconcat version 1.0\nfile /etc/passwd\n", 24) == []  # a playlist names other files: not opened
+    monkeypatch.setattr(parsing, "VIDEO_CODECS", {"h264"})
+    assert parsing.keyframes(clip, 24) == []  # a decoder that is not on the list is never handed the file
+    monkeypatch.undo()
+    monkeypatch.setattr(parsing, "transcribe", lambda data: (SPEECH, {"duration_s": 18, "language": "en"}))
+    monkeypatch.setattr(parsing, "ocr", lambda png: "slide text")
+    out = parsing.parse(clip, "mp4")
+    pictures = [e for e in out.elements if e.kind == "image"]
+    assert [e.section for e in pictures] == ["at 0:00:00", "at 0:00:06", "at 0:00:12"] and "slide text" in pictures[0].text
+    assert out.media["frames"] == 3 and out.parser.endswith("+frames")
+    assert not [e for e in parsing.parse(clip, "mp3").elements if e.kind == "image"]  # a sound file's pictures are not looked for
+    silent = parsing.parse(clip, "mp4") if not monkeypatch.setattr(parsing, "transcribe", lambda data: (_ for _ in ()).throw(ValueError("This file has no sound track to transcribe"))) else None
+    assert [e.kind for e in silent.elements] == ["image"] * 3 and "no sound track" in silent.warnings[0] and silent.media["duration_s"] == 12
+    with pytest.raises(ValueError, match="no sound track"):
+        parsing.parse(clip, "mp3")
+
+
+def test_slides_that_share_a_background_are_told_apart_and_a_still_picture_is_one_frame():
+    if not scalable(40):
+        pytest.skip("needs a scalable font to draw slide-sized text")
+    assert len(parsing.keyframes(film([("Budget 2031\nFreight costs rise", "white"), ("Hiring plan\nSix drivers by March", "white"), ("Risks\nThe bridge closes in May", "white")], font=40), 24)) == 3
+    assert len(parsing.keyframes(film([("One slide", "white")] * 3, font=40), 24)) == 1
+
+
+def test_frames_of_a_damaged_or_heavy_video_stay_within_the_limits(monkeypatch):
+    clip = film([(f"Slide {i}", c) for i, c in enumerate(["white", "yellow", "cyan", "pink", "orange", "grey"])])
+    damaged = clip[:len(clip) * 2 // 3] + bytes(200) + clip[len(clip) * 2 // 3 + 200:len(clip) - 4000]
+    assert len(parsing.keyframes(damaged, 2)) <= 2  # what was read before the damage is thinned like any other result
+    monkeypatch.setattr(parsing, "MAX_FRAME_BYTES", 1)
+    assert len(parsing.keyframes(clip, 24)) == 1  # the candidates held in memory are capped, not only their number
+
+
+def test_only_listed_decoders_are_reached_and_every_model_has_a_fingerprint():
+    av = pytest.importorskip("av")
+    clip = film([("A", "white")], codec="mjpeg", pix_fmt="yuvj420p", seconds=1)
+    with av.open(io.BytesIO(clip), options=parsing._OPEN) as c:
+        assert c.streams.video[0].codec_context.pix_fmt is None  # probing did not run the decoder that is not on the list
+    assert parsing.keyframes(clip, 24) == []
+    for name, (url, sha) in parsing.SPEAKER_MODELS.items():
+        assert url.startswith("https://github.com/k2-fsa/sherpa-onnx/releases/download/") and len(sha) == 64 and int(sha, 16) >= 0, name

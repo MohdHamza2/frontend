@@ -2,3 +2,6 @@
 # cited by time. Install on top of requirements.txt. The model (TRANSCRIBE_MODEL, default "small", about 250 MB) is
 # downloaded on first use into DATA_DIR/models/whisper. Without this package these file types are not offered.
 faster-whisper>=1.1
+# Speaker separation (who speaks when): two open ONNX models, 32 MB, fetched once into DATA_DIR/models/speakers and checked
+# against fingerprints in app/parsing.py. Without this package transcripts carry no speaker labels.
+sherpa-onnx>=1.12

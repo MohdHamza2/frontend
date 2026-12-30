@@ -97,6 +97,8 @@ def _finish(db, ctx, ws, tr, kind, query, answer, results, cfg, session: ChatSes
     ver = rag.verify(answer, results)
     if abstained is None:
         abstained = rag.ABSTAIN[:40] in answer or not results
+    if not abstained and not (extra or {}).get("conflicts") and (clash := rag.cited_conflicts(ver, results)):
+        extra = {**(extra or {}), "conflicts": clash}
     if conf is None:
         conf = 0.0 if abstained else rag.confidence(results, ver)
     trace_id = tr.save(db, ctx, kind, ws.id, query, answer, cfg, abstained=abstained, confidence=conf)

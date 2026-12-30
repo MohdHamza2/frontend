@@ -60,6 +60,17 @@ test("admin uploads documents and gets a cited answer", async ({ page }) => {
   await ask(page, `How often is greenhouse irrigation valve ${VALVE} serviced?`);
   await expect(page.getByRole("button", { name: new RegExp(PUBLIC_DOC) }).first()).toBeVisible({ timeout: 90_000 }); // the source it was grounded on
   await expect(page.getByText(/45 days/).first()).toBeVisible({ timeout: 90_000 });
+  // Where the entailment model is on (NLI_MODEL; off in CI's stack), every claim is listed with its verdict and its evidence.
+  await expect(page.getByText(/Confidence \d+%/).first()).toBeVisible({ timeout: 60_000 });
+  const check = page.getByText(/Claim check: \d+ of \d+ claims supported by the sources/);
+  if (process.env.E2E_CLAIMS) await expect(check).toBeVisible({ timeout: 30_000 }); // a stack known to run the model must show it
+  if (await check.count()) {
+    const panel = page.locator("details").filter({ has: check });
+    if (!(await panel.getAttribute("open"))) await check.click();
+    await expect(panel.getByText("Supported", { exact: true }).first()).toBeVisible();
+    await expect(panel.getByText(/\d+% support/).first()).toBeVisible();
+    await expect(panel.getByText(/45 days/).first()).toBeVisible(); // the claim, and the passage that decided it
+  }
 });
 
 test("a question with no evidence is refused instead of answered", async ({ page }) => {

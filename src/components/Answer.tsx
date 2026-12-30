@@ -111,6 +111,36 @@ export function Pictures({ images }: { images?: J[] }) {
   );
 }
 
+const VERDICT: Record<string, [string, "green" | "amber" | "red"]> = { supported: ["Supported", "green"], unverified: ["Not confirmed", "amber"], contradicted: ["Contradicted", "red"] };
+
+/** Every claim of the answer with what the entailment check found: its verdict, how sure, and the passage that decided it. */
+function ClaimCheck({ ver, onCite }: { ver: J; onCite: (n: number) => void }) {
+  const claims: J[] = (ver.sentences || []).filter((s: J) => s.verdict);
+  if (!claims.length) return null;
+  const bad = claims.filter((c) => c.verdict !== "supported").length;
+  const src = (n: number) => <button onClick={() => onCite(n)} className="text-indigo-400 hover:underline">[{n}]</button>;
+  return (
+    <details open={bad > 0} className="text-xs bg-neutral-950/60 border border-neutral-800 rounded-lg p-3">
+      <summary className="cursor-pointer text-neutral-400">Claim check: {claims.length - bad} of {claims.length} claims supported by the sources</summary>
+      <ul className="mt-2 space-y-2">
+        {claims.map((c, i) => (
+          <li key={i} className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone={VERDICT[c.verdict][1]}>{VERDICT[c.verdict][0]}</Badge>
+              <span className="text-neutral-500">{Math.round(c.support * 100)}% support{c.verdict === "supported" && c.source ? <> in {src(c.source)}</> : null}</span>
+            </div>
+            <div className="text-neutral-300">{c.text}</div>
+            {c.verdict === "supported" && c.quote && <div className="text-neutral-500 border-l border-neutral-700 pl-2">{c.quote}</div>}
+            {c.against && <div className="text-red-300/90 border-l border-red-500/40 pl-2">Source {src(c.against)} says: {c.against_quote}</div>}
+            {c.elsewhere && <div className="text-amber-200/90 border-l border-amber-500/40 pl-2">Not in the source it cites, but source {src(c.elsewhere)} says: {c.elsewhere_quote}</div>}
+            {c.verdict === "unverified" && !c.elsewhere && !c.against && <div className="text-neutral-500">No retrieved passage states this{c.cites?.length ? "" : "; it also cites no source"}.</div>}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 export function Answer({ turn }: { turn: Turn }) {
   const [open, setOpen] = useState<number | null>(null);
   const [rating, setRating] = useState(0);
@@ -166,6 +196,7 @@ export function Answer({ turn }: { turn: Turn }) {
               {Math.round(ver.citation_correctness * ver.cited_sentences)}/{ver.cited_sentences} cited claims verified
             </Badge>
           )}
+          {ver?.contradicted?.length > 0 && <Badge tone="red"><AlertTriangle className="w-3 h-3" />{ver.contradicted.length} claim{ver.contradicted.length > 1 ? "s" : ""} contradicted by a source</Badge>}
           {!m.abstained && ver?.uncited?.length > 0 && <Badge tone="amber">{ver.uncited.length} uncited claim{ver.uncited.length > 1 ? "s" : ""}</Badge>}
           <Link href={`/traces?id=${m.trace_id}`} className="text-[11px] text-neutral-500 hover:text-indigo-400">trace</Link>
           <span className="ml-auto flex gap-1">
@@ -174,7 +205,7 @@ export function Answer({ turn }: { turn: Turn }) {
           </span>
         </div>
       )}
-      {ver?.unsupported?.length > 0 && (
+      {ver?.method === "entailment" ? <ClaimCheck ver={ver} onCite={cite} /> : ver?.unsupported?.length > 0 && (
         <div className="text-xs bg-amber-500/5 border border-amber-500/20 rounded-lg p-3 text-amber-200/90">
           <div className="font-medium mb-1">Claims not found in their cited source:</div>
           <ul className="list-disc pl-4 space-y-0.5">{ver.unsupported.map((u: string) => <li key={u}>{u}</li>)}</ul>

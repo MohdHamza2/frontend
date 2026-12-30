@@ -128,6 +128,9 @@ def run_eval(run_id: int, user_id: int, scopes: set[str], via: str):
                 row.update(answer=answer, generation_ms=round((time.perf_counter() - t1) * 1000), abstained=rag.ABSTAIN[:40] in answer,
                            citation_correctness=ver["citation_correctness"], answer_f1=token_f1(answer, item.get("expected", "")) if item.get("expected") else None,
                            answer_exact=contains_expected(answer, item["expected"]) if item.get("expected") else None)
+                claims = [x for x in ver["sentences"] if x.get("verdict")]
+                if claims:  # the entailment check ran: the share of the answer's claims its sources support, with no judge model
+                    row["claim_support"] = sum(x["verdict"] == "supported" for x in claims) / len(claims)
                 if gold and ver["sources_used"]:  # did the answer cite the evidence that is actually gold?
                     row["citation_precision"] = sum(any(_match(results[n - 1], g) for g in gold) for n in ver["sources_used"]) / len(ver["sources_used"])
                 if use_judge and not row["abstained"]:
@@ -139,7 +142,7 @@ def run_eval(run_id: int, user_id: int, scopes: set[str], via: str):
             rows.append(row)
             run.progress, run.results = (i + 1) / len(ds.items), list(rows)
             tr.save(db, ctx, "eval", ws.id, item["question"], abstained=row["abstained"])  # commits; counts towards the daily query quota
-        keys = [f"{m}@{k}" for m in ("recall", "precision", "ndcg") for k in K_VALUES] + ["mrr", "citation_correctness", "citation_precision", "answer_f1", "answer_exact",
+        keys = [f"{m}@{k}" for m in ("recall", "precision", "ndcg") for k in K_VALUES] + ["mrr", "citation_correctness", "claim_support", "citation_precision", "answer_f1", "answer_exact",
                                                                                           "faithfulness", "answer_relevance", "correctness"]
         ans = [x for x in rows if x["answerable"]]
         metrics = {k: _mean([x.get(k) for x in ans]) for k in keys}

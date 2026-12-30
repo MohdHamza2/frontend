@@ -23,6 +23,7 @@ export default function Integrations() {
     ["Ask a question (NDJSON stream)", `curl -N ${base}/chat/ask -H "X-API-Key: ${key}" -H "Content-Type: application/json" -d '{"query": "What is the leave policy?", "workspace_id": ${ws.id}}'`],
     ["Upload a document (needs write)", `curl ${base}/documents/upload-doc -H "X-API-Key: ${key}" -F "file=@report.pdf" -F "workspace_id=${ws.id}"`],
     ["Retrieve without generating", `curl ${base}/search/explore -H "X-API-Key: ${key}" -H "Content-Type: application/json" -d '{"query": "termination notice", "workspace_id": ${ws.id}}'`],
+    ["Connect an AI agent over MCP (tools: search, ask)", `{"mcpServers": {"lexiscan": {"type": "http", "url": "${base}/mcp", "headers": {"X-API-Key": "${key}"}}}}`],
   ];
   return (
     <Page title="Integrations and API keys" sub="Call the platform from scripts and other systems. Interactive API reference: /docs on the backend.">

@@ -3,17 +3,20 @@
 query -> classify -> (rewrite | expand | HyDE | decompose) -> dense + sparse -> RRF -> dedup -> cross-encoder
 rerank -> dynamic top-K / abstain -> parent expansion -> cited answer -> citation verification.
 """
+import logging
 import re
 import time
 from contextlib import contextmanager
 
 from sqlalchemy.orm import Session
 
-from . import providers, telemetry, vectorstore
+from . import providers, telemetry, trust, vectorstore
 from .config import DEFAULT_RETRIEVAL, settings
 from .parsing import VISUAL_ONLY
 from .db import Chunk, Document, Trace, Workspace
 from .security import Ctx, looks_like_injection
+
+log = logging.getLogger(__name__)
 
 
 def parse_when(s):
@@ -334,16 +337,18 @@ def _tokens(t: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9][a-z0-9.\-]*[a-z0-9]|[a-z0-9]", t.lower()) if w not in _STOP and len(w) > 1}
 
 
-def verify(answer: str, results: list[dict]) -> dict:
-    """Lexical citation check: a cited sentence is supported when its content words and every number in it
-    occur in the sources it cites. Flags uncited factual sentences too. Heuristic, not entailment."""
-    sents, cited_ok, cited_n, unsupported, uncited, used = [], 0, 0, [], [], set()
+def verify(answer: str, results: list[dict], lexical: bool = False) -> dict:
+    """Checks every sentence of an answer against the sources. With an entailment model (NLI_MODEL) each claim comes back
+    supported, contradicted or unverified, with the passage that decided it and a calibrated probability of support; a claim
+    its cited source does not support is looked for in the other sources. Without one, or with `lexical`, a cited sentence
+    is supported when its content words and every number in it occur in the sources it cites: a heuristic, not entailment."""
+    sents, used = [], set()
     for raw in re.split(r"(?<=[.!?\]])\s+(?=[A-Z\-*\d])|\n+", answer):
         raw = raw.strip()
         if not raw:
             continue
         cites = [int(n) for n in re.findall(r"\[(\d+)\]", raw) if 0 < int(n) <= len(results)]
-        clean = re.sub(r"\[\d+\]", "", raw).strip(" -*#")
+        clean = re.sub(r" ?\[\d+\]", "", raw).strip(" -*#")
         toks = _tokens(clean)
         if cites:
             used.update(cites)
@@ -351,24 +356,82 @@ def verify(answer: str, results: list[dict]) -> dict:
             src = _tokens(" ".join(f'{results[n - 1]["context"]} {results[n - 1]["filename"]} {results[n - 1].get("section") or ""}' for n in cites))
             recall = len(toks & src) / max(1, len(toks))
             nums_ok = all(n in src for n in toks if re.fullmatch(r"\d[\d.\-]*", n))
-            ok = recall >= 0.6 and nums_ok
-            cited_n += 1
-            cited_ok += ok
-            if not ok:
-                unsupported.append(clean)
-            sents.append({"text": raw, "cites": cites, "supported": ok, "overlap": round(recall, 2)})
+            sents.append({"text": raw, "cites": cites, "supported": recall >= 0.6 and nums_ok, "overlap": round(recall, 2), "_clean": clean})
         else:
-            if len(toks) >= 6 and ABSTAIN[:30] not in raw and not raw.endswith(":"):
-                uncited.append(clean)
-            sents.append({"text": raw, "cites": [], "supported": None})
-    return {"sentences": sents, "cited_sentences": cited_n, "citation_correctness": round(cited_ok / cited_n, 2) if cited_n else None,
-            "unsupported": unsupported, "uncited": uncited, "sources_used": sorted(used)}
+            claim = len(toks) >= 6 and ABSTAIN[:30] not in raw and not raw.endswith(":")
+            sents.append({"text": raw, "cites": [], "supported": None, "_clean": clean, "_claim": claim})
+    method = "words"
+    if not lexical and settings.nli_model and results and providers.nli_ready():
+        try:
+            _entail(sents, results)
+            method = "entailment"
+        except Exception as e:  # the answer is already written: a model that cannot load must not lose it
+            log.warning("claim check fell back to word overlap: %s: %s", type(e).__name__, e)
+    cited = [s for s in sents if s["cites"]]
+    out = {"method": method, "cited_sentences": len(cited),
+           "citation_correctness": round(sum(bool(s["supported"]) for s in cited) / len(cited), 2) if cited else None,
+           "unsupported": [s["_clean"] for s in cited if not s["supported"]], "uncited": [s["_clean"] for s in sents if s.get("_claim")],
+           "contradicted": [s["_clean"] for s in sents if s.get("verdict") == "contradicted"], "sources_used": sorted(used)}
+    if method == "entailment":
+        checked = [s for s in sents if "support" in s]
+        out["answer_support"] = trust.answer_support([s["support"] for s in checked]) if checked else None
+    out["sentences"] = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sents]
+    return out
+
+
+def _entail(sents: list[dict], results: list[dict]):
+    """Adds verdict, support, source and quote to every claim. The word check's rule that every figure must occur in the
+    source is not applied here: on RAGTruth it flagged wrong claims no better than chance (benchmarks/RESULTS_CLAIMS.md)."""
+    todo = [s for s in sents if s["cites"] or s.get("_claim")][:40]  # a very long answer: the rest keeps the word check
+    everyone = list(range(1, len(results) + 1))
+    text = lambda n: results[n - 1]["context"]  # noqa: E731
+    first = trust.check([(s["_clean"], [text(n) for n in (s["cites"] or everyone)]) for s in todo], model=settings.nli_model)
+    for s, g in zip(todo, first):
+        pool = s["cites"] or everyone
+        s.update(support=trust.support(g["entail"]), contra=round(g["contra"], 3), quote=g["quote"][:400], source=pool[g["source"]] if g["source"] is not None else None)
+        if g["contra"] >= settings.nli_contradiction and g["entail"] < 0.5:
+            s.update(against=pool[g["against"]], against_quote=g["against_quote"][:400])
+    # a claim its own citation does not carry may rest on another retrieved source: say which, so the citation can be put right
+    miss = [s for s in todo if s["cites"] and s["support"] < settings.nli_support and len(results) > len(set(s["cites"]))]
+    others = [[n for n in everyone if n not in s["cites"]] for s in miss]
+    for s, pool, g in zip(miss, others, trust.check([(s["_clean"], [text(n) for n in pool]) for s, pool in zip(miss, others)], model=settings.nli_model)):
+        if trust.support(g["entail"]) >= settings.nli_support:
+            s.update(elsewhere=pool[g["source"]], elsewhere_quote=g["quote"][:400])
+    for s in todo:
+        ok = s["support"] >= settings.nli_support
+        s["verdict"] = "supported" if ok else "contradicted" if "against" in s else "unverified"
+        if s["cites"]:
+            s["supported"] = ok
+
+
+def cited_conflicts(ver: dict, results: list[dict], pairs: int = 2) -> list[dict]:
+    """Where two sources the answer cites, from different documents, contradict each other. Only with the entailment
+    check, and only the first few pairs: this runs after every answer."""
+    if ver.get("method") != "entailment":
+        return []
+    cited = [n for n in ver["sources_used"] if results[n - 1].get("doc_id") is not None]
+    todo = [(a, b) for i, a in enumerate(cited) for b in cited[i + 1:] if results[a - 1]["doc_id"] != results[b - 1]["doc_id"]][:pairs]
+    out = []
+    for a, b in todo:
+        try:
+            k = trust.contradiction(results[a - 1]["context"], results[b - 1]["context"], settings.nli_model)
+        except Exception as e:
+            log.warning("cited sources were not compared: %s: %s", type(e).__name__, e)
+            break
+        if k["score"] >= settings.health_contradiction:
+            out.append({"topic": "Cited sources disagree", "a": a, "a_file": results[a - 1]["filename"], "a_value": k["a_text"][:300],
+                        "b": b, "b_file": results[b - 1]["filename"], "b_value": k["b_text"][:300], "score": k["score"]})
+    return out
 
 
 def confidence(results: list[dict], ver: dict) -> float:
-    """Heuristic 0..1: best evidence relevance scaled by how much of the answer survived citation checking."""
+    """0..1. With the entailment check: the calibrated probability that every claim in the answer is supported by the
+    retrieved sources (app/trust.py says on what it was calibrated). Otherwise a heuristic: best evidence relevance scaled
+    by how much of the answer survived the word check."""
     if not results:
         return 0.0
+    if ver.get("answer_support") is not None:
+        return ver["answer_support"]
     top = results[0].get("rerank", 0.5)
     cc = ver["citation_correctness"]
     return round(top * (0.4 if cc is None else 0.5 + 0.5 * cc), 2)
