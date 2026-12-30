@@ -50,7 +50,7 @@ function Inspector() {
       {(d.meta.warnings || []).length > 0 && <Card title="Extraction notes"><ul className="text-xs text-amber-300/90 list-disc pl-4 space-y-1">{d.meta.warnings.map((w: string) => <li key={w}>{w}</li>)}</ul></Card>}
 
       {d.meta.duration_s !== undefined && d.status === "ready" && (
-        <Card title={`Recording, ${Math.floor(d.meta.duration_s / 60)} min ${d.meta.duration_s % 60} s${d.meta.language ? `, language ${d.meta.language}` : ""}`}>
+        <Card title={`Recording, ${Math.floor(d.meta.duration_s / 60)} min ${d.meta.duration_s % 60} s${d.meta.language ? `, language ${d.meta.language}` : ""}${d.meta.speakers > 1 ? `, ${d.meta.speakers} speakers` : ""}${d.meta.frames ? `, ${d.meta.frames} pictures read` : ""}`}>
           {/* a video element plays sound-only files too; the transcript below is its text alternative */}
           <video ref={player} controls preload="metadata" src={`/api/v1/documents/${id}/media`} aria-label={`Recording ${d.filename}`}
             className={["mp4", "webm", "mov", "mkv"].includes(d.ext) ? "w-full max-h-[50vh] rounded bg-black" : "w-full h-12"}

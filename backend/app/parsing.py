@@ -7,6 +7,7 @@ import importlib.util
 import io
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -537,6 +538,10 @@ def _whisper():
 # Containers that hold their own sound. A playlist format (concat, HLS, DASH) only names other files and addresses, and the
 # decoder would open them: an upload could then be transcribed from another tenant's recording on this disk.
 _CONTAINERS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,ogg,flac"
+# Decoders an uploaded file may reach, by FFmpeg's names. Without this list the library tries others while it probes a file.
+VIDEO_CODECS = {"h264", "hevc", "vp8", "vp9", "av1", "libdav1d", "mpeg4"}
+_AUDIO_CODECS = "aac,mp3,mp3float,vorbis,libvorbis,opus,libopus,flac,alac,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,pcm_mulaw,pcm_alaw"
+_OPEN = {"format_whitelist": _CONTAINERS, "codec_whitelist": _AUDIO_CODECS + "," + ",".join(sorted(VIDEO_CODECS))}
 
 
 def decode_audio(data: bytes, max_s: int):
@@ -547,7 +552,7 @@ def decode_audio(data: bytes, max_s: int):
     parts, n, cap = [], 0, max_s * 16000
     too_long = ValueError(f"Recordings longer than {max_s // 60} minutes are not transcribed (TRANSCRIBE_MAX_MINUTES)")
     try:
-        with av.open(io.BytesIO(data), metadata_errors="ignore", options={"format_whitelist": _CONTAINERS}) as c:
+        with av.open(io.BytesIO(data), metadata_errors="ignore", options=_OPEN) as c:
             stream = next((s for s in c.streams if s.type == "audio"), None)
             if stream is None:
                 raise ValueError("This file has no sound track to transcribe")
@@ -570,13 +575,134 @@ def decode_audio(data: bytes, max_s: int):
     return audio
 
 
-def transcribe(data: bytes) -> tuple[list[tuple[float, float, str]], dict]:
-    """[(start seconds, end seconds, text)] and {duration_s, language}."""
+# Speaker separation (sherpa-onnx): who speaks when, from two small open models fetched once into DATA_DIR/models/speakers
+# and checked against these fingerprints. The first is the member model.onnx of a release archive.
+_REL = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
+SPEAKER_MODELS = {
+    "segmentation.onnx": (f"{_REL}/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2", "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079"),
+    "embedding.onnx": (f"{_REL}/speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx", "6928c40c3b5c695352998c261cb6f2250c4e52a991e324c0f63c2e10fe7c31f8"),
+}
+
+
+_speakers_failed = [-1e9]  # when the speaker pass last failed
+
+
+def can_separate() -> bool:
+    return settings.speakers and importlib.util.find_spec("sherpa_onnx") is not None
+
+
+def _speaker_model(name: str) -> str:
+    import hashlib
+    import tarfile
+    path = settings.data / "models" / "speakers" / name
+    url, sha = SPEAKER_MODELS[name]
+    if not path.exists():
+        import httpx
+        cap, body = 64 << 20, b""  # both files are far smaller; a server that sends more is not the one meant
+        with httpx.stream("GET", url, follow_redirects=True, timeout=httpx.Timeout(120, connect=10)) as r:
+            r.raise_for_status()
+            for part in r.iter_bytes():
+                body += part
+                if len(body) > cap:
+                    raise RuntimeError(f"the speaker model {name} is larger than expected and was not saved")
+        if url.endswith(".tar.bz2"):  # one named member is read out; nothing is unpacked to disk
+            with tarfile.open(fileobj=io.BytesIO(body), mode="r:bz2") as tar:
+                body = tar.extractfile(next(m for m in tar if m.isfile() and m.name.endswith("/model.onnx"))).read(cap)
+        if hashlib.sha256(body).hexdigest() != sha:
+            raise RuntimeError(f"the speaker model {name} did not match its fingerprint and was not saved")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".part")
+        tmp.write_bytes(body)
+        tmp.replace(path)
+    return str(path)
+
+
+@lru_cache
+def _diarizer():
+    import sherpa_onnx as so
+    n = settings.model_threads or 4
+    cfg = so.OfflineSpeakerDiarizationConfig(
+        segmentation=so.OfflineSpeakerSegmentationModelConfig(pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(model=_speaker_model("segmentation.onnx")), num_threads=n),
+        embedding=so.SpeakerEmbeddingExtractorConfig(model=_speaker_model("embedding.onnx"), num_threads=n),
+        clustering=so.FastClusteringConfig(num_clusters=-1, threshold=settings.speaker_threshold), min_duration_on=0.3, min_duration_off=0.5)
+    if not cfg.validate():
+        raise RuntimeError("the speaker models could not be loaded")
+    return so.OfflineSpeakerDiarization(cfg)
+
+
+def speakers(audio) -> list[tuple[float, float, int]]:
+    """[(start seconds, end seconds, speaker number from 0)] for 16 kHz mono samples."""
+    return [(x.start, x.end, x.speaker) for x in _diarizer().process(audio).sort_by_start_time()]
+
+
+def who(start: float, end: float, turns: list[tuple[float, float, int]]) -> int | None:
+    """The speaker who talks longest between start and end."""
+    share: dict[int, float] = {}
+    for a, b, sp in turns:
+        if b > start and a < end:
+            share[sp] = share.get(sp, 0.0) + min(b, end) - max(a, start)
+    return max(share, key=share.get) if share else None
+
+
+def transcribe(data: bytes) -> tuple[list[tuple], dict]:
+    """[(start seconds, end seconds, text, speaker number or None)] and {duration_s, language, speakers}."""
     with _whisper_lock:  # decoding too, so a process holds one decoded recording at a time
         audio = decode_audio(data, settings.transcribe_max_minutes * 60)
         segs, info = _whisper().transcribe(audio, vad_filter=True, condition_on_previous_text=False)  # no carry-over: a misheard passage cannot repeat itself down the recording
         out = [(s.start, s.end, s.text.strip()) for s in segs if s.text.strip()]
-    return out, {"duration_s": round(len(audio) / 16000), "language": info.language}
+        meta = {"duration_s": round(len(audio) / 16000), "language": info.language}
+        if out and can_separate() and time.monotonic() - _speakers_failed[0] > 600:
+            try:
+                turns = speakers(audio)
+                out = [(a, b, t, who(a, b, turns)) for a, b, t in out]
+                meta["speakers"] = len({x[3] for x in out if x[3] is not None})
+            except Exception as e:  # the transcript is still worth having; a model that cannot be fetched is not asked for on every recording
+                _speakers_failed[0] = time.monotonic()
+                meta["speakers_error"] = f"{type(e).__name__}: {e}"[:200]
+    return out, meta
+
+
+MAX_FRAME_SIDE = 4096
+MAX_FRAME_BYTES = 96 << 20
+
+
+def keyframes(data: bytes, limit: int, budget_s: float = 120.0) -> list[tuple[float, bytes]]:
+    """(seconds, PNG) of up to `limit` frames where the picture changes: a new slide or a new screen, not every frame of a
+    face talking. Only key frames are decoded, and only for budget_s seconds."""
+    import av
+    import numpy as np
+    if limit <= 0:
+        return []
+    picked, prev, last, t0, held = [], None, -1e9, time.monotonic(), 0
+    try:
+        with av.open(io.BytesIO(data), metadata_errors="ignore", options=_OPEN) as c:
+            v = next((x for x in c.streams if x.type == "video"), None)
+            if v is None or v.codec_context.name not in VIDEO_CODECS or not 0 < max(v.codec_context.width, v.codec_context.height) <= MAX_FRAME_SIDE:
+                return []
+            v.codec_context.skip_frame = "NONKEY"
+            length = float(c.duration or 0) / 1e6
+            gap = max(4.0, length / (4 * limit))  # at most about 4 x limit candidates, spread over the whole recording
+            for frame in c.decode(v):
+                if time.monotonic() - t0 > budget_s or len(picked) >= 4 * limit + 4:
+                    break
+                t = float(frame.pts * v.time_base) if frame.pts is not None else 0.0
+                if t - last < gap or max(frame.width, frame.height) > MAX_FRAME_SIDE:
+                    continue
+                small = frame.reformat(width=96, height=54, format="gray").to_ndarray().astype(np.int16)
+                # the share of the picture that changed clearly: new text on the same slide background moves a few percent of
+                # it, compression noise none. Found with a real slide video, where an average over the whole picture saw nothing.
+                if prev is None or float((np.abs(small - prev) > 24).mean()) > 0.015:
+                    img = frame.to_image()
+                    img.thumbnail((1600, 1600))
+                    buf = io.BytesIO()
+                    img.save(buf, "PNG")
+                    picked.append((t, buf.getvalue()))
+                    prev, last, held = small, t, held + buf.tell()
+                    if held > MAX_FRAME_BYTES:  # candidates are kept until the end: a film of noise must not fill the memory
+                        break
+    except av.error.FFmpegError:
+        pass  # a damaged file: the frames read so far, thinned like any others
+    return picked[::max(1, -(-len(picked) // limit))][:limit]
 
 
 def stamp(seconds: float) -> str:
@@ -584,21 +710,47 @@ def stamp(seconds: float) -> str:
     return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
-def _media(data: bytes, out: Parsed):
+def _media(data: bytes, out: Parsed, video: bool = False):
     """One passage per WINDOW_S of speech. Its section is the time it starts at ("at 0:12:30"): that is what an answer
-    cites, and what the player seeks to."""
-    segs, out.media = transcribe(data)
+    cites, and what the player seeks to. With more than one speaker, each change of speaker starts a line "Speaker 2: ...".
+    A video also gives its changing frames as pictures at their times, so what a slide shows can be found and cited."""
+    try:
+        segs, out.media = transcribe(data)
+    except ValueError as e:
+        if not video:
+            raise
+        segs, out.media = [], {}  # a screen recording without sound still has its pictures
+        out.warnings.append(str(e))
     out.parser = f"whisper-{settings.transcribe_model}"
-    start, buf = 0.0, []
-    for s0, _, text in segs:
+    if (err := out.media.pop("speakers_error", None)):
+        out.warnings.append(f"Speakers were not told apart ({err})")
+    named = out.media.get("speakers", 0) > 1
+    start, buf, last = 0.0, [], None
+    for s0, _, text, *sp in segs:
         if buf and s0 - start >= WINDOW_S:
             out.elements.append(Element(" ".join(buf), 0, f"at {stamp(start)}"))
-            buf = []
+            buf, last = [], None
         if not buf:
             start = s0
+        if named and sp and sp[0] is not None and sp[0] != last:
+            last = sp[0]
+            text = ("\n" if buf else "") + f"Speaker {last + 1}: {text}"
         buf.append(text)
     if buf:
         out.elements.append(Element(" ".join(buf), 0, f"at {stamp(start)}"))
+    if video and settings.video_frames > 0:
+        try:
+            frames = keyframes(data, settings.video_frames)
+        except Exception as e:
+            frames = []
+            out.warnings.append(f"the pictures of this video were not read ({type(e).__name__})")
+        n = len(out.elements)
+        for t, png in frames:
+            _image(png, out, 0, f"at {stamp(t)}")
+        if len(out.elements) > n:
+            out.media["frames"] = len(out.elements) - n
+            out.media.setdefault("duration_s", round(frames[-1][0]))
+            out.parser += "+frames"
     if not out.elements:
         out.warnings.append("No speech was found in this recording")
 
@@ -625,7 +777,7 @@ def parse(data: bytes, ext: str) -> Parsed:
         out.parser, out.pages = "ocr" + ("+vlm" if providers.settings.vision_model else ""), 1
         _image(data, out)
     elif ext in MEDIA_TYPES:
-        _media(data, out)
+        _media(data, out, MEDIA_TYPES[ext].startswith("video/"))
     elif ext in CODE_EXT:
         out.parser = "code"
         out.elements.append(Element(data.decode("utf-8", errors="replace"), 0, "", "code"))
