@@ -7,6 +7,7 @@ import json
 import math
 import re
 import threading
+import time
 from functools import lru_cache
 
 import httpx
@@ -116,6 +117,92 @@ def rerank(query: str, docs: list[str]) -> list[float]:
         return []
     with _lock:
         return [1 / (1 + math.exp(-max(-30, min(30, s)))) for s in _reranker().rerank(query, docs)]
+
+
+@lru_cache
+def _nli(model: str):
+    """(tokenizer, session, input names, label index) of an entailment model that is published with ONNX weights. `model`
+    is "repo", "repo:file.onnx" or "repo@revision:file.onnx"; the cache is used without the network when it has the files."""
+    import onnxruntime as ort
+    from huggingface_hub import hf_hub_download
+    from tokenizers import Tokenizer
+    name, _, file = model.partition(":")
+    repo, _, rev = name.partition("@")
+
+    def get(f):
+        try:
+            return hf_hub_download(repo, f, revision=rev or None, local_files_only=True)
+        except Exception:
+            try:
+                return hf_hub_download(repo, f, revision=rev or None)
+            except Exception as e:
+                raise RuntimeError(f"could not fetch the model {repo}: {e}") from e
+    with open(get("config.json"), encoding="utf8") as f:
+        labels = {v.lower(): int(k) for k, v in json.load(f)["id2label"].items()}
+    tok = Tokenizer.from_file(get("tokenizer.json"))
+    tok.no_padding()
+    tok.enable_truncation(max_length=512, strategy="only_first")
+    so = ort.SessionOptions()
+    if settings.model_threads > 0:
+        so.intra_op_num_threads = settings.model_threads
+    sess = ort.InferenceSession(get(file or "onnx/model.onnx"), so, providers=["CPUExecutionProvider"])
+    return tok, sess, {i.name for i in sess.get_inputs()}, labels
+
+
+_nli_loaded: set[str] = set()
+_nli_failed: dict[str, float] = {}  # model -> when its load last failed
+_nli_load = threading.Lock()  # one loader: two threads asking at once must not build two 600 MB sessions
+
+
+def _nli_get(model: str):
+    with _nli_load:
+        got = _nli(model)
+    _nli_loaded.add(model)
+    return got
+
+
+def nli_ready(model: str = "") -> bool:
+    """Whether the entailment model is loaded. If not, it is loaded (and on first use downloaded) in the background, so an
+    answer is never held up by a download: until then answers get the word check. A load that failed is tried again
+    after ten minutes, not on every answer."""
+    model = model or settings.nli_model
+    if model in _nli_loaded:
+        return True
+    if time.monotonic() - _nli_failed.get(model, -1e9) > 600 and not _nli_load.locked():
+        def load():
+            try:
+                _nli_get(model)
+            except Exception as e:
+                _nli_failed[model] = time.monotonic()
+                telemetry.log.warning("entailment model %s did not load: %s", model, e)
+        threading.Thread(target=load, daemon=True, name="nli-load").start()
+    return False
+
+
+def nli(pairs: list[tuple[str, str]], model: str = "") -> list[tuple[float, float]]:
+    """(P(the premise entails the hypothesis), P(it contradicts it)) for each (premise, hypothesis). A premise longer
+    than the model reads (512 tokens) is cut at the end, so callers pass passages of a few sentences."""
+    if not pairs:
+        return []
+    import numpy as np
+    tok, sess, inputs, labels = _nli_get(model or settings.nli_model)  # outside the models' lock: a first download must not stall embedding and reranking
+    encs = tok.encode_batch([(p, h) for p, h in pairs])
+    order, out = sorted(range(len(encs)), key=lambda i: len(encs[i].ids)), [None] * len(encs)
+    pad = tok.token_to_id("[PAD]") or 0
+    for b in range(0, len(order), 16):
+        idx = order[b:b + 16]
+        n = max(len(encs[i].ids) for i in idx)
+        feed = {"input_ids": np.array([encs[i].ids + [pad] * (n - len(encs[i].ids)) for i in idx], dtype=np.int64),
+                "attention_mask": np.array([[1] * len(encs[i].ids) + [0] * (n - len(encs[i].ids)) for i in idx], dtype=np.int64)}
+        if "token_type_ids" in inputs:
+            feed["token_type_ids"] = np.array([encs[i].type_ids + [0] * (n - len(encs[i].ids)) for i in idx], dtype=np.int64)
+        with _lock:  # per batch, as embedding does: a long answer or a health report must not hold every other model call
+            z = sess.run(None, feed)[0].astype(np.float64)
+        z = np.exp(z - z.max(axis=1, keepdims=True))
+        z /= z.sum(axis=1, keepdims=True)
+        for i, row in zip(idx, z):
+            out[i] = (float(row[labels["entailment"]]), float(row[labels["contradiction"]]) if "contradiction" in labels else 0.0)
+    return out
 
 
 def est_tokens(text: str) -> int:

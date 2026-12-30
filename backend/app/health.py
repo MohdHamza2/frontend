@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from . import providers, rag, temporal, vectorstore, webhooks
+from . import providers, rag, temporal, trust, vectorstore, webhooks
 from .config import settings
 from .db import ChatSession, Chunk, Document, HealthReport, Message, Org, SessionLocal, Trace, User, Webhook, Workspace, get_db, now, only_one
 from .security import Ctx, audit, signed_in_admin
@@ -84,7 +84,9 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
     docs = {d.id: d for d in db.query(Document).filter_by(org_id=ws.org_id, workspace_id=ws.id, status="ready").order_by(Document.created.desc()).limit(settings.health_max_documents)}
     if len(docs) < 2:
         return [], 0, 0
-    chunks = {c.id: c for c in db.query(Chunk).filter(Chunk.doc_id.in_(docs), Chunk.kind.in_(("text", "table")), Chunk.suspicious.is_(False)).limit(20000) if _NUM.search(c.text)}
+    model = settings.nli_model  # with an entailment model every passage is compared, those that state a figure first
+    rows = db.query(Chunk).filter(Chunk.doc_id.in_(docs), Chunk.kind.in_(("text", "table")), Chunk.suspicious.is_(False)).limit(20000).all()
+    chunks = {c.id: c for c in sorted(rows, key=lambda c: not _NUM.search(c.text)) if model or _NUM.search(c.text)}
     flt = vectorstore.build_filter(ws.org_id, ws.id, None, list(docs))
     found, seen, unsettled, looked = [], set(), [], 0
     t0 = time.monotonic()
@@ -104,6 +106,18 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
                 if key not in seen and key[::-1] not in seen:
                     seen.add(key)
                     found.append({**d, "how": "same sentence, different figures", "similarity": round(h["score"], 3),
+                                  "a": {"doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "page": c.page},
+                                  "b": {"doc_id": o.doc_id, "filename": docs[o.doc_id].filename, "page": o.page}})
+            if not hits and model:
+                try:
+                    k = trust.contradiction(c.text, o.text, model)
+                except Exception as e:  # a model that cannot load: the sentence test and the deep pass still run
+                    log.warning("entailment check skipped: %s: %s", type(e).__name__, e)
+                    model, k = "", {"score": 0.0}
+                if k["score"] >= settings.health_contradiction:
+                    hits = [k]
+                    found.append({"a_text": k["a_text"][:400], "b_text": k["b_text"][:400], "a_values": [], "b_values": [], "how": "read by the entailment model",
+                                  "score": k["score"], "similarity": round(h["score"], 3),
                                   "a": {"doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "page": c.page},
                                   "b": {"doc_id": o.doc_id, "filename": docs[o.doc_id].filename, "page": o.page}})
             if not hits:

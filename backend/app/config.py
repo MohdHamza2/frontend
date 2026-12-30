@@ -51,6 +51,12 @@ class Settings(BaseSettings):
     embed_base_url: str = ""
     sparse_model: str = "Qdrant/bm25"
     rerank_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+    # Entailment model (app/trust.py) that reads each claim of an answer against its sources, as "repo[@revision][:file.onnx]".
+    # The default is 600 MB and takes about 1.7 s for a six-claim answer on 4 threads; ":onnx/model_int8.onnx" after the
+    # same name is 150 MB and three times faster, and less accurate (benchmarks/RESULTS_CLAIMS.md). Empty: word-overlap check.
+    nli_model: str = "onnx-community/ModernBERT-base-nli-ONNX@257f45d1807508f060b054de8bd22ce03640ddd3"
+    nli_support: float = 0.85  # a claim is supported from this calibrated probability up; below, it is shown for checking
+    nli_contradiction: float = 0.9  # a source contradicts a claim from this probability up
 
     # Image search (app/providers.py embed_images): pictures get a CLIP vector of their own, so a question can find a photo,
     # chart or diagram that has no readable text. Off by default: two more models (about 600 MB) and about 0.1 s a picture.
@@ -62,12 +68,16 @@ class Settings(BaseSettings):
     # Needs requirements-audio.txt; without the package the file types are not offered.
     transcribe_model: str = "small"
     transcribe_max_minutes: int = 60  # longer recordings are refused: decoded audio is held in memory (about 6 MB a minute at its peak)
+    speakers: bool = True  # label who speaks ("Speaker 2: ...") when sherpa-onnx is installed (requirements-audio.txt); two models, 32 MB, fetched once
+    speaker_threshold: float = 0.5  # clustering distance: lower hears more speakers, higher merges them
+    video_frames: int = 24  # changing frames of a video read as pictures (OCR, and a caption with VISION_MODEL); 0 reads the sound track only
     # Knowledge health reports (app/health.py)
     health_report_hours: int = 168  # how often a workspace gets a scheduled report, for organizations with a webhook on knowledge.report
     health_max_documents: int = 2000  # newest documents compared for disagreements in one report
     health_max_passages: int = 5000  # passages with figures whose neighbours are looked up
     health_same_topic: float = 0.6  # similarity above which two passages are compared sentence by sentence
     health_same_question: float = 0.82  # similarity above which two refused questions count as the same question
+    health_contradiction: float = 0.9  # entailment-model probability from which two passages are reported as disagreeing
     health_deep_pairs: int = 20  # passage pairs put to the language model in a deep report
     health_budget_s: int = 300  # seconds a report may spend comparing passages; it then reports how far it got
     clip_text_model: str = "Qdrant/clip-ViT-B-32-text"

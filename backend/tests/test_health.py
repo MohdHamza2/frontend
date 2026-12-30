@@ -76,3 +76,18 @@ def test_report_finds_gaps_disagreements_passed_dates_and_outdated_answers(admin
             db.commit()
     for i in (a, b, c, rota2):
         assert admin.delete(f"/documents/{i}").status_code == 200
+
+
+def test_the_entailment_model_finds_a_disagreement_that_is_not_about_a_figure(admin, monkeypatch):
+    from app import providers
+    from app.config import settings
+    up = lambda name, text: admin.upload(name, text.encode(), visibility="org").json()["document_id"]  # noqa: E731
+    a = up("depot_hours_east.md", "Depot opening hours, east site\n\nThe east depot is open to customers on Sundays throughout the year. Collections need a booking reference.\n")
+    b = up("depot_hours_notice.md", "Depot opening hours, notice\n\nThe east depot is closed to customers on Sundays throughout the year. Collections need a booking reference.\n")
+    assert not any({x["a"]["doc_id"], x["b"]["doc_id"]} == {a, b} for x in _report(admin)["conflicts"])  # no figure differs: the sentence test is silent
+    monkeypatch.setattr(settings, "nli_model", "fake")
+    monkeypatch.setattr(providers, "nli", lambda pairs, model="", max_len=512: [(0.0, 0.97 if ("open to" in p and "closed to" in h) or ("closed to" in p and "open to" in h) else 0.01) for p, h in pairs])
+    con = next(x for x in _report(admin)["conflicts"] if {x["a"]["doc_id"], x["b"]["doc_id"]} == {a, b})
+    assert con["how"] == "read by the entailment model" and con["score"] == 0.97 and {"open" in con["a_text"], "open" in con["b_text"]} == {True, False}
+    monkeypatch.setattr(providers, "nli", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("could not fetch the model")))
+    assert isinstance(_report(admin)["conflicts"], list)  # a model that cannot load leaves the rest of the report standing

@@ -12,7 +12,8 @@ TMP = tempfile.mkdtemp(prefix="ragtest_")
 PG, QD = os.environ.get("TEST_DATABASE_URL", ""), os.environ.get("TEST_QDRANT_URL", "")
 for _url in (PG, QD):
     assert not _url or re.search(r"@?(localhost|127\.0\.0\.1)[:/]", _url), "test servers are wiped: refusing a non-local URL"
-os.environ.update(DATA_DIR=TMP, DATABASE_URL=PG, QDRANT_URL=QD, RATE_LIMIT_PER_MIN="100000", VISION_MODEL="", STORAGE_ENCRYPTION_KEY="")
+os.environ.update(DATA_DIR=TMP, DATABASE_URL=PG, QDRANT_URL=QD, RATE_LIMIT_PER_MIN="100000", VISION_MODEL="", STORAGE_ENCRYPTION_KEY="",
+                  NLI_MODEL="")  # the suite checks answers with the word test; tests/test_trust.py covers the entailment model
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "benchmarks")]
 
