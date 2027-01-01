@@ -204,3 +204,15 @@ def test_only_listed_decoders_are_reached_and_every_model_has_a_fingerprint():
     assert parsing.keyframes(clip, 24) == []
     for name, (url, sha) in parsing.SPEAKER_MODELS.items():
         assert url.startswith("https://github.com/k2-fsa/sherpa-onnx/releases/download/") and len(sha) == 64 and int(sha, 16) >= 0, name
+
+
+def test_a_recording_whose_tags_are_not_valid_text_is_still_decoded():
+    pytest.importorskip("av")  # PyAV 18 raises on such a tag unless asked not to; PyAV 19 dropped that argument
+    b = io.BytesIO()
+    with wave.open(b, "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
+        w.writeframes(bytes(32000))
+    tag = b"INAM" + struct.pack("<I", 8) + b"\xff\xfe\xfa bad\x00"
+    raw = bytearray(b.getvalue()[:36] + b"LIST" + struct.pack("<I", 4 + len(tag)) + b"INFO" + tag + b.getvalue()[36:])
+    raw[4:8] = struct.pack("<I", len(raw) - 8)
+    assert len(parsing.decode_audio(bytes(raw), 60)) == 16000
