@@ -139,9 +139,12 @@ def _nli(model: str):
                 raise RuntimeError(f"could not fetch the model {repo}: {e}") from e
     with open(get("config.json"), encoding="utf8") as f:
         labels = {v.lower(): int(k) for k, v in json.load(f)["id2label"].items()}
-    tok = Tokenizer.from_file(get("tokenizer.json"))
-    tok.no_padding()
-    tok.enable_truncation(max_length=512, strategy="only_first")
+    with open(get("tokenizer.json"), encoding="utf8") as f:
+        spec = json.load(f)
+    # set in the file's own terms: tokenizers 1.0 removed no_padding() and enable_truncation()
+    spec["padding"], spec["truncation"] = None, {"direction": "Right", "max_length": 512, "strategy": "OnlyFirst", "stride": 0}
+    tok = Tokenizer.from_str(json.dumps(spec))
+    tok = tok.compile() if hasattr(tok, "compile") else tok  # tokenizers 1.0: only the compiled tokenizer encodes
     so = ort.SessionOptions()
     if settings.model_threads > 0:
         so.intra_op_num_threads = settings.model_threads
@@ -187,16 +190,16 @@ def nli(pairs: list[tuple[str, str]], model: str = "") -> list[tuple[float, floa
         return []
     import numpy as np
     tok, sess, inputs, labels = _nli_get(model or settings.nli_model)  # outside the models' lock: a first download must not stall embedding and reranking
-    encs = tok.encode_batch([(p, h) for p, h in pairs])
-    order, out = sorted(range(len(encs)), key=lambda i: len(encs[i].ids)), [None] * len(encs)
+    encs = [(list(e.ids), list(e.type_ids)) for e in tok.encode_batch([(p, h) for p, h in pairs])]  # lists: 1.0 returns arrays
+    order, out = sorted(range(len(encs)), key=lambda i: len(encs[i][0])), [None] * len(encs)
     pad = tok.token_to_id("[PAD]") or 0
     for b in range(0, len(order), 16):
         idx = order[b:b + 16]
-        n = max(len(encs[i].ids) for i in idx)
-        feed = {"input_ids": np.array([encs[i].ids + [pad] * (n - len(encs[i].ids)) for i in idx], dtype=np.int64),
-                "attention_mask": np.array([[1] * len(encs[i].ids) + [0] * (n - len(encs[i].ids)) for i in idx], dtype=np.int64)}
+        n = max(len(encs[i][0]) for i in idx)
+        feed = {"input_ids": np.array([encs[i][0] + [pad] * (n - len(encs[i][0])) for i in idx], dtype=np.int64),
+                "attention_mask": np.array([[1] * len(encs[i][0]) + [0] * (n - len(encs[i][0])) for i in idx], dtype=np.int64)}
         if "token_type_ids" in inputs:
-            feed["token_type_ids"] = np.array([encs[i].type_ids + [0] * (n - len(encs[i].ids)) for i in idx], dtype=np.int64)
+            feed["token_type_ids"] = np.array([encs[i][1] + [0] * (n - len(encs[i][0])) for i in idx], dtype=np.int64)
         with _nli_lock:  # its own lock, per batch: a health report reading thousands of pairs must not queue search's models behind it
             z = sess.run(None, feed)[0].astype(np.float64)
         z = np.exp(z - z.max(axis=1, keepdims=True))
