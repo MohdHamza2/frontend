@@ -151,6 +151,7 @@ def _nli(model: str):
 
 _nli_loaded: set[str] = set()
 _nli_failed: dict[str, float] = {}  # model -> when its load last failed
+_nli_lock = threading.Lock()  # one entailment batch at a time; measured: sharing _lock made search 3 to 5 times slower during a health report
 _nli_load = threading.Lock()  # one loader: two threads asking at once must not build two 600 MB sessions
 
 
@@ -196,7 +197,7 @@ def nli(pairs: list[tuple[str, str]], model: str = "") -> list[tuple[float, floa
                 "attention_mask": np.array([[1] * len(encs[i].ids) + [0] * (n - len(encs[i].ids)) for i in idx], dtype=np.int64)}
         if "token_type_ids" in inputs:
             feed["token_type_ids"] = np.array([encs[i].type_ids + [0] * (n - len(encs[i].ids)) for i in idx], dtype=np.int64)
-        with _lock:  # per batch, as embedding does: a long answer or a health report must not hold every other model call
+        with _nli_lock:  # its own lock, per batch: a health report reading thousands of pairs must not queue search's models behind it
             z = sess.run(None, feed)[0].astype(np.float64)
         z = np.exp(z - z.max(axis=1, keepdims=True))
         z /= z.sum(axis=1, keepdims=True)

@@ -9,6 +9,7 @@ const ADMIN = { email: process.env.E2E_EMAIL || "", password: process.env.E2E_PA
 test.skip(!ADMIN.email || !ADMIN.password, "set E2E_EMAIL and E2E_PASSWORD");
 
 test("governance, knowledge health, tuning and the as-of date are there for an admin", async ({ page }) => {
+  test.setTimeout(480_000);
   await signIn(page, ADMIN);
 
   await page.goto("/governance");
@@ -18,7 +19,7 @@ test("governance, knowledge health, tuning and the as-of date are there for an a
 
   await page.goto("/knowledge-health");
   await page.getByRole("button", { name: "Run a check now" }).click();
-  await expect(page.getByText(/^Checked /)).toBeVisible({ timeout: 120_000 });
+  await expect(page.getByText(/^Checked /)).toBeVisible({ timeout: 360_000 }); // a large workspace uses the report's whole time budget (300 s)
   for (const tile of ["Questions with no answer", "Possible disagreements", "Documents past a date they state", "Answers whose source changed"])
     await expect(page.getByRole("status").getByText(tile, { exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Documents that may disagree" })).toBeVisible();

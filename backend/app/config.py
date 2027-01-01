@@ -77,7 +77,8 @@ class Settings(BaseSettings):
     health_max_passages: int = 5000  # passages with figures whose neighbours are looked up
     health_same_topic: float = 0.6  # similarity above which two passages are compared sentence by sentence
     health_same_question: float = 0.82  # similarity above which two refused questions count as the same question
-    health_contradiction: float = 0.9  # entailment-model probability from which two passages are reported as disagreeing
+    nli_same_subject: float = 0.5  # share of the shorter text's content words the other must contain before a contradiction counts
+    health_contradiction: float = 0.98  # entailment-model probability from which two passages are reported as disagreeing; 0.9 finds twice as many and was mostly wrong on a real corpus
     health_deep_pairs: int = 20  # passage pairs put to the language model in a deep report
     health_budget_s: int = 300  # seconds a report may spend comparing passages; it then reports how far it got
     clip_text_model: str = "Qdrant/clip-ViT-B-32-text"

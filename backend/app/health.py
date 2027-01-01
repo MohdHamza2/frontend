@@ -83,7 +83,7 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
     test did not settle are also put to the language model. Returns (findings, passages looked at, passages that state a figure)."""
     docs = {d.id: d for d in db.query(Document).filter_by(org_id=ws.org_id, workspace_id=ws.id, status="ready").order_by(Document.created.desc()).limit(settings.health_max_documents)}
     if len(docs) < 2:
-        return [], 0, 0
+        return [], 0, 0, (0, None)
     model = settings.nli_model  # with an entailment model every passage is compared, those that state a figure first
     rows = db.query(Chunk).filter(Chunk.doc_id.in_(docs), Chunk.kind.in_(("text", "table")), Chunk.suspicious.is_(False)).limit(20000).all()
     chunks = {c.id: c for c in sorted(rows, key=lambda c: not _NUM.search(c.text)) if model or _NUM.search(c.text)}
@@ -108,20 +108,32 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
                     found.append({**d, "how": "same sentence, different figures", "similarity": round(h["score"], 3),
                                   "a": {"doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "page": c.page},
                                   "b": {"doc_id": o.doc_id, "filename": docs[o.doc_id].filename, "page": o.page}})
-            if not hits and model:
-                try:
-                    k = trust.contradiction(c.text, o.text, model)
-                except Exception as e:  # a model that cannot load: the sentence test and the deep pass still run
-                    log.warning("entailment check skipped: %s: %s", type(e).__name__, e)
-                    model, k = "", {"score": 0.0}
-                if k["score"] >= settings.health_contradiction:
-                    hits = [k]
-                    found.append({"a_text": k["a_text"][:400], "b_text": k["b_text"][:400], "a_values": [], "b_values": [], "how": "read by the entailment model",
-                                  "score": k["score"], "similarity": round(h["score"], 3),
-                                  "a": {"doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "page": c.page},
-                                  "b": {"doc_id": o.doc_id, "filename": docs[o.doc_id].filename, "page": o.page}})
             if not hits:
                 unsettled.append((h["score"], c, o))
+    # The sentence test above is cheap and has now seen every passage. What time is left goes to the entailment model, most
+    # similar pairs first. Reading as it went, the model used the whole budget on the first 2% of a 5,000-document workspace.
+    on_topic, read, rest = len(unsettled) if model else None, 0, []
+    order = sorted(unsettled, key=lambda x: -x[0]) if model else []
+    for n, (score, c, o) in enumerate(order):
+        if time.monotonic() - t0 > settings.health_budget_s:
+            rest += order[n:]
+            break
+        try:
+            k = trust.contradiction(c.text, o.text, model)
+        except Exception as e:  # a model that cannot load: the sentence test and the deep pass still stand
+            log.warning("entailment check skipped: %s: %s", type(e).__name__, e)
+            rest += order[n:]
+            break
+        read += 1
+        if k["score"] >= settings.health_contradiction:
+            found.append({"a_text": k["a_text"][:400], "b_text": k["b_text"][:400], "a_values": [], "b_values": [], "how": "read by the entailment model",
+                          "score": k["score"], "similarity": round(score, 3),
+                          "a": {"doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "page": c.page},
+                          "b": {"doc_id": o.doc_id, "filename": docs[o.doc_id].filename, "page": o.page}})
+        else:
+            rest.append((score, c, o))
+    if model:
+        unsettled = rest
     if deep:
         from .agent import find_conflicts  # agent imports the tools; only a deep scan needs it
         model = rag.ws_config(ws).get("llm_model") or ""
@@ -135,7 +147,7 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
                                   "how": "read by the language model", "similarity": round(score, 3),
                                   "a": {"doc_id": first.doc_id, "filename": docs[first.doc_id].filename, "page": first.page},
                                   "b": {"doc_id": second.doc_id, "filename": docs[second.doc_id].filename, "page": second.page}})
-    return found[:200], looked, len(chunks)
+    return found[:200], looked, len(chunks), (read, on_topic)
 
 
 # ------------------------------------------------------------------ text that says it has expired
@@ -224,9 +236,10 @@ def duplicates(db: Session, ws: Workspace) -> list[dict]:
 # ------------------------------------------------------------------ the report
 def build(db: Session, ws: Workspace, deep: bool = False) -> dict:
     t0, usage = time.perf_counter(), {}
-    found, looked, with_figures = conflicts(db, ws, deep, usage)
+    found, looked, with_figures, (read, on_topic) = conflicts(db, ws, deep, usage)
     data = {"gaps": gaps(db, ws), "conflicts": found, "expired": expired(db, ws), "outdated_answers": outdated_answers(db, ws), "duplicates": duplicates(db, ws),
-            "scanned": {"documents": db.query(Document).filter_by(workspace_id=ws.id, status="ready").count(), "passages_compared": looked, "passages_with_figures": min(with_figures, settings.health_max_passages), "deep": deep}}
+            "scanned": {"documents": db.query(Document).filter_by(workspace_id=ws.id, status="ready").count(), "passages_compared": looked, "passages_with_figures": min(with_figures, settings.health_max_passages), "deep": deep,
+                        "pairs_read": read, "pairs_on_topic": on_topic}}  # by the entailment model; None when it is off
     data["summary"] = {k: len(data[k]) for k in ("gaps", "conflicts", "expired", "outdated_answers", "duplicates")}
     data["took_ms"] = round((time.perf_counter() - t0) * 1000)
     return data

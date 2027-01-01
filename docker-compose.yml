@@ -28,6 +28,9 @@ x-app: &app
     SPEAKERS: ${SPEAKERS:-true}
     VIDEO_FRAMES: ${VIDEO_FRAMES:-24}
     NLI_MODEL: ${NLI_MODEL-onnx-community/ModernBERT-base-nli-ONNX@257f45d1807508f060b054de8bd22ce03640ddd3}  # empty: word-overlap check only
+    NLI_SUPPORT: ${NLI_SUPPORT:-0.85}
+    NLI_SAME_SUBJECT: ${NLI_SAME_SUBJECT:-0.5}
+    HEALTH_CONTRADICTION: ${HEALTH_CONTRADICTION:-0.98}
     WORKERS_INLINE: "false"  # jobs run in the worker service
     LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:11434/v1}
     LLM_MODEL: ${LLM_MODEL:-qwen3:8b}

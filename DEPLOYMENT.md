@@ -189,7 +189,10 @@ Every answer's claims are read against the cited passages by an entailment model
 
 A claim under `NLI_SUPPORT` (0.85) is shown as "Not confirmed". On public data one such flag in five is a real error and
 two real errors in three are flagged, so it is a prompt to check, not a verdict: `backend/benchmarks/RESULTS_CLAIMS.md`.
-`HEALTH_CONTRADICTION` (0.9) is the score from which two passages are reported as contradicting each other:
+`HEALTH_CONTRADICTION` (0.98) is the score from which two passages are reported as contradicting each other, and
+`NLI_SAME_SUBJECT` (0.5) the share of words they must have in common. The defaults find about one real contradiction in ten
+and are rarely wrong; 0.9 finds twice as many and was mostly wrong on a corpus of separate documents about related things.
+A report on a large workspace uses its whole time budget (`HEALTH_BUDGET_S`, 300 s):
 `backend/benchmarks/RESULTS_CONTRADICTION.md`.
 
 ## MCP endpoint for agents
