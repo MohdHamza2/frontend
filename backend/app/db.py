@@ -364,7 +364,9 @@ _sqlite = settings.db_url.startswith("sqlite")
 # A worker whose host loses power or network says no goodbye. Without keepalive the server keeps its session, and the row
 # locks of its open transaction, for the kernel's two hours, and the job it was indexing cannot be taken over (seen on the
 # Docker stack: 11 minutes and counting). With these the server drops the session about a minute after the client went.
-_KEEPALIVE = "-c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=3"
+# Keepalive covers a server that is waiting to hear from the client; tcp_user_timeout covers one that was sending to it,
+# where the kernel would otherwise retry for about a quarter of an hour (seen in CI: the takeover took over 8 minutes).
+_KEEPALIVE = "-c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 -c tcp_keepalives_count=3 -c tcp_user_timeout=60000"
 engine = create_engine(settings.db_url, pool_pre_ping=True, **({"connect_args": {"check_same_thread": False}} if _sqlite else
                                                                 {"pool_size": settings.db_pool_size, "max_overflow": settings.db_max_overflow,
                                                                  "connect_args": {"options": _KEEPALIVE}}))

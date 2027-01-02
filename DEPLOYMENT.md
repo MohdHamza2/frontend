@@ -480,7 +480,7 @@ Each line names the script that checks it; all were run on Docker Desktop for Wi
 |---|---|
 | Build and start from empty volumes, health checks, migrations, cited answer | `deploy/test/smoke.sh`, `deploy/test/linux_host_check.sh` |
 | A clean Linux Docker engine, a crashed API container, a host reboot | `deploy/test/linux_host_check.sh` |
-| A worker cut off the network and killed while indexing (what a power loss looks like to the database) | `deploy/test/worker_failover.sh`: another worker finished the job 157 s after the kill. It depends on the TCP keepalive the application sets on its PostgreSQL connections (30 s idle, 3 probes 10 s apart); a connection pooler in between must pass the `options` start-up parameter or set the same on its own server connections |
+| A worker cut off the network and killed while indexing (what a power loss looks like to the database) | `deploy/test/worker_failover.sh`: another worker finished the job 157 s after the kill. It depends on the TCP settings the application asks for on its PostgreSQL connections (keepalive: 30 s idle, 3 probes 10 s apart; `tcp_user_timeout` 60 s); a connection pooler in between must pass the `options` start-up parameter or set the same on its own server connections |
 | TLS by ACME, redirect, headers, protocol versions, cookie flags | `deploy/test/tls_check.sh` |
 | Client address behind one proxy and behind two | `deploy/test/proxy_check.sh` |
 | Backup, pruning, damaged backup refused, restore, sessions and keys revoked, a second run refused while one is running | `deploy/test/backup_drill.sh` |

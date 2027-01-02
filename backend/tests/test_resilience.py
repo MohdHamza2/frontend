@@ -191,4 +191,5 @@ def test_the_database_is_told_to_notice_a_client_that_vanished():
     from sqlalchemy import text
     with SessionLocal() as db:  # a dead worker's session, and its row locks, go after about a minute instead of two hours
         assert [db.execute(text(f"show tcp_keepalives_{k}")).scalar() for k in ("idle", "interval", "count")] == ["30", "10", "3"]
+        assert db.execute(text("show tcp_user_timeout")).scalar() in ("60000", "1min")  # and when the server was the one sending
 
