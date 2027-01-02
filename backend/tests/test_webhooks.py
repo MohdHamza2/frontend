@@ -2,13 +2,15 @@
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from sqlalchemy import text, update
 
 from app import connectors, webhooks
-from app.db import SessionLocal, Webhook, WebhookDelivery, now
+from app.db import SessionLocal, Webhook, WebhookDelivery, engine, now
 from test_connectors import fake, loopback, make, page  # noqa: F401  (fake and loopback are fixtures)
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "sdk" / "python"))
@@ -237,3 +239,25 @@ def test_delivery_over_the_real_internet(admin):
     # a redirect is reported as it is, never followed
     assert webhooks._post("https://httpbin.org/redirect-to?url=https%3A%2F%2Fexample.com%2F&status_code=302", b"{}", {}) == 302
     admin.delete(f"/admin/webhooks/{made['id']}")
+
+
+@pytest.mark.skipif(engine.dialect.name != "postgresql", reason="row locks: SQLite has one writer at a time")
+def test_removing_an_endpoint_while_a_delivery_result_is_recorded_does_not_deadlock(admin):
+    with SessionLocal() as db:  # switched off and already failed, so the application's own loop leaves both rows alone
+        h = Webhook(org_id=1, url="https://hooks.example.org/lock-order", events=["document.indexed"], secret="x", enabled=False)
+        db.add(h)
+        db.flush()
+        d = WebhookDelivery(webhook_id=h.id, org_id=1, event="document.indexed", status="failed")
+        db.add(d)
+        db.commit()
+        hid, did = h.id, d.id
+    with SessionLocal() as writer, ThreadPoolExecutor(1) as pool:  # what _deliver writes when a result comes back: the endpoint row, then the delivery row
+        writer.execute(text("SET lock_timeout = '5s'"))
+        writer.execute(update(Webhook).where(Webhook.id == hid).values(last_error="x"))
+        gone = pool.submit(admin.delete, f"/admin/webhooks/{hid}")
+        time.sleep(1.5)  # long enough for the removal to reach the lock it waits on
+        writer.execute(update(WebhookDelivery).where(WebhookDelivery.id == did).values(error="x"))  # deadlocks if the removal holds this row already
+        writer.commit()
+        assert gone.result(timeout=20).status_code == 200
+    with SessionLocal() as db:
+        assert not db.get(Webhook, hid) and not db.get(WebhookDelivery, did)

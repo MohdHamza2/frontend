@@ -82,6 +82,12 @@ Phase F had not been run in the Docker image. Running it there on 5,115 document
 Verified in the image after the fixes: the claim check (model downloaded in 39 s), speaker labels on a real recording, three
 pictures from a slide video with an answer cited to 0:00:16, and the official MCP client.
 
+A sixth problem showed in CI on 2 January 2027 (branch `fix/webhook-delete-deadlock`): on PostgreSQL, removing a webhook while
+the delivery loop recorded a result for it could deadlock, because the two took the endpoint row and the delivery row in
+opposite orders. PostgreSQL ends one of the two, so either the removal answered 500 or that result went unrecorded. It dates
+from the webhooks work, not from Phase F. The removal now takes the endpoint row first. A PostgreSQL test holds the rows the
+way the loop does: it deadlocks without the change and passes with it.
+
 **Limits and what was not done**
 
 - A flag on a claim is right about one time in five on the public set, and a third of wrong claims are not flagged. The
