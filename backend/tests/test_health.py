@@ -71,6 +71,7 @@ def test_report_finds_gaps_disagreements_passed_dates_and_outdated_answers(admin
             assert len(sent) == 1 and sent[0].event == "knowledge.report" and sent[0].payload["summary"]["conflicts"] >= 1 and "question" not in str(sent[0].payload)
     finally:
         with SessionLocal() as db:
+            db.query(Webhook).filter_by(id=hid).with_for_update().all()  # the application's loop may be recording this delivery: same lock order as it
             db.query(WebhookDelivery).filter_by(webhook_id=hid).delete()
             db.query(Webhook).filter_by(id=hid).delete()
             db.commit()

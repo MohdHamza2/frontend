@@ -245,6 +245,9 @@ def switch_hook(hid: int, enabled: bool, request: Request, ctx: Ctx = Depends(re
 def remove_hook(hid: int, request: Request, ctx: Ctx = Depends(require("admin")), db: Session = Depends(get_db)):
     h = _hook(db, ctx, hid)
     url = h.url
+    # the endpoint row first, as _deliver takes them: the other order deadlocks with a delivery whose result is being recorded
+    if not db.query(Webhook.id).filter_by(id=h.id).with_for_update().first():  # removed by someone else in the meantime
+        raise HTTPException(404, "No such webhook")
     db.query(WebhookDelivery).filter_by(webhook_id=h.id).delete(synchronize_session=False)
     db.delete(h)
     db.commit()
