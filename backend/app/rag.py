@@ -4,16 +4,18 @@ query -> classify -> (rewrite | expand | HyDE | decompose) -> dense + sparse -> 
 rerank -> dynamic top-K / abstain -> parent expansion -> cited answer -> citation verification.
 """
 import logging
+import math
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 
 from sqlalchemy.orm import Session
 
 from . import providers, telemetry, trust, vectorstore
 from .config import DEFAULT_RETRIEVAL, settings
-from .parsing import VISUAL_ONLY
-from .db import Chunk, Document, Trace, Workspace
+from .parsing import MEDIA_TYPES, VISUAL_ONLY
+from .db import Chunk, Connector, Document, Trace, Workspace, now
 from .security import Ctx, looks_like_injection
 
 log = logging.getLogger(__name__)
@@ -24,6 +26,7 @@ def parse_when(s):
     return f(s)
 
 ABSTAIN = "I don't have enough evidence in the knowledge base to answer that."
+DEGRADED = "The language model cannot be reached right now, so instead of a written answer here are the passages that match your question most closely:"  # one sentence ending in a colon: verify() does not take it for a claim
 
 
 class Tracer:
@@ -61,8 +64,8 @@ GRAPH_KEEP = 3  # chunks the knowledge graph points to that are kept whatever th
 def ws_config(ws: Workspace, overrides: dict | None = None) -> dict:
     cfg = {**DEFAULT_RETRIEVAL, **(ws.settings or {})}
     for k, v in (overrides or {}).items():
-        if k in DEFAULT_RETRIEVAL and v is not None and type(v) in (type(DEFAULT_RETRIEVAL[k]), int, float, bool):
-            cfg[k] = v
+        if k in DEFAULT_RETRIEVAL and v is not None and type(v) in (type(DEFAULT_RETRIEVAL[k]), int, float, bool) and not (isinstance(v, float) and not math.isfinite(v)):
+            cfg[k] = v  # (NaN and infinity are left out: they cannot be stored with the trace, and an unstored answer is an uncounted one)
     cfg["top_k"], cfg["candidate_k"] = max(1, min(int(cfg["top_k"]), 20)), max(5, min(int(cfg["candidate_k"]), 100))
     when = parse_when((overrides or {}).get("as_of"))
     if when:
@@ -136,6 +139,24 @@ def hyde(q: str, model: str, usage: dict) -> str:
     return providers.chat([{"role": "user", "content": f"Write a short factual passage (3 sentences) that would answer this question, as it might appear in an internal document.\nQuestion: {q}"}], model, max_tokens=160, usage=usage)
 
 
+def _or(call, fallback, span: dict):
+    """A query-shaping step is an improvement, not a requirement: without the model the search runs on the question as asked."""
+    try:
+        return call()
+    except providers.LLMDown as e:
+        log.info("query step skipped: %s", e)
+        span["skipped"] = "the language model could not be reached"
+        return fallback
+
+
+def extractive(query: str, results: list[dict], k: int = 3) -> str:
+    """What is shown when the model cannot write: the passages of the best sources that share most words with the question,
+    word for word, each sentence with its source number so the claim check reads them like any answer."""
+    picks = [(n, trust.closest(query, [r["context"]], k=1)) for n, r in enumerate(results[:k])]  # the ranking is the search's; only the excerpt is chosen here
+    quote = lambda p, n: " ".join(f"{s.strip()} [{n + 1}]" for s in trust._SENT.split(p) if s and s.strip())  # noqa: E731
+    return DEGRADED + "\n\n" + "\n\n".join(quote(got[0][1], n) for n, got in picks if got)
+
+
 def _rrf(lists: list[list[dict]], k: int = 60) -> list[dict]:
     score, best = {}, {}
     for lst in lists:
@@ -159,22 +180,22 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
     q = query
     if history and cfg["rewrite"]:
         with tr.span("rewrite") as s:
-            q = s["query"] = rewrite(query, history, model, tr.usage)
+            q = s["query"] = _or(lambda: rewrite(query, history, model, tr.usage), query, s)
     queries = [q]
     if cfg["decompose"]:
         with tr.span("decompose") as s:
-            queries = s["queries"] = decompose(q, model, tr.usage)
+            queries = s["queries"] = _or(lambda: decompose(q, model, tr.usage), [q], s)
             if q not in queries:
                 queries.insert(0, q)
     if cfg["expand"]:
         with tr.span("expand") as s:
-            s["queries"] = extra = expand(q, model, tr.usage)
+            s["queries"] = extra = _or(lambda: expand(q, model, tr.usage), [], s)
             queries += extra
     out["query"], out["queries"] = q, queries
     hyde_text = None
     if cfg["hyde"]:
-        with tr.span("hyde"):
-            hyde_text = hyde(q, model, tr.usage)
+        with tr.span("hyde") as s:
+            hyde_text = _or(lambda: hyde(q, model, tr.usage), None, s)
 
     as_of = parse_when(cfg.get("as_of"))
     if as_of:  # the versions that stood then, instead of the current ones
@@ -343,7 +364,7 @@ def verify(answer: str, results: list[dict], lexical: bool = False) -> dict:
     its cited source does not support is looked for in the other sources. Without one, or with `lexical`, a cited sentence
     is supported when its content words and every number in it occur in the sources it cites: a heuristic, not entailment."""
     sents, used = [], set()
-    for raw in re.split(r"(?<=[.!?\]])\s+(?=[A-Z\-*\d])|\n+", answer):
+    for raw in re.split(r"(?<=[.!?\]])\s+(?=[A-Z\-*\d])|\n+", trust.unmarked(answer)):  # a time mark copied from a transcript is not a sentence
         raw = raw.strip()
         if not raw:
             continue
@@ -353,7 +374,7 @@ def verify(answer: str, results: list[dict], lexical: bool = False) -> dict:
         if cites:
             used.update(cites)
             # the model is shown each source's file name and section heading, so a sentence may rightly use their words (a table's name)
-            src = _tokens(" ".join(f'{results[n - 1]["context"]} {results[n - 1]["filename"]} {results[n - 1].get("section") or ""}' for n in cites))
+            src = _tokens(" ".join(f'{trust.unmarked(results[n - 1]["context"])} {results[n - 1]["filename"]} {results[n - 1].get("section") or ""}' for n in cites))
             recall = len(toks & src) / max(1, len(toks))
             nums_ok = all(n in src for n in toks if re.fullmatch(r"\d[\d.\-]*", n))
             sents.append({"text": raw, "cites": cites, "supported": recall >= 0.6 and nums_ok, "overlap": round(recall, 2), "_clean": clean})
@@ -384,11 +405,13 @@ def _entail(sents: list[dict], results: list[dict]):
     source is not applied here: on RAGTruth it flagged wrong claims no better than chance (benchmarks/RESULTS_CLAIMS.md)."""
     todo = [s for s in sents if s["cites"] or s.get("_claim")][:40]  # a very long answer: the rest keeps the word check
     everyone = list(range(1, len(results) + 1))
-    text = lambda n: results[n - 1]["context"]  # noqa: E731
+    text = lambda n: trust.unmarked(results[n - 1]["context"])  # noqa: E731
     first = trust.check([(s["_clean"], [text(n) for n in (s["cites"] or everyone)]) for s in todo], model=settings.nli_model)
     for s, g in zip(todo, first):
         pool = s["cites"] or everyone
         s.update(support=trust.support(g["entail"]), contra=round(g["contra"], 3), quote=g["quote"][:400], source=pool[g["source"]] if g["source"] is not None else None)
+        if s["source"] and results[s["source"] - 1]["filename"].rsplit(".", 1)[-1].lower() in MEDIA_TYPES and (at := trust.said_at(results[s["source"] - 1]["context"], s["_clean"], g["quote"])) is not None:
+            s.update(at=at, at_doc=results[s["source"] - 1].get("doc_id"))  # a recording: the moment the supporting words are said
         if g["contra"] >= settings.nli_contradiction and g["entail"] < 0.5:
             s.update(against=pool[g["against"]], against_quote=g["against_quote"][:400])
     # a claim its own citation does not carry may rest on another retrieved source: say which, so the citation can be put right
@@ -414,7 +437,7 @@ def cited_conflicts(ver: dict, results: list[dict], pairs: int = 2) -> list[dict
     out = []
     for a, b in todo:
         try:
-            k = trust.contradiction(results[a - 1]["context"], results[b - 1]["context"], settings.nli_model)
+            k = trust.contradiction(trust.unmarked(results[a - 1]["context"]), trust.unmarked(results[b - 1]["context"]), settings.nli_model)
         except Exception as e:
             log.warning("cited sources were not compared: %s: %s", type(e).__name__, e)
             break
@@ -448,6 +471,29 @@ def similar_images(db: Session, ctx: Ctx, ws: Workspace, image: bytes, limit: in
             for h in hits if (c := chunks.get(h["chunk_id"])) and c.doc_id in docs and can_read(ctx, docs[c.doc_id])]
 
 
-def public_sources(results: list[dict]) -> list[dict]:
+OVERDUE = 3  # a source is overdue when this many of its sync intervals have passed without a sync that worked
+
+
+def source_freshness(db: Session, doc_ids) -> dict[int, dict]:
+    """For the documents a connector keeps in step with a source outside: when that source was last read without an
+    error ("checked"), and "stale" when the copy here may be behind it: "sync_failed" (the last attempt failed) or
+    "overdue" (a scheduled sync has not worked for OVERDUE intervals). Nothing is fetched: it is what the last syncs
+    recorded. A source read only on request has no schedule to be behind, so it gets "checked" alone."""
+    docs = dict(db.query(Document.id, Document.connector_id).filter(Document.id.in_(list(doc_ids)), Document.connector_id.isnot(None)).all()) if doc_ids else {}
+    out, t = {}, now()
+    for c in db.query(Connector).filter(Connector.id.in_(set(docs.values()))) if docs else ():
+        ok = (c.stats or {}).get("ok_at") or (c.last_sync.isoformat() if c.last_sync and c.status != "error" else None)
+        when = datetime.fromisoformat(ok) if ok else None
+        if when and when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)  # SQLite hands times back without a zone
+        stale = ("sync_failed" if c.status == "error" else
+                 "overdue" if c.interval_minutes and (not when or t - when > timedelta(minutes=OVERDUE * c.interval_minutes)) else None)
+        info = {"checked": when.isoformat() if when else None, **({"stale": stale} if stale else {})}
+        out.update({d: info for d, cid in docs.items() if cid == c.id})
+    return out
+
+
+def public_sources(results: list[dict], db: Session | None = None) -> list[dict]:
+    fresh = source_freshness(db, {r["doc_id"] for r in results}) if db else {}
     return [{"n": i, "chunk_id": r["chunk_id"], "doc_id": r["doc_id"], "filename": r["filename"], "version": r.get("version"), "page": r["page"], "section": r["section"],
-             "kind": r["kind"], "text": r["text"], "score": r.get("rerank", r.get("score"))} for i, r in enumerate(results, 1)]
+             "kind": r["kind"], "text": r["text"], "score": r.get("rerank", r.get("score")), **fresh.get(r["doc_id"], {})} for i, r in enumerate(results, 1)]

@@ -85,11 +85,13 @@ def main():
     ap.add_argument("--max-minutes", type=float, default=60)
     ap.add_argument("--embedding", default="embedding.onnx")
     ap.add_argument("--threshold", default="0.5")
+    ap.add_argument("--shard", default="dev-00004.parquet", help="file in data/bench/voxconverse")
+    ap.add_argument("--fold", default="0", help="SPEAKER_MIN_SECONDS values to compare, from one pass over the audio")
     a = ap.parse_args()
     real = parsing._speaker_model
     parsing._speaker_model = lambda name: str(D / "models" / "speakers" / a.embedding) if name == "embedding.onnx" else real(name)
     recs, total = [], 0.0
-    for batch in pq.ParquetFile(D / "bench" / "voxconverse" / "dev-00004.parquet").iter_batches(batch_size=1):
+    for batch in pq.ParquetFile(D / "bench" / "voxconverse" / a.shard).iter_batches(batch_size=1):
         x = batch.to_pylist()[0]
         audio = parsing.decode_audio(x["audio"]["bytes"], 3600)
         recs.append((x["audio"]["path"], audio, list(zip(x["timestamps_start"], x["timestamps_end"], x["speakers"]))))
@@ -100,16 +102,21 @@ def main():
     for th in [float(t) for t in a.threshold.split(",")]:
         settings.speaker_threshold = th
         parsing._diarizer.cache_clear()
-        tot, spent, counts = np.zeros(4), 0.0, []
+        spent, raw = 0.0, []
         for name, audio, ref in recs:
             t0 = time.perf_counter()
-            hyp = parsing.speakers(audio)
+            raw.append(parsing.speakers(audio, 0))
             spent += time.perf_counter() - t0
-            tot += np.array(der(ref, hyp, len(audio) / 16000))
-            counts.append((len({s for _, _, s in ref}), len({s for _, _, s in hyp})))
-        print(json.dumps({"embedding": a.embedding, "threshold": th, "der": round(float(tot[:3].sum() / tot[3]), 4), "missed": round(float(tot[0] / tot[3]), 4),
-                          "false_alarm": round(float(tot[1] / tot[3]), 4), "confusion": round(float(tot[2] / tot[3]), 4), "real_time_factor": round(spent / total, 3),
-                          "speaker_count_exact": sum(r == h for r, h in counts), "speaker_count_within_1": sum(abs(r - h) <= 1 for r, h in counts), "recordings": len(recs)}))
+        for m in [float(x) for x in a.fold.split(",")]:
+            tot, counts = np.zeros(4), []
+            for (name, audio, ref), turns in zip(recs, raw):
+                hyp = parsing.fold(turns, m)
+                tot += np.array(der(ref, hyp, len(audio) / 16000))
+                counts.append((len({s for _, _, s in ref}), len({s for _, _, s in hyp})))
+            print(json.dumps({"shard": a.shard, "embedding": a.embedding, "threshold": th, "min_seconds": m, "der": round(float(tot[:3].sum() / tot[3]), 4), "missed": round(float(tot[0] / tot[3]), 4),
+                              "false_alarm": round(float(tot[1] / tot[3]), 4), "confusion": round(float(tot[2] / tot[3]), 4), "real_time_factor": round(spent / total, 3),
+                              "speaker_count_exact": sum(r == h for r, h in counts), "speaker_count_within_1": sum(abs(r - h) <= 1 for r, h in counts),
+                              "counts_true_found": counts, "recordings": len(recs)}))
 
 
 if __name__ == "__main__":

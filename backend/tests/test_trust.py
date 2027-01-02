@@ -100,9 +100,112 @@ def test_cited_sources_from_different_documents_that_disagree_are_named(model):
 
 def test_two_texts_about_different_things_are_not_a_contradiction(model, monkeypatch):
     from app import providers
-    monkeypatch.setattr(providers, "nli", lambda pairs, model="", max_len=512: [(0.0, 0.97)] * len(pairs))  # the model says "contradiction" to everything
+    asked = []
+    monkeypatch.setattr(providers, "nli", lambda pairs, model="", max_len=512: asked.extend(pairs) or [(0.0, 0.97)] * len(pairs))  # the model says "contradiction" to everything
     a = "Cross-sectional data were collected from subjects of a community cohort study between 2009 and 2010 in the northern district."
     b = "A cross-sectional study was conducted in patients with diabetes recruited from an outpatient clinic of the teaching hospital."
-    assert trust.contradiction(a, b)["score"] == 0.0 and trust.contradiction(a, b, same=0)["score"] == 0.97  # two studies: not the same subject
+    assert trust.contradiction(a, b)["score"] == 0.0 and not asked  # two studies: not the same subject, and the model is not even asked
+    assert trust.contradiction(a, b, same=0)["score"] == 0.97 and asked
     got = trust.contradiction("The east depot is open to customers on Sundays throughout the year.", "The east depot is closed to customers on Sundays throughout the year.")
     assert got["score"] == 0.97 and got["shared"] >= 0.8
+
+
+def test_the_language_model_decides_a_pair_only_when_it_says_same_thing_and_cannot_both_be_true(monkeypatch):
+    from app import providers
+    said = {}
+    monkeypatch.setattr(providers, "chat_json", lambda messages, model="", max_tokens=0, usage=None, timeout=None: said)
+    for reply, want in (({"same": True, "contradict": True}, True), ({"same": False, "contradict": True}, False), ({"same": True, "contradict": False}, False),
+                        ({"same": "true", "contradict": "true"}, False), ({}, False)):  # words are not a yes; an unparseable reply is a no
+        said.clear()
+        said.update(reply)
+        assert trust.confirm("The depot is open on Sundays.", "The depot is closed on Sundays.") is want
+
+    monkeypatch.setattr(providers, "chat_json", lambda *a, **k: ["yes"])  # valid JSON that is not an object
+    assert trust.confirm("a", "b") is False
+
+    def down(*a, **k):
+        raise providers.LLMDown("refused")
+
+    monkeypatch.setattr(providers, "chat_json", down)
+    assert trust.confirm("a", "b") is None
+
+
+def test_a_claim_from_a_recording_is_cited_at_the_moment_it_is_said(model):
+    ctx = "[0:12:30] Welcome to the review. [0:12:41] Stock accuracy was ninety seven percent. [0:12:52] The forklift lease ends in March."
+    plain = "Welcome to the review. Stock accuracy was ninety seven percent. The forklift lease ends in March."
+    assert trust.unmarked(ctx) == plain and trust.unmarked("Table [1] and [12:30] stay") == "Table [1] and [12:30] stay"
+    assert trust.said_at(ctx, "Stock accuracy reached ninety seven percent", plain) == 12 * 60 + 41  # the sentence of the quote nearest the claim
+    assert trust.said_at(ctx, "The forklift lease ends in March", "The forklift lease ends in March.") == 12 * 60 + 52
+    assert trust.said_at(ctx, "anything", "Welcome to the review.") == 12 * 60 + 30
+    assert trust.said_at("No marks in a written page.", "x", "No marks in a written page.") is None and trust.said_at(ctx, "x", "Words that are not there.") is None
+    model(("ninety seven percent", "ninety seven percent", 0.97, 0.01))
+    seen = []
+    real = providers.nli
+    providers.nli = lambda pairs, model="", max_len=512: seen.extend(pairs) or real(pairs)
+    ver = rag.verify("[0:12:41] Stock accuracy was ninety seven percent [1].", [{"context": ctx, "filename": "review.mp3", "section": "at 0:12:30", "doc_id": 7}])
+    s = ver["sentences"][0]
+    assert s["verdict"] == "supported" and s["at"] == 12 * 60 + 41 and s["at_doc"] == 7
+    assert not any("[0:12" in p or "[0:12" in h for p, h in seen) and "[0:12" not in s["quote"]  # the model reads the words, not the marks
+    # a written page that happens to hold something shaped like a mark (a chat log) is not a recording, and its digits prove no figure
+    log = rag.verify("Stock accuracy was ninety seven percent [1].", [{"context": ctx, "filename": "chat_log.md", "section": "", "doc_id": 8}])["sentences"][0]
+    assert "at" not in log and log["verdict"] == "supported"
+    settings.nli_model, keep = "", settings.nli_model
+    try:
+        assert not rag.verify("The lease ends in 41 days [1].", [{"context": ctx, "filename": "review.mp3", "section": "at 0:12:30", "doc_id": 7}])["sentences"][0]["supported"]
+    finally:
+        settings.nli_model = keep
+    assert trust.unmarked("[" + "9" * 5000 + ":00:00] x").startswith("[9")  # not a mark, and no number to overflow
+
+
+def test_a_reliability_cut_is_certified_only_with_enough_evidence():
+    import random
+    assert abs(trust._binom_cdf(2, 10, 0.1) - 0.9298) < 1e-3 and trust._binom_cdf(0, 30, 0.1) < 0.05
+    # 200 answers scored high and all right, 100 scored low and half wrong: the cut falls between the two groups
+    scores = [0.9 + i / 10000 for i in range(200)] + [0.3 + i / 10000 for i in range(100)]
+    wrong = [False] * 200 + [i % 2 == 0 for i in range(100)]
+    got = trust.risk_cut(scores, wrong, target=0.1)
+    assert got and 0.3 < got["cut"] and got["accepted"] >= 200 and got["wrong"] / got["accepted"] <= 0.1
+    assert trust.risk_cut(scores[:15], wrong[:15], 0.1) is None  # fifteen right answers prove nothing about one in ten
+    assert trust.risk_cut(scores[:22], wrong[:22], 0.1)["accepted"] == 22  # twenty-two do, just
+    assert trust.risk_cut([0.5] * 100, [i % 3 == 0 for i in range(100)], 0.1) is None  # a score that separates nothing
+    # the promise itself: over many labelled samples from one population, the true share wrong above the chosen cut
+    # exceeds the target in at most about `doubt` of them
+    rng = random.Random(3)
+    truth = lambda s: rng.random() < (1 - s) * 0.5  # noqa: E731  (an item with score s is wrong with probability (1 - s) / 2)
+    broke = trials = 0
+    for _ in range(200):
+        sc = [rng.random() for _ in range(300)]
+        got = trust.risk_cut(sc, [truth(x) for x in sc], target=0.15, doubt=0.1)
+        if got:
+            trials += 1
+            broke += (1 - (got["cut"] + 1) / 2) * 0.5 > 0.15  # the true share wrong among scores in [cut, 1]
+    assert trials > 150 and broke / trials <= 0.15
+
+
+def test_an_evaluation_run_proposes_cuts_and_a_workspace_marks_answers_below_its_cut(admin, people, monkeypatch):
+    from app import evals
+    rows = [{"answerable": True, "abstained": False, "confidence": 0.9 + i / 1000, "correctness": 1.0, "answer_exact": 0.0} for i in range(60)]  # the judge outranks the text match
+    rows += [{"answerable": True, "abstained": False, "confidence": 0.2 + i / 1000, "answer_exact": float(i % 2)} for i in range(40)]
+    rows += [{"answerable": False, "abstained": False, "confidence": 0.1}, {"answerable": True, "abstained": True, "confidence": None},
+             {"answerable": True, "abstained": False, "confidence": 0.5},
+             {"answerable": True, "abstained": False, "confidence": 0.95, "correctness": 0.5}]  # answered an unanswerable question: wrong; abstained, unmarked, or judged with nothing to compare against: left out
+    got = evals.reliability(rows)
+    cut = got["cuts"]["0.1"]
+    assert got["answers_marked"] == 101 and got["wrong"] == 21 and 0.2 < cut["cut"] < 0.9 and cut["accepted"] >= 60 and cut["wrong"] / cut["accepted"] <= 0.1
+    assert got["cuts"]["0.2"]["accepted"] >= cut["accepted"] >= got["cuts"]["0.05"]["accepted"]  # a looser promise lets more answers through
+    assert evals.reliability([{"answerable": True, "abstained": True}]) is None
+    ws = admin.get("/workspaces").json()[0]
+    assert admin.patch(f"/workspaces/{ws['id']}", json={"settings": {"min_confidence": 1.5}}).status_code == 422
+    assert rag.ws_config(type("W", (), {"settings": {}}), {"min_score": float("nan"), "min_confidence": float("inf"), "top_k": 3}) == {**rag.ws_config(type("W", (), {"settings": {}})), "top_k": 3}
+    assert admin.patch(f"/workspaces/{ws['id']}", json={"settings": {"min_confidence": 0.5}}).status_code == 200
+    try:
+        assert "below_cut" not in admin.ask("How many days of annual leave do employees get?")["final"]  # a quoted sentence: confident
+        # the cut is the workspace's policy: someone who is not an admin cannot ask for an answer without it
+        assert people[0].post("/chat/ask", json={"query": "How many days of annual leave do employees get?", "config": {"min_confidence": 0.0}}).status_code == 403
+        monkeypatch.setattr(rag, "confidence", lambda results, ver: 0.4)
+        low = admin.ask("How many days of annual leave do employees get?")["final"]
+        assert low["below_cut"] == 0.5 and not low["abstained"]
+    finally:
+        assert admin.patch(f"/workspaces/{ws['id']}", json={"settings": {"min_confidence": 0.0}}).status_code == 200
+    assert "below_cut" not in admin.ask("How many days of annual leave do employees get?")["final"]
+

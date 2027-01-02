@@ -12,7 +12,7 @@ from datetime import timedelta
 
 from sqlalchemy import or_
 
-from . import providers, rag
+from . import providers, rag, trust
 from .db import EvalDataset, EvalRun, SessionLocal, User, Workspace, now
 from .security import Ctx
 
@@ -79,6 +79,24 @@ def judge(question: str, expected: str, results: list[dict], answer: str, usage:
     return out
 
 
+def reliability(rows: list[dict]) -> dict | None:
+    """From the answers of a run that can be marked right or wrong (by the judge, else by the expected text; an answer to
+    an unanswerable question is wrong): for each target share of wrong answers, the confidence from which answers can be
+    relied on with 90% certainty (trust.risk_cut). A workspace's "min_confidence" setting takes such a cut."""
+    marked = []
+    for x in rows:
+        if x.get("abstained") or x.get("confidence") is None:
+            continue
+        # only an answer with an expected text can be marked: without one the judge's "correctness" is a placeholder (0.5)
+        ok = None if x.get("answer_exact") is None else x["correctness"] if x.get("correctness") is not None else x["answer_exact"]
+        if not x["answerable"] or ok is not None:
+            marked.append((x["confidence"], not x["answerable"] or ok < 0.5))
+    if not marked:
+        return None
+    scores, wrong = [s for s, _ in marked], [w for _, w in marked]
+    return {"answers_marked": len(marked), "wrong": sum(wrong), "cuts": {str(t): trust.risk_cut(scores, wrong, t) for t in (0.05, 0.1, 0.2)}}
+
+
 def _mean(xs):
     xs = [x for x in xs if x is not None]
     return round(statistics.fmean(xs), 4) if xs else None
@@ -128,6 +146,7 @@ def run_eval(run_id: int, user_id: int, scopes: set[str], via: str):
                 row.update(answer=answer, generation_ms=round((time.perf_counter() - t1) * 1000), abstained=rag.ABSTAIN[:40] in answer,
                            citation_correctness=ver["citation_correctness"], answer_f1=token_f1(answer, item.get("expected", "")) if item.get("expected") else None,
                            answer_exact=contains_expected(answer, item["expected"]) if item.get("expected") else None)
+                row["confidence"] = rag.confidence(results, ver)
                 claims = [x for x in ver["sentences"] if x.get("verdict")]
                 if claims:  # the entailment check ran: the share of the answer's claims its sources support, with no judge model
                     row["claim_support"] = sum(x["verdict"] == "supported" for x in claims) / len(claims)
@@ -146,6 +165,7 @@ def run_eval(run_id: int, user_id: int, scopes: set[str], via: str):
                                                                                           "faithfulness", "answer_relevance", "correctness"]
         ans = [x for x in rows if x["answerable"]]
         metrics = {k: _mean([x.get(k) for x in ans]) for k in keys}
+        metrics["reliability"] = reliability(rows)
         lat = sorted(x["retrieval_ms"] for x in rows)
         cost = providers.cost(usage)
         ok = sum(1 for x in rows if x["abstain_correct"] and (not x["answerable"] or x.get("recall@5", 0) > 0))

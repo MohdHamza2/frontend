@@ -234,6 +234,8 @@ def _clean_settings(s: dict) -> dict:
         out[k] = v
     if out.get("mode", "hybrid") not in ("hybrid", "dense", "sparse") or out.get("chunk_strategy", "auto") not in ("auto", "recursive", "fixed", "semantic", "section", "page"):
         raise HTTPException(422, "Invalid mode or chunk_strategy")
+    if not 0 <= out.get("min_confidence", 0) <= 1:
+        raise HTTPException(422, "min_confidence must be between 0 and 1")
     if not 100 <= out.get("chunk_size", 800) <= 8000:
         raise HTTPException(422, "chunk_size must be between 100 and 8000")
     return out
@@ -642,7 +644,7 @@ class AskIn(BaseModel):
 def _overrides(ctx: Ctx, ws: Workspace, cfg: dict | None) -> dict:
     """Per-request retrieval settings. The quarantine switch and the model are workspace policy: only an admin may deviate."""
     cfg, base = cfg or {}, rag.ws_config(ws)
-    for k in ("exclude_suspicious", "llm_model"):
+    for k in ("exclude_suspicious", "llm_model", "min_confidence"):
         if k in cfg and cfg[k] != base[k] and "admin" not in ctx.scopes:
             raise HTTPException(403, f"Only an admin can change {k} for a request")
     return cfg

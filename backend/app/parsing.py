@@ -525,7 +525,9 @@ def _image(data: bytes, out: Parsed, page: int = 1, section: str = ""):
 
 
 # ------------------------------------------------------------------ audio and video
-WINDOW_S = 45  # a passage of the transcript, and how exact a citation's time is
+WINDOW_S = 45  # a passage of the transcript
+MARK_S = 0  # a time mark "[0:12:47]" goes in front of a line of speech when this long has passed since the last one (0: every line);
+#             a claim is then cited at the mark before the words that support it, not at the start of its passage (app/trust.said_at)
 _whisper_lock = threading.Lock()  # one recording at a time: transcription already uses every core it is given
 
 
@@ -637,9 +639,28 @@ def _diarizer():
     return so.OfflineSpeakerDiarization(cfg)
 
 
-def speakers(audio) -> list[tuple[float, float, int]]:
+def fold(turns: list[tuple[float, float, int]], min_s: float) -> list[tuple[float, float, int]]:
+    """A "speaker" heard for less than min_s seconds in the whole recording is nearly always a short stretch of another
+    voice that the clustering split off. Each of its turns goes to the speaker of the nearest turn in time, and the
+    speakers are numbered again in order of first appearance. (Measured in benchmarks/RESULTS_SPEAKERS.md.)"""
+    total: dict[int, float] = {}
+    for a, b, sp in turns:
+        total[sp] = total.get(sp, 0.0) + b - a
+    keep = {sp for sp, t in total.items() if t >= min_s} or ({max(total, key=total.get)} if total else set())
+    solid = [(a, b, sp) for a, b, sp in turns if sp in keep]
+    gap = lambda a, b, x: max(0.0, x[0] - b, a - x[1])  # noqa: E731
+    out, number = [], {}
+    for a, b, sp in turns:
+        if sp not in keep:
+            sp = min(solid, key=lambda x: gap(a, b, x))[2]
+        out.append((a, b, number.setdefault(sp, len(number))))
+    return out
+
+
+def speakers(audio, min_s: float | None = None) -> list[tuple[float, float, int]]:
     """[(start seconds, end seconds, speaker number from 0)] for 16 kHz mono samples."""
-    return [(x.start, x.end, x.speaker) for x in _diarizer().process(audio).sort_by_start_time()]
+    turns = [(x.start, x.end, x.speaker) for x in _diarizer().process(audio).sort_by_start_time()]
+    return fold(turns, settings.speaker_min_seconds if min_s is None else min_s)
 
 
 def who(start: float, end: float, turns: list[tuple[float, float, int]]) -> int | None:
@@ -732,13 +753,15 @@ def _media(data: bytes, out: Parsed, video: bool = False):
     if (err := out.media.pop("speakers_error", None)):
         out.warnings.append(f"Speakers were not told apart ({err})")
     named = out.media.get("speakers", 0) > 1
-    start, buf, last = 0.0, [], None
+    start, buf, last, marked = 0.0, [], None, None
     for s0, _, text, *sp in segs:
         if buf and s0 - start >= WINDOW_S:
             out.elements.append(Element(" ".join(buf), 0, f"at {stamp(start)}"))
             buf, last = [], None
         if not buf:
             start = s0
+        if not buf or marked is None or s0 - marked >= MARK_S:
+            marked, text = s0, f"[{stamp(s0)}] {text}"
         if named and sp and sp[0] is not None and sp[0] != last:
             last = sp[0]
             text = ("\n" if buf else "") + f"Speaker {last + 1}: {text}"

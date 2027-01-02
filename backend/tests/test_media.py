@@ -59,6 +59,9 @@ def test_passages_carry_the_time_they_start_at(monkeypatch):
     out = parsing.parse(b"x", "mp3")
     assert [e.section for e in out.elements] == ["at 0:00:00", "at 0:00:50", "at 0:01:35"] and out.media["duration_s"] == 110
     assert "ninety seven" in out.elements[0].text and "forklift" in out.elements[1].text
+    assert out.elements[0].text.startswith("[0:00:00] Welcome") and "[0:00:20] Stock accuracy" in out.elements[0].text  # every line says when it is said
+    monkeypatch.setattr(parsing, "MARK_S", 30)
+    assert "[0:00:20]" not in parsing.parse(b"x", "mp3").elements[0].text  # or only every so often
     assert parsing.stamp(3725.9) == "1:02:05"
     monkeypatch.setattr(parsing, "transcribe", lambda data: ([], {"duration_s": 5, "language": "en"}))
     with pytest.raises(ValueError, match="No speech"):
@@ -101,14 +104,21 @@ def test_a_recording_is_answered_from_and_played_by_time(admin, people, outsider
         assert admin.delete(f"/documents/{i}").status_code == 200
 
 
+def test_a_speaker_heard_for_a_moment_is_folded_into_the_nearest_one():
+    turns = [(0.0, 30.0, 0), (30.0, 31.5, 1), (32.0, 60.0, 2), (60.0, 61.0, 3), (61.0, 90.0, 0)]
+    assert parsing.fold(turns, 0) == [(0.0, 30.0, 0), (30.0, 31.5, 1), (32.0, 60.0, 2), (60.0, 61.0, 3), (61.0, 90.0, 0)]
+    assert parsing.fold(turns, 5) == [(0.0, 30.0, 0), (30.0, 31.5, 0), (32.0, 60.0, 1), (60.0, 61.0, 1), (61.0, 90.0, 0)]  # to the voice next to it, numbered again
+    assert parsing.fold([(0.0, 2.0, 4), (2.0, 3.0, 7)], 5) == [(0.0, 2.0, 0), (2.0, 3.0, 0)] and parsing.fold([], 5) == []  # everyone is brief: the longest stays
+
+
 def test_a_change_of_speaker_starts_a_labelled_line(monkeypatch):
     turns = [(0.0, 21.0, 0), (19.0, 45.0, 1), (50.0, 111.0, 0)]
     assert [parsing.who(a, b, turns) for a, b, _ in SPEECH] == [0, 1, 0, 0] and parsing.who(200, 210, turns) is None
     talk = [(a, b, t, parsing.who(a, b, turns)) for a, b, t in SPEECH]
     monkeypatch.setattr(parsing, "transcribe", lambda data: (talk, {"duration_s": 110, "language": "en", "speakers": 2}))
     out = parsing.parse(b"x", "mp3")
-    assert out.elements[0].text == "Speaker 1: Welcome to the quarterly review of the Harbour Lane warehouse. \nSpeaker 2: Stock accuracy was ninety seven percent."
-    assert out.elements[1].text.startswith("Speaker 1: The forklift") and [e.section for e in out.elements] == ["at 0:00:00", "at 0:00:50", "at 0:01:35"]
+    assert out.elements[0].text == "Speaker 1: [0:00:00] Welcome to the quarterly review of the Harbour Lane warehouse. \nSpeaker 2: [0:00:20] Stock accuracy was ninety seven percent."
+    assert out.elements[1].text.startswith("Speaker 1: [0:00:50] The forklift") and [e.section for e in out.elements] == ["at 0:00:00", "at 0:00:50", "at 0:01:35"]
     monkeypatch.setattr(parsing, "transcribe", lambda data: (talk, {"duration_s": 110, "language": "en", "speakers": 1}))
     assert "Speaker" not in parsing.parse(b"x", "mp3").elements[0].text  # one voice needs no label
 

@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     transcribe_max_minutes: int = 60  # longer recordings are refused: decoded audio is held in memory (about 6 MB a minute at its peak)
     speakers: bool = True  # label who speaks ("Speaker 2: ...") when sherpa-onnx is installed (requirements-audio.txt); two models, 32 MB, fetched once
     speaker_threshold: float = 0.5  # clustering distance: lower hears more speakers, higher merges them
+    speaker_min_seconds: float = 5.0  # a speaker heard for less than this in a whole recording is folded into the nearest one (0: off); benchmarks/RESULTS_SPEAKERS.md
     video_frames: int = 24  # changing frames of a video read as pictures (OCR, and a caption with VISION_MODEL); 0 reads the sound track only
     # Knowledge health reports (app/health.py)
     health_report_hours: int = 168  # how often a workspace gets a scheduled report, for organizations with a webhook on knowledge.report
@@ -78,7 +79,9 @@ class Settings(BaseSettings):
     health_same_topic: float = 0.6  # similarity above which two passages are compared sentence by sentence
     health_same_question: float = 0.82  # similarity above which two refused questions count as the same question
     nli_same_subject: float = 0.5  # share of the shorter text's content words the other must contain before a contradiction counts
-    health_contradiction: float = 0.98  # entailment-model probability from which two passages are reported as disagreeing; 0.9 finds twice as many and was mostly wrong on a real corpus
+    health_confirm_floor: float = 0.5  # pairs the entailment model scores from here up are put to the language model, surest first, and reported only if it agrees (0: no second reader)
+    health_confirm_pairs: int = 40  # at most this many such questions to the language model per workspace and hour
+    health_contradiction: float = 0.98  # only without the second reader: the entailment-model score from which a pair is reported. On a real corpus of 5,000 documents that alone reported separate studies as contradictions
     health_deep_pairs: int = 20  # passage pairs put to the language model in a deep report
     health_budget_s: int = 300  # seconds a report may spend comparing passages; it then reports how far it got
     clip_text_model: str = "Qdrant/clip-ViT-B-32-text"
@@ -148,6 +151,7 @@ DEFAULT_RETRIEVAL = {
     "visual": True,  # also search pictures by what they show; only where VISUAL_SEARCH is on
     "graph_two_hop": False,  # also follow the entities the first step leads to (multi-hop questions)
     "graph_resolve": True,  # treat "Dr. Ines Varga", "I. Varga" and "Varga, Ines" as one entity (app/graph.py)
+    "min_confidence": 0.0,  # an answer whose confidence is below this is marked as below the workspace's reliability cut (0: off; an evaluation run proposes values)
     "min_score": 0.002,  # rerank probability below which evidence is dropped (calibrated on benchmarks/, see docs)
     "exclude_suspicious": True,
     "chunk_strategy": "auto",  # auto | recursive | fixed | semantic | section | page

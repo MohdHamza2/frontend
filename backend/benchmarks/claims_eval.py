@@ -167,9 +167,18 @@ def main():
         missing = [int(any(n not in rag._tokens(x["source"]) for n in rag._tokens(x["claim"]) if n[0].isdigit())) for x in test]
         r["with_number_rule"] = {str(t): {k: round(v, 3) for k, v in at([max(v, float(m)) for v, m in zip(p_te, missing)], y, t).items()} for t in (0.15, 0.3, 0.5)}
         r["number_rule_alone"] = {k: round(v, 3) for k, v in at([float(m) for m in missing], y, 0.5).items()}
+        # Learn-then-Test: the cut on "supported" that keeps the share of wrong claims under a target, fitted on the
+        # train split with 90% confidence and then checked on the test split it never saw
+        r["reliability_cut"] = {}
+        for target in (0.05, 0.1, 0.15, 0.2):
+            got = trust.risk_cut([1 - v for v in p_tr], [x["y"] for x in train], target)
+            if got:
+                kept = [t for v, t in zip(p_te, y) if 1 - v >= got["cut"]]
+                got = {**got, "test_accepted": len(kept), "test_share_accepted": round(len(kept) / len(y), 3), "test_share_wrong": round(sum(kept) / max(1, len(kept)), 4)}
+            r["reliability_cut"][str(target)] = got or {"cut": None}
         res[m] = r
         print(m, json.dumps({k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items() if isinstance(v, (int, float, list))}))
-        for k in ("by_task", "answer_level", "operating_points", "operating_points_QA", "with_number_rule", "number_rule_alone"):
+        for k in ("by_task", "answer_level", "operating_points", "operating_points_QA", "with_number_rule", "number_rule_alone", "reliability_cut"):
             print("   ", k, json.dumps({a_: (round(b_, 3) if isinstance(b_, float) else b_) for a_, b_ in r[k].items()}))
     if a.out:
         pathlib.Path(a.out).write_text(json.dumps({"args": vars(a), "n_test": len(test), "results": res}, indent=1))

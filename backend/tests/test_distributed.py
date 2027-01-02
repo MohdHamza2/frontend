@@ -217,6 +217,7 @@ def test_model_calls_are_timed_and_failures_counted(monkeypatch):
     ok, err = count("ok"), count("error")
 
     class Resp:
+        status_code = 200
         def raise_for_status(self): pass
         def json(self): return {"choices": [{"message": {"content": "hi"}}], "usage": {"prompt_tokens": 7, "completion_tokens": 3}}
 
@@ -224,9 +225,14 @@ def test_model_calls_are_timed_and_failures_counted(monkeypatch):
     monkeypatch.setattr(providers.httpx, "post", lambda *a, **k: Resp())
     assert providers.chat([{"role": "user", "content": "x"}], usage={}) == "hi"
     monkeypatch.setattr(providers.httpx, "post", lambda *a, **k: (_ for _ in ()).throw(providers.httpx.ConnectError("down")))
-    with pytest.raises(providers.httpx.ConnectError):
-        providers.chat([{"role": "user", "content": "x"}])
+    down = telemetry.REGISTRY.get_sample_value("llm_unreachable_total") or 0
+    try:
+        with pytest.raises(providers.LLMDown):
+            providers.chat([{"role": "user", "content": "x"}])
+    finally:
+        providers._llm_down_until.clear()  # the pause is for the next callers, not the next test
     assert (count("ok"), count("error")) == (ok + 1, err + 1)
+    assert telemetry.REGISTRY.get_sample_value("llm_unreachable_total") == down + 1
     assert telemetry.REGISTRY.get_sample_value("llm_tokens_total", {"direction": "in"}) == tokens + 7
 
 

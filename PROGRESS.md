@@ -1,6 +1,110 @@
 # Progress
 
-State on 2026-12-30; the newest work is Phase F below, then Phase E. Phase A is branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`; phase B is branch `feat/advanced-rag`, on top of phase A. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
+State on 2027-01-02; the newest work is Phase G below, then Phase F and Phase E. Phase A is branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`; phase B is branch `feat/advanced-rag`, on top of phase A. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
+
+## Phase G: answers that hold up, operations that recover
+
+Branch `feat/trust-and-resilience`, on top of `RAG-PDF` at `636dc67`, 2027-01-02. The survey of sixteen further
+opportunities and what was done with each is the last section of `docs/opportunities.md`.
+
+**Built**
+
+- **The language model is allowed to be down** (`providers.LLMDown`, `rag.extractive`). A plain question is answered by
+  quoting the best passages with their citations under a notice; research, comparison and agent modes say they cannot run.
+  Calls to a model that just failed are refused at once for 30 seconds, per model.
+- **A health report that died is noticed** (`health._reap`): a heartbeat every 20 seconds, failed after 90 seconds of
+  silence or an hour of running. Before, a restart blocked new reports for 45 minutes.
+- **A backup is proved by restoring it** (`deploy/test/restore_check.sh`), into a throwaway stack beside the live one.
+- **Two readers for contradictions** (`trust.confirm`): the entailment model proposes, and a pair is reported only when
+  the language model agrees; at most 40 questions a workspace an hour. The same-subject test now runs before the
+  entailment model, so a report on 5,115 documents got through 14,364 similar pairs where it had read 204.
+- **A clock on every line of a transcript**: a supported claim from a recording is cited at the line that says it.
+- **Brief "speakers" folded into their neighbour** (`parsing.fold`, `SPEAKER_MIN_SECONDS`, 5 s).
+- **A reliability cut with a stated guarantee** (`trust.risk_cut`, Learn-then-Test): an evaluation run proposes the
+  confidence from which at most 5%, 10% or 20% of answers are wrong; a workspace can set one and answers below it are marked.
+- **An answer says when its source could not be checked** (`rag.source_freshness`): cited connector documents carry the
+  time of the last sync that worked and a warning when it failed or is overdue.
+
+**Measured** (details and caveats in `backend/benchmarks/`)
+
+| What | Data | Result |
+|---|---|---|
+| Two readers (`RESULTS_CONTRADICTION.md`) | Public: VitaminC, 300 pairs a label | Contradictions found 25 to 33 of 300; false alarms 2 to 3 of 600 |
+| | Public: WikiContradict, 129 pairs | Fewer: 14 to 4 found |
+| | Public, new: CONFLICTS, 120 questions, 56 with a conflict | Questions flagged rightly 1 to 3, wrongly 2 to 0. Pairwise reading finds little here |
+| | The local stack, 5,115 documents | The entailment model alone: 9 reported, all false. With the language model's agreement required: none |
+| Research mode's conflict finder, measured for the first time | CONFLICTS, same 120 questions | Finds 29 of 56 conflicts and flags 38 of 64 questions that have none |
+| Citation time (`RESULTS_AUDIO.md`) | Public: LibriSpeech, 100 utterances in one recording | Off by a median 18.7 s before, 0.8 s now; found by search 82/100 both ways |
+| Speakers (`RESULTS_SPEAKERS.md`) | Public: VoxConverse test shard, held out, 3 recordings | Speakers found for 22 real: 59 before, 39 now; diarization error 15.9% to 15.5% |
+| Reliability cut (`RESULTS_CLAIMS.md`) | Public: RAGTruth, fitted on train, checked on test | Cut for "at most 5% wrong" passed 62% of test claims with 2.4% wrong; the 10% and 15% cuts also held |
+| Restore check | The local stack's own backup | 5,115 documents, 22,628 passages, 382 accounts back and answering 34 s after the restore began |
+
+Two of these corrected earlier figures. The speaker error reported in phase F (5.3%) was from the shard the threshold
+was chosen on; on held-out recordings it is 15.9%. And "no false contradictions on the stack" held only while a report
+read 204 pairs: reading all 14,364, the entailment model alone reported nine, all false. Requiring the language
+model's agreement removed them and cost recall on passages (WikiContradict 14 to 4). Recall on pages written separately
+about one question is about one conflict in nineteen.
+
+**Not adopted, with the reason**
+
+- A token-level hallucination detector (LettuceDetect): no ONNX export exists, so it needs PyTorch in the image, and its
+  published scores are on RAGTruth, which it was trained on. Not measured here.
+- Letting the language model decide only the pairs the entailment model is unsure of: best on the public sets (50 of
+  VitaminC's 300), but it leaves the entailment model's own false alarms in, and the real corpus had nine.
+- Live search in connected systems at answer time: connectors hold one administrator's token, so results could not be
+  limited to what the asking user may see at the source. The freshness warning is what was built instead.
+
+### Findings in phase G
+
+An independent review of the branch (static; it ran nothing) reported twelve findings. All but two were fixed, each with a test unless noted.
+
+| Severity | Finding | Fix |
+|---|---|---|
+| High | `restore_check.sh` set its clean-up trap before checking that the throwaway project was empty, so a project that already existed (or `CHECK_PROJECT` pointed at the live one) would have been removed with its volumes | The trap that removes the project is set only after the check (not tested by a script; read and run once on the real backup) |
+| High | `min_confidence` could be sent with a request. A non-admin could switch the workspace's cut off, and `NaN` could not be stored with the trace, which would have left that answer uncounted against the quota (not reproduced on PostgreSQL) | Admin-only per request, like the model and the quarantine switch; no per-request number may be NaN or infinite |
+| Medium | One slow call (the agent's own deadline, the second reader's) or one workspace's own model failing paused the model for every tenant | The pause is per model, and a caller's own shorter deadline no longer counts as the model being down |
+| Medium | The throwaway restore stack started a worker, which would sync restored connectors against their real sources and deliver webhooks. The first run on 2 January started one. The stack it restored holds test data only: no webhooks, and connectors only from browser tests with made-up tokens | No worker in the throwaway stack |
+| Medium | The second reader's model calls were not limited | 40 a workspace an hour, however many reports are started |
+| Medium | A heartbeat could write over a report that finished between its read and its write | One guarded statement |
+| Low | A reply from the model that was valid JSON but not an object failed the report | Read as "not confirmed" |
+| Low | The copy of the env file was readable by other users and survived Ctrl-C; the password was a command-line argument | `umask 077`, a signal trap, the password on standard input. The session token is still an argument to curl |
+| Low | Any written page holding something shaped like a time mark got a "listen from there" link; mark digits could satisfy the word check's number test; an unbounded hour field | Only recordings are cited by time; the word check reads the text without marks; at most three digits |
+| Low | An answer judged with no expected text (the judge returns 0.5) counted as right when deriving a reliability cut | Only answers with an expected text are marked |
+| Low | The reason a query step was skipped, which could name the model's host, reached the search explorer | A fixed sentence; the detail goes to the log |
+| Low | A heartbeat proves the process is alive, not that the report is progressing | It stops after an hour, and the report is then reaped. Not fixed: a report hung for less than an hour still blocks a new one |
+
+Not fixed: two reports started in the same instant for one workspace can both run (present before this branch).
+
+### Found by running the branch in the Docker stack (2 January 2027)
+
+The stack (PostgreSQL, Qdrant server, Redis, 5,115 documents) was rebuilt from the branch and the new behaviour was
+exercised on it. Two faults showed that no test had, both older than this branch:
+
+| What happened | Cause | Fix |
+|---|---|---|
+| The job of a killed worker was never taken over: `worker_failover.sh` failed after 8 minutes, and 11 minutes after the kill the job was still held | The dead worker's database session stayed open on the server with a transaction that had locked the job row, so the other worker's claim skipped that row. Nothing told PostgreSQL the client was gone; the kernel's default is to ask after two hours. Ending that session by hand let the other worker take the job 6 seconds later | Every connection now sets TCP keepalive on the server side (30 s idle, 3 probes 10 s apart) and `tcp_user_timeout` (60 s), so a vanished client's session and locks go after about a minute. The drill now cuts the worker off the network before killing it, which is what a power loss looks like. With keepalive alone it passed locally in 157 s and then failed in CI on Linux (over 8 minutes): keepalive does not run while the server has unacknowledged data on the way to the client, and the kernel retries that for about a quarter of an hour. That is what `tcp_user_timeout` bounds. With both, the drill passed in CI on Linux and three times locally (160 to 168 s). The drill also removes the container it cut off: left behind, Docker restarted it with no network |
+| A health report's thread ended with `StaleDataError` | Deleting a document removes its workspace's reports, including one being worked out | The report ends quietly; tested |
+
+Verified on the rebuilt stack:
+
+- **Model outage**: with the model server stopped, a question was answered in 6 s by quoted passages with citations
+  (`degraded: model_unavailable`, citation correctness 1.0, trace saved); the second call was refused by the breaker
+  without a second count in `llm_unreachable_total`; with the server back, written answers returned after the 30 s pause.
+- **Interrupted report**: a report was started and the API container restarted under it. 75 s later the report was
+  marked failed with "Interrupted when the server restarted" and a new one started at once.
+- **Time marks**: a recording indexed before the branch was re-indexed in 49 s; a question about a line marked 0:01:05,
+  in the passage that starts at 0:00:47, got a claim marked supported and cited at 65 s.
+- **Restore check**, with the fixed script (no worker): the stack's newest backup restored and answering in 50 s,
+  5,115 documents, 22,628 passages, 383 accounts; throwaway project and env copy removed; live stack untouched.
+- **Smoke test** passes; **browser tests** 19 passed, 1 skipped (the sign-on provider test needs `PUBLIC_URL`).
+
+- **Contradictions**: the first report on the rebuilt stack listed nine contradictions from the entailment model alone,
+  all of them separate studies (see `RESULTS_CONTRADICTION.md`). After the rule was changed to require the language
+  model's agreement, a report read 3,817 pairs, found 133 likely, asked about 40 and reported none. Its one remaining
+  finding is from the older figure test and is also wrong: two trials' registration numbers.
+
+Not verified on the stack: the reliability cut on a real evaluation run, the freshness warning with a real connector,
+and speaker folding on a recording with several speakers.
 
 ## Phase F: answers that show their evidence
 
@@ -31,7 +135,7 @@ No database migration. New settings: `NLI_MODEL`, `NLI_SUPPORT`, `HEALTH_CONTRAD
 | Calibration | The same, constants fitted on the train split | Expected calibration error 0.365 before, 0.023 after; per answer 0.046 |
 | Contradictions (`RESULTS_CONTRADICTION.md`) | VitaminC, 900 pairs | At the settings used since 2 January: 25 of 300 found (the sentence test: 0), 2 false alarms on 600 hard negatives. First version: 75 and 20 |
 | Contradictions | WikiContradict, 129 pairs | 14 found at the settings used now (first version 35; sentence test 2; the language model 18 of 60 earlier), 0 false alarms on 129 unrelated pairs |
-| Speakers (`RESULTS_SPEAKERS.md`) | VoxConverse, 3 recordings, 33 minutes | Diarization error 5.3%; the speaker count is exact in 1 of 3 |
+| Speakers (`RESULTS_SPEAKERS.md`) | VoxConverse, 3 recordings, 33 minutes | Diarization error 5.3% on the shard the threshold was chosen on (15.9% on a held-out shard, measured in phase G); the speaker count is exact in 1 of 3 |
 
 Decided by measurement: two smaller entailment models were worse than the word check and were not used; the rule "a figure
 must appear in the source" lowered precision and was removed from the model path; a second speaker model had an error rate
@@ -95,7 +199,7 @@ way the loop does: it deadlocks without the change and passes with it.
 - Contradiction recall is about one in ten at the settings used now. A clean health report is still not proof there are none.
 - Speaker counts run high; three English broadcast recordings are a small sample; nobody is named.
 - Not run: a recording longer than three minutes with speakers; non-English audio.
-- A health report interrupted by a restart stays marked as running for 45 minutes and blocks a new one for that time.
+- (Fixed in phase G.) A health report interrupted by a restart stayed marked as running for 45 minutes and blocked a new one for that time.
 - Not built from the survey: risk-controlled abstention, federated search over other MCP servers, a screening classifier
   for injected text, ColBERT reranking, contextual retrieval, query-time graph summaries, a feedback-trained adapter.
 

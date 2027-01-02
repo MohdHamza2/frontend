@@ -524,6 +524,7 @@ def run(conn_id: int, allow_mass_delete: bool = False) -> bool:
         told = ""
         try:
             conn.stats, conn.error, status = sync(db, conn, allow_mass_delete or bool((conn.stats or {}).get("allow_mass_delete"))), "", "idle"
+            conn.stats = {**conn.stats, "ok_at": now().isoformat()}  # kept through later failures: what rag.source_freshness tells a reader
         except Exception as e:
             db.rollback()
             log.warning("connector %s failed: %s", conn_id, e)

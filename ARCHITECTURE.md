@@ -114,6 +114,9 @@ Measured with an open-loop load test before any of this existed: above capacity,
 - **Dependencies fail fast** (`main.dependency_down`). A database or vector-store error becomes 503 with `Retry-After`, not 500. After one failed call to the vector store the next calls fail at once for 5 seconds (`vectorstore.mark_down`) instead of each waiting for a connection, and recovery needs no restart. Against a Qdrant server there is no process-wide lock around queries; the embedded store keeps one because it is not safe for concurrent use.
 - **Connection pool sized to the threads**: the pool (10 + 30) is at least the 40 request threads, so a request never waits for a connection while holding a thread.
 - **Hung jobs**: a job older than `JOB_MAX_SECONDS` (two hours) stops renewing its lease, so another worker takes it over.
+- **A worker that vanishes** (power, network) leaves a database session behind, and with it the row locks of its open transaction; a lease that ran out is not enough while the job row is locked. Every PostgreSQL connection therefore asks the server for TCP keepalive and a limit on unacknowledged data (`db._KEEPALIVE`), so the session is dropped about a minute after the client went and the job can be claimed.
+- **The language model is a dependency like the others** (`providers.LLMDown`). A refused connection, a timeout, a 502, 503 or 504, or a stream cut off mid-answer pauses calls to the model for 30 seconds in that process, so the next requests fail at once instead of each waiting. Retrieval goes on without the steps that need the model (rewriting, expansion, decomposition). A plain question is then answered from the passages themselves: the closest excerpt of each of the three best sources, quoted and cited, under a one-line notice (`rag.extractive`), and the answer record carries `degraded: "model_unavailable"`. Research, comparison and agent modes need the model to reason and say so instead. The trace, the quota count and the claim check are the same as for any answer. `llm_unreachable_total` counts the failures.
+- **A health report that died is noticed** (`health._reap`). A running report writes a heartbeat every 20 seconds; one silent for 90 seconds is marked failed the next time anyone looks (the schedule, the page, a new request), so a restart no longer blocks new reports. Two reports still cannot run at once for one workspace.
 
 ## Observability
 
@@ -187,6 +190,23 @@ Rules these follow:
 - **An MCP client is an API key.** The endpoint refuses browser sessions, runs under the key's scopes, workspace membership,
   document permissions, daily quota and stream limit, and is under the same admission control as chat.
 - **Nothing is applied automatically.** Tuning recommends, health reports list, governance previews.
+- **Two readers have to agree on a contradiction.** The entailment model proposes pairs (from `HEALTH_CONFIRM_FLOOR`,
+  0.5); the language model is asked about the surest first, at most `HEALTH_CONFIRM_PAIRS` per workspace and hour, and
+  only a pair it confirms is reported. Alone, the entailment model reported separate studies on one topic as
+  contradictions however high its score. The passages are sent as quoted data and
+  the reply is read as two booleans, so text in a document can at most change the verdict on its own pair. If the model
+  cannot be reached the report carries on without it.
+- **A recording's transcript carries its own clock.** Every line of speech starts with a mark such as `[0:12:41]`
+  (`parsing._media`). The marks are indexed with the text, stripped before any model reads it (`trust.unmarked`), and used
+  to place a supported claim at the line that says it (`trust.said_at`), so a citation opens the player at that line, not
+  at the start of the passage.
+- **An answer says when its source could not be checked.** For a document a connector keeps in step, each cited source
+  carries the time of the last sync that worked, and a warning when the last sync failed or a scheduled one is three
+  intervals overdue (`rag.source_freshness`). Nothing is fetched at answer time and the connector is not named.
+- **A cut on confidence with a stated guarantee.** `trust.risk_cut` (Learn-then-Test) turns marked answers of an
+  evaluation run into the lowest confidence from which at most 5%, 10% or 20% of answers are wrong, with 90% certainty,
+  or reports that the run cannot support one. An administrator may set one as the workspace's `min_confidence`; answers
+  below it are marked, never hidden.
 
 ## Decisions and their limits
 

@@ -29,3 +29,29 @@ How to read it:
 Also checked by hand in the running app (not part of the script): a 108-second recording uploaded through the API was indexed in
 18 s into three passages; a search for the first words of an utterance that starts at 79 s returned the passage cited "at
 0:00:47"; the document page opened with the player at 47 s and moved to 94 s when the passage "at 0:01:34" was selected.
+
+## A clock on every line (2 January 2027)
+
+Each line of a transcript now starts with the time it is said (`[0:12:41]`). A claim the entailment model finds supported
+by a recording is cited at the mark in front of the line that supports it, not at the start of the 45-second passage.
+
+`python benchmarks/audio_eval.py --n 100 --marks-only`: the same 100 utterances, joined into one recording and transcribed
+once, then laid out three ways. "Off by" is the distance from the time `trust.said_at` gives for an utterance to where the
+utterance really starts. "Found by search" is whether the passage holding the utterance is the nearest one to its words
+for the embedding model, which is what the marks could have hurt.
+
+| Transcript layout | Off by, median | 9 in 10 within | Largest | Found by search |
+|---|---|---|---|---|
+| No marks inside a passage (before) | 18.7 s | 37 s | 42 s | 82 / 100 |
+| A mark every 10 s | 4.9 s | 11 s | 17 s | 82 / 100 |
+| **A mark on every line (used)** | **0.8 s** | **6 s** | **14 s** | **82 / 100** |
+
+Reading it:
+
+- **A citation now lands within a second of the words at the median**, and the marks cost search nothing on this set.
+- The largest errors are utterances the transcriber joined into one long line: the mark is at the start of that line.
+- The test gives `said_at` the utterance's own words. In the product the claim is the answer's sentence and the line is
+  chosen from the entailment model's quote, so a paraphrased claim can land on a neighbouring line. That path is covered by
+  a unit test, not by this measurement.
+- A claim with no entailment verdict (the model switched off, or the word check alone) is still cited at the passage.
+- Recordings indexed before this change have no marks; re-index them to get line-level times.
