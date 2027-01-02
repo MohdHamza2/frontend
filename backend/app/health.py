@@ -19,7 +19,8 @@ from .db import ChatSession, Chunk, Document, HealthReport, Message, Org, Sessio
 from .security import Ctx, audit, signed_in_admin
 
 log = logging.getLogger("health")
-STALE_MIN = 45  # a report still "running" after this is taken to have died; conflicts() itself stops at health_budget_s
+BEAT_S = 20  # a report being worked out says so this often
+STALE_S = 90  # with no word for this long it is taken to have died with its process (a restart, a crash) and can be run again
 router = APIRouter(prefix="/knowledge/health", tags=["knowledge health"])
 EVENT = "knowledge.report"
 
@@ -245,8 +246,44 @@ def build(db: Session, ws: Workspace, deep: bool = False) -> dict:
     return data
 
 
+def _alive(rep: HealthReport) -> bool:
+    last = (rep.data or {}).get("beat")
+    return now() - (datetime.fromisoformat(last) if last else temporal.utc(rep.created)) < timedelta(seconds=STALE_S)
+
+
+def _reap(db: Session, workspace_id: int | None = None):
+    """Reports marked as running that nobody is working out any more: their process was restarted or died."""
+    q = db.query(HealthReport).filter(HealthReport.status == "running")
+    for rep in q.filter(HealthReport.workspace_id == workspace_id) if workspace_id else q:
+        if not _alive(rep):
+            rep.status, rep.error = "failed", "Interrupted when the server restarted. Run it again."
+    db.commit()
+
+
+def _beat(report_id: int, done: threading.Event):
+    while not done.wait(BEAT_S):
+        try:
+            with SessionLocal() as db:
+                rep = db.get(HealthReport, report_id)
+                if not rep or rep.status != "running":
+                    return
+                rep.data = {**(rep.data or {}), "beat": now().isoformat()}
+                db.commit()
+        except Exception as e:  # a missed beat is not worth losing the report for
+            log.warning("health report %s: beat not written: %s", report_id, e)
+
+
 def run(report_id: int, deep: bool = False):
     """In a background thread, or inline from the schedule."""
+    done = threading.Event()
+    threading.Thread(target=_beat, args=(report_id, done), daemon=True, name=f"health-beat-{report_id}").start()
+    try:
+        _run(report_id, deep)
+    finally:
+        done.set()
+
+
+def _run(report_id: int, deep: bool):
     with SessionLocal() as db:
         rep = db.get(HealthReport, report_id)
         try:
@@ -283,10 +320,7 @@ def _scheduled():
         if not mine:
             return
         with SessionLocal() as db:
-            # a report whose process died would otherwise read as being worked out for ever
-            db.query(HealthReport).filter(HealthReport.status == "running", HealthReport.created < now() - timedelta(minutes=STALE_MIN)).update(
-                {"status": "failed", "error": "Interrupted, run it again"}, synchronize_session=False)
-            db.commit()
+            _reap(db)
             orgs = {h.org_id for h in db.query(Webhook).filter_by(enabled=True) if EVENT in (h.events or [])}
             for ws in db.query(Workspace).filter(Workspace.org_id.in_(orgs)) if orgs else []:
                 last = db.query(HealthReport).filter(HealthReport.workspace_id == ws.id, HealthReport.status != "failed").order_by(HealthReport.id.desc()).first()
@@ -310,6 +344,7 @@ def _out(rep: HealthReport | None) -> dict | None:
 def latest(workspace_id: int | None = None, ctx: Ctx = Depends(signed_in_admin), db: Session = Depends(get_db)):
     from .api import get_ws  # api imports ingest, which starts this module's schedule
     ws = get_ws(db, ctx, workspace_id)
+    _reap(db, ws.id)  # so the page says "interrupted" within STALE_S of a restart, not "being worked out"
     reps = db.query(HealthReport).filter_by(org_id=ctx.user.org_id, workspace_id=ws.id).order_by(HealthReport.id.desc()).limit(10).all()
     done = [r for r in reps if r.status == "done"]
     return {"workspace": ws.name, "latest": _out(reps[0]) if reps else None, "last_done": _out(done[0]) if done else None,
@@ -321,8 +356,8 @@ def start(request: Request, workspace_id: int | None = None, deep: bool = False,
     """Start a report. `deep` also puts the closest unsettled passage pairs to the language model (slower)."""
     from .api import get_ws
     ws = get_ws(db, ctx, workspace_id)
-    busy = db.query(HealthReport).filter_by(workspace_id=ws.id, status="running").order_by(HealthReport.id.desc()).first()
-    if busy and temporal.utc(busy.created) > now() - timedelta(minutes=STALE_MIN):
+    _reap(db, ws.id)
+    if db.query(HealthReport).filter_by(workspace_id=ws.id, status="running").count():
         raise HTTPException(409, "A report for this workspace is already being worked out")
     if deep:
         from .security import check_query_quota

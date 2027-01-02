@@ -188,6 +188,7 @@ export function Answer({ turn }: { turn: Turn }) {
 
       {m.trace_id && (
         <div className="flex flex-wrap items-center gap-2 pt-1">
+          {m.degraded && <Badge tone="amber"><AlertTriangle className="w-3 h-3" />Language model unreachable: passages quoted as found</Badge>}
           {m.abstained ? <Badge tone="amber"><ShieldQuestion className="w-3 h-3" />Abstained: insufficient evidence</Badge>
             : <Badge tone={m.confidence >= 0.6 ? "green" : m.confidence >= 0.3 ? "amber" : "red"}>Confidence {(m.confidence * 100).toFixed(0)}%</Badge>}
           {ver?.citation_correctness != null && (

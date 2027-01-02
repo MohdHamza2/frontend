@@ -24,6 +24,7 @@ def parse_when(s):
     return f(s)
 
 ABSTAIN = "I don't have enough evidence in the knowledge base to answer that."
+DEGRADED = "The language model cannot be reached right now, so instead of a written answer here are the passages that match your question most closely:"  # one sentence ending in a colon: verify() does not take it for a claim
 
 
 class Tracer:
@@ -136,6 +137,23 @@ def hyde(q: str, model: str, usage: dict) -> str:
     return providers.chat([{"role": "user", "content": f"Write a short factual passage (3 sentences) that would answer this question, as it might appear in an internal document.\nQuestion: {q}"}], model, max_tokens=160, usage=usage)
 
 
+def _or(call, fallback, span: dict):
+    """A query-shaping step is an improvement, not a requirement: without the model the search runs on the question as asked."""
+    try:
+        return call()
+    except providers.LLMDown as e:
+        span["skipped"] = str(e)
+        return fallback
+
+
+def extractive(query: str, results: list[dict], k: int = 3) -> str:
+    """What is shown when the model cannot write: the passages of the best sources that share most words with the question,
+    word for word, each sentence with its source number so the claim check reads them like any answer."""
+    picks = [(n, trust.closest(query, [r["context"]], k=1)) for n, r in enumerate(results[:k])]  # the ranking is the search's; only the excerpt is chosen here
+    quote = lambda p, n: " ".join(f"{s.strip()} [{n + 1}]" for s in trust._SENT.split(p) if s and s.strip())  # noqa: E731
+    return DEGRADED + "\n\n" + "\n\n".join(quote(got[0][1], n) for n, got in picks if got)
+
+
 def _rrf(lists: list[list[dict]], k: int = 60) -> list[dict]:
     score, best = {}, {}
     for lst in lists:
@@ -159,22 +177,22 @@ def retrieve(db: Session, ctx: Ctx, ws: Workspace, query: str, cfg: dict, tr: Tr
     q = query
     if history and cfg["rewrite"]:
         with tr.span("rewrite") as s:
-            q = s["query"] = rewrite(query, history, model, tr.usage)
+            q = s["query"] = _or(lambda: rewrite(query, history, model, tr.usage), query, s)
     queries = [q]
     if cfg["decompose"]:
         with tr.span("decompose") as s:
-            queries = s["queries"] = decompose(q, model, tr.usage)
+            queries = s["queries"] = _or(lambda: decompose(q, model, tr.usage), [q], s)
             if q not in queries:
                 queries.insert(0, q)
     if cfg["expand"]:
         with tr.span("expand") as s:
-            s["queries"] = extra = expand(q, model, tr.usage)
+            s["queries"] = extra = _or(lambda: expand(q, model, tr.usage), [], s)
             queries += extra
     out["query"], out["queries"] = q, queries
     hyde_text = None
     if cfg["hyde"]:
-        with tr.span("hyde"):
-            hyde_text = hyde(q, model, tr.usage)
+        with tr.span("hyde") as s:
+            hyde_text = _or(lambda: hyde(q, model, tr.usage), None, s)
 
     as_of = parse_when(cfg.get("as_of"))
     if as_of:  # the versions that stood then, instead of the current ones

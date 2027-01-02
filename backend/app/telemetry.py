@@ -27,6 +27,7 @@ STAGE = Histogram("rag_stage_duration_seconds", "Duration of one retrieval or ge
 QUERIES = Counter("rag_queries_total", "Questions and searches by outcome", ["kind", "outcome"])
 LLM = Histogram("llm_request_duration_seconds", "Model provider call duration", ["op", "outcome"], buckets=_SLOW)
 TOKENS = Counter("llm_tokens_total", "Tokens sent to and received from the model provider", ["direction"])
+LLM_DOWN = Counter("llm_unreachable_total", "Calls to the model provider that were refused, timed out or met a 502, 503 or 504")
 BUSY = Counter("requests_refused_busy_total", "Searches and answers refused with 503 because the process was at its limit")
 WEBHOOKS = Counter("webhook_deliveries_total", "Webhook delivery attempts by result", ["outcome"])  # delivered, retry, failed
 SYNCS = Counter("connector_syncs_total", "Connector sync runs by kind of source and result", ["kind", "outcome"])

@@ -111,6 +111,9 @@ def _finish(db, ctx, ws, tr, kind, query, answer, results, cfg, session: ChatSes
     return _ev(type="final", **{k: v for k, v in meta.items() if k != "sources"})
 
 
+NO_MODEL = "The language model cannot be reached, so this cannot be worked out right now. Search and plain questions still work"
+
+
 def _failure(db, tr, ctx, kind, ws_id, query, cfg, e: Exception, what: str) -> str:
     """The full error goes to the trace (admins read it there); the caller gets a reference, not internals such as hosts or paths."""
     ref = ""
@@ -205,7 +208,7 @@ def answer_stream(user_id_ctx: Ctx, ws_id: int, query: str, session_id: str | No
         yield from gen(db, ctx, ws, tr, query, history, cfg, doc_ids, session)
     except Exception as e:
         db.rollback()
-        yield _ev(type="error", content=_failure(db, tr, ctx, mode, ws_id, query, cfg, e, "The request failed"))
+        yield _ev(type="error", content=_failure(db, tr, ctx, mode, ws_id, query, cfg, e, NO_MODEL if isinstance(e, providers.LLMDown) else "The request failed"))
     finally:
         db.close()
 
@@ -227,11 +230,19 @@ def _chat(db, ctx, ws, tr, query, history, cfg, doc_ids, session):
         return
     yield _ev(type="status", stage="Writing a grounded answer")
     parts = []
-    with tr.span("generate", model=cfg.get("llm_model") or providers.settings.llm_model):
-        for delta in providers.chat_stream(rag.build_messages(r["query"], results, history, r["facts"]), cfg.get("llm_model") or "", usage=tr.usage):
-            parts.append(delta)
-            yield _ev(type="content", content=delta)
-    yield _finish(db, ctx, ws, tr, "chat", query, "".join(parts).strip(), results, cfg, session, {"images": r["images"]} if r["images"] else None)
+    extra = {"images": r["images"]} if r["images"] else {}
+    with tr.span("generate", model=cfg.get("llm_model") or providers.settings.llm_model) as s:
+        try:
+            for delta in providers.chat_stream(rag.build_messages(r["query"], results, history, r["facts"]), cfg.get("llm_model") or "", usage=tr.usage):
+                parts.append(delta)
+                yield _ev(type="content", content=delta)
+        except providers.LLMDown as e:
+            if parts:  # half an answer is a failure to report, not something to finish with quotes
+                raise
+            s["degraded"] = str(e)
+            parts, extra = [rag.extractive(r["query"], results)], {**extra, "degraded": "model_unavailable"}
+            yield _ev(type="content", content=parts[0])
+    yield _finish(db, ctx, ws, tr, "chat", query, "".join(parts).strip(), results, cfg, session, extra or None)
 
 
 def _research(db, ctx, ws, tr, query, history, cfg, doc_ids, session):
