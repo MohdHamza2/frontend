@@ -29,8 +29,8 @@ No database migration. New settings: `NLI_MODEL`, `NLI_SUPPORT`, `HEALTH_CONTRAD
 |---|---|---|
 | Claim check (`RESULTS_CLAIMS.md`) | RAGTruth, 2,455 test sentences, 195 hallucinated | AUROC 0.791 against 0.708 for the word check; 0.884 against 0.783 on question answering. At the used threshold: 63% of wrong claims flagged, one flag in five correct |
 | Calibration | The same, constants fitted on the train split | Expected calibration error 0.365 before, 0.023 after; per answer 0.046 |
-| Contradictions (`RESULTS_CONTRADICTION.md`) | VitaminC, 900 pairs | 75 of 300 found (the sentence test: 0), 20 false alarms on 600 hard negatives |
-| Contradictions | WikiContradict, 129 pairs | 35 found (sentence test 2; the language model 18 of 60 earlier), 0 false alarms on 129 unrelated pairs |
+| Contradictions (`RESULTS_CONTRADICTION.md`) | VitaminC, 900 pairs | At the settings used since 2 January: 25 of 300 found (the sentence test: 0), 2 false alarms on 600 hard negatives. First version: 75 and 20 |
+| Contradictions | WikiContradict, 129 pairs | 14 found at the settings used now (first version 35; sentence test 2; the language model 18 of 60 earlier), 0 false alarms on 129 unrelated pairs |
 | Speakers (`RESULTS_SPEAKERS.md`) | VoxConverse, 3 recordings, 33 minutes | Diarization error 5.3%; the speaker count is exact in 1 of 3 |
 
 Decided by measurement: two smaller entailment models were worse than the word check and were not used; the rule "a figure
@@ -67,14 +67,28 @@ An independent read-only review found no critical or high issue. Fixed, each wit
 Checked and found sound: the MCP endpoint's authentication and workspace isolation; evidence quotes come only from
 passages the caller could already read; the health scan stays inside one organization and workspace.
 
+### Found by rebuilding the Docker stack (2 January 2027, branch `fix/pyav-19`)
+
+Phase F had not been run in the Docker image. Running it there on 5,115 documents found four problems, all fixed:
+
+| Problem | Cause | Fix and check |
+|---|---|---|
+| Every audio and video upload failed | The image build pulled PyAV 19, which removed an argument the decoder passed; local tests ran on PyAV 18 | The argument is passed only where it exists. Media tests pass on 18 and 19.2; a real recording and a slide video were indexed in the image |
+| Search 3 to 5 times slower while a health report ran (0.65 s to 2.4 to 5 s) | The entailment model shared one lock with the search models | Its own lock. Measured again during a report: search 0.7 to 1.2 s |
+| A health report compared 88 of 5,000 passages | The model read pairs as it went and used the whole time budget | The exact test runs over everything first; the model gets the time left, most similar pairs first. Now 5,000 of 5,000, plus 229 pairs read |
+| The contradictions it reported on this corpus were wrong (separate studies on one topic) | The public sets only pair texts about the same thing | A same-subject condition and a score threshold of 0.98. Recall on the public sets fell from about 26% to about 10%; precision on VitaminC rose from 79% to 93%; a report on the stack now reports none from the model |
+
+Verified in the image after the fixes: the claim check (model downloaded in 39 s), speaker labels on a real recording, three
+pictures from a slide video with an answer cited to 0:00:16, and the official MCP client.
+
 **Limits and what was not done**
 
 - A flag on a claim is right about one time in five on the public set, and a third of wrong claims are not flagged. The
   calibration comes from another kind of text; it has not been checked on a deployment's own answers.
-- Contradiction recall is about a quarter. A clean health report is still not proof there are none.
+- Contradiction recall is about one in ten at the settings used now. A clean health report is still not proof there are none.
 - Speaker counts run high; three English broadcast recordings are a small sample; nobody is named.
-- Not run: any of this in the Docker image (the stack on port 3100 runs the code from before this branch); a recording
-  longer than three minutes with speakers; CI before the pull request.
+- Not run: a recording longer than three minutes with speakers; non-English audio.
+- A health report interrupted by a restart stays marked as running for 45 minutes and blocks a new one for that time.
 - Not built from the survey: risk-controlled abstention, federated search over other MCP servers, a screening classifier
   for injected text, ColBERT reranking, contextual retrieval, query-time graph summaries, a feedback-trained adapter.
 

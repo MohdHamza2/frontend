@@ -96,3 +96,13 @@ def test_cited_sources_from_different_documents_that_disagree_are_named(model):
     assert len(got) == 1 and (got[0]["a"], got[0]["b"]) == (1, 2) and "30 days" in got[0]["a_value"] and "45 days" in got[0]["b_value"]
     assert rag.cited_conflicts(ver, [a, {**b, "doc_id": 1}]) == []  # two passages of one document are not two sources
     assert rag.cited_conflicts(rag.verify("Invoices are payable within 30 days [1].", [a, b], lexical=True), [a, b]) == []
+
+
+def test_two_texts_about_different_things_are_not_a_contradiction(model, monkeypatch):
+    from app import providers
+    monkeypatch.setattr(providers, "nli", lambda pairs, model="", max_len=512: [(0.0, 0.97)] * len(pairs))  # the model says "contradiction" to everything
+    a = "Cross-sectional data were collected from subjects of a community cohort study between 2009 and 2010 in the northern district."
+    b = "A cross-sectional study was conducted in patients with diabetes recruited from an outpatient clinic of the teaching hospital."
+    assert trust.contradiction(a, b)["score"] == 0.0 and trust.contradiction(a, b, same=0)["score"] == 0.97  # two studies: not the same subject
+    got = trust.contradiction("The east depot is open to customers on Sundays throughout the year.", "The east depot is closed to customers on Sundays throughout the year.")
+    assert got["score"] == 0.97 and got["shared"] >= 0.8

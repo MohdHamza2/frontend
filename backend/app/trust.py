@@ -67,20 +67,31 @@ def check(claims: list[tuple[str, list[str]]], k: int = 3, size: int = 3, model:
     return out
 
 
-def contradiction(a: str, b: str, model: str = "", per_side: int = 4) -> dict:
+def contradiction(a: str, b: str, model: str = "", per_side: int = 4, same: float | None = None) -> dict:
     """How strongly two passages contradict each other. The sentences of each that share most words with the other are
-    read against the closest part of it; the strongest contradiction comes back with the two pieces of text behind it."""
+    read against the closest part of it; the strongest contradiction comes back with the two pieces of text behind it.
+
+    An entailment model takes for granted that both texts describe the same thing. Two studies, two sites or two years
+    do not, and it calls their differences contradictions. So a reading counts only when at least `same` of the content
+    words of the shorter text are in the other (settings.nli_same_subject; measured in benchmarks/RESULTS_CONTRADICTION.md)."""
+    from .rag import _STOP  # rag imports this module
+    same = settings.nli_same_subject if same is None else same
     claims, sides = [], []
     for x, y, side in ((a, b, "b"), (b, a, "a")):  # sentences of y, read against x
         wx = _words(x)
         ranked = sorted(((len(_words(s) & wx), s.strip()) for s in _SENT.split(y) if s and len(_words(s)) >= 4), reverse=True)[:per_side]
         claims += [(s, [x]) for n, s in ranked if n >= 3]
         sides += [side for n, _ in ranked if n >= 3]
-    best = max(zip(check(claims, k=1, model=model), claims, sides), key=lambda g: g[0]["contra"], default=None)
+    read = []
+    for g, (sent, _), side in zip(check(claims, k=1, model=model), claims, sides):
+        ws, wq = _words(sent) - _STOP, _words(g["against_quote"] or "") - _STOP
+        read.append((g["contra"], len(ws & wq) / max(1, min(len(ws), len(wq))), sent, side, g["against_quote"] or ""))
+    best = max((r for r in read if r[1] >= same), key=lambda r: r[0], default=None)
     if not best:
-        return {"score": 0.0, "a_text": "", "b_text": ""}
-    g, (sent, _), side = best
-    return {"score": round(g["contra"], 3), "a_text": sent if side == "a" else g["against_quote"], "b_text": sent if side == "b" else g["against_quote"]}
+        return {"score": 0.0, "a_text": "", "b_text": "", "read": [(round(r[0], 3), round(r[1], 3)) for r in read]}
+    score, shared, sent, side, quote = best
+    return {"score": round(score, 3), "shared": round(shared, 3), "a_text": sent if side == "a" else quote, "b_text": sent if side == "b" else quote,
+            "read": [(round(r[0], 3), round(r[1], 3)) for r in read]}
 
 
 def _fit(kind: str, p: float, model: str) -> float:

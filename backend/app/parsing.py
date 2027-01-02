@@ -544,6 +544,13 @@ _AUDIO_CODECS = "aac,mp3,mp3float,vorbis,libvorbis,opus,libopus,flac,alac,pcm_s1
 _OPEN = {"format_whitelist": _CONTAINERS, "codec_whitelist": _AUDIO_CODECS + "," + ",".join(sorted(VIDEO_CODECS))}
 
 
+def _av_open(data: bytes):
+    import av
+    # PyAV 19 dropped open(metadata_errors=) and no longer raises on tags that are not valid text; before it, ask for that
+    tags = {"metadata_errors": "ignore"} if int(av.__version__.split(".")[0]) < 19 else {}
+    return av.open(io.BytesIO(data), options=_OPEN, **tags)
+
+
 def decode_audio(data: bytes, max_s: int):
     """The sound track as 16 kHz mono samples. Stops as soon as the recording runs past max_s, so a small file that
     unpacks to days of silence costs a bounded amount of memory. A header's stated length is not trusted."""
@@ -552,7 +559,7 @@ def decode_audio(data: bytes, max_s: int):
     parts, n, cap = [], 0, max_s * 16000
     too_long = ValueError(f"Recordings longer than {max_s // 60} minutes are not transcribed (TRANSCRIBE_MAX_MINUTES)")
     try:
-        with av.open(io.BytesIO(data), metadata_errors="ignore", options=_OPEN) as c:
+        with _av_open(data) as c:
             stream = next((s for s in c.streams if s.type == "audio"), None)
             if stream is None:
                 raise ValueError("This file has no sound track to transcribe")
@@ -675,7 +682,7 @@ def keyframes(data: bytes, limit: int, budget_s: float = 120.0) -> list[tuple[fl
         return []
     picked, prev, last, t0, held = [], None, -1e9, time.monotonic(), 0
     try:
-        with av.open(io.BytesIO(data), metadata_errors="ignore", options=_OPEN) as c:
+        with _av_open(data) as c:
             v = next((x for x in c.streams if x.type == "video"), None)
             if v is None or v.codec_context.name not in VIDEO_CODECS or not 0 < max(v.codec_context.width, v.codec_context.height) <= MAX_FRAME_SIDE:
                 return []

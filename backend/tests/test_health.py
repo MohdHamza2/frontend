@@ -86,8 +86,8 @@ def test_the_entailment_model_finds_a_disagreement_that_is_not_about_a_figure(ad
     b = up("depot_hours_notice.md", "Depot opening hours, notice\n\nThe east depot is closed to customers on Sundays throughout the year. Collections need a booking reference.\n")
     assert not any({x["a"]["doc_id"], x["b"]["doc_id"]} == {a, b} for x in _report(admin)["conflicts"])  # no figure differs: the sentence test is silent
     monkeypatch.setattr(settings, "nli_model", "fake")
-    monkeypatch.setattr(providers, "nli", lambda pairs, model="", max_len=512: [(0.0, 0.97 if ("open to" in p and "closed to" in h) or ("closed to" in p and "open to" in h) else 0.01) for p, h in pairs])
+    monkeypatch.setattr(providers, "nli", lambda pairs, model="", max_len=512: [(0.0, 0.99 if ("open to" in p and "closed to" in h) or ("closed to" in p and "open to" in h) else 0.01) for p, h in pairs])
     con = next(x for x in _report(admin)["conflicts"] if {x["a"]["doc_id"], x["b"]["doc_id"]} == {a, b})
-    assert con["how"] == "read by the entailment model" and con["score"] == 0.97 and {"open to" in con["a_text"], "open to" in con["b_text"]} == {True, False}  # "open to": the titles say "opening"
+    assert con["how"] == "read by the entailment model" and con["score"] == 0.99 and {"open to" in con["a_text"], "open to" in con["b_text"]} == {True, False}  # "open to": the titles say "opening"
     monkeypatch.setattr(providers, "nli", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("could not fetch the model")))
     assert isinstance(_report(admin)["conflicts"], list)  # a model that cannot load leaves the rest of the report standing
