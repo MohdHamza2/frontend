@@ -113,6 +113,18 @@ def _finish(db, ctx, ws, tr, kind, query, answer, results, cfg, session: ChatSes
     return _ev(type="final", **{k: v for k, v in meta.items() if k != "sources"})
 
 
+def answer_once(db, ctx, ws, query: str, cfg: dict, doc_ids: list[int] | None = None, kind: str = "chat", system: str = rag.SYSTEM) -> dict:
+    """One answer with no conversation around it: retrieval under the caller's permissions, the model, the claim check and
+    a trace. A grid cell and a standing question are each one of these. A model that is down raises providers.LLMDown."""
+    tr = rag.Tracer()
+    r = rag.retrieve(db, ctx, ws, query, cfg, tr, doc_ids)
+    results, answer = r["results"], rag.ABSTAIN
+    if results:
+        with tr.span("generate", model=cfg.get("llm_model") or providers.settings.llm_model):
+            answer = providers.chat(rag.build_messages(r["query"], results, None, r["facts"], system=system), cfg.get("llm_model") or "", usage=tr.usage).strip()
+    return {"answer": answer, "results": results, **_finish(db, ctx, ws, tr, kind, query, answer, results, cfg, None)}
+
+
 NO_MODEL = "The language model cannot be reached, so this cannot be worked out right now. Search and plain questions still work"
 
 

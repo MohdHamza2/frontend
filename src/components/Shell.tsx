@@ -1,5 +1,5 @@
 "use client";
-import { Activity, BarChart3, Bot, FlaskConical, GitCompare, Fingerprint, HeartPulse, KeyRound, LayoutDashboard, Library, LogOut, MessageSquare, Plug, Search, Settings, ShieldAlert, ShieldCheck, Telescope } from "lucide-react";
+import { Activity, BarChart3, BellRing, Bot, FlaskConical, GitCompare, Fingerprint, HeartPulse, KeyRound, LayoutDashboard, Library, LogOut, MessageSquare, Plug, Search, Settings, ShieldAlert, ShieldCheck, Table2, Telescope } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect } from "react";
@@ -9,7 +9,7 @@ import { cx } from "./ui";
 
 const NAV = [
   ["Overview", [["/", "Dashboard", LayoutDashboard], ["/knowledge", "Knowledge base", Library]]],
-  ["Ask", [["/chat", "Chat", MessageSquare], ["/research", "Research", Telescope], ["/compare", "Compare", GitCompare], ["/search", "Search explorer", Search]]],
+  ["Ask", [["/chat", "Chat", MessageSquare], ["/research", "Research", Telescope], ["/compare", "Compare", GitCompare], ["/search", "Search explorer", Search], ["/grid", "Document grid", Table2], ["/watches", "Standing questions", BellRing]]],
   ["Quality", [["/evals", "Evaluation studio", FlaskConical], ["/analytics", "Analytics", BarChart3], ["/traces", "Traces", Activity], ["/knowledge-health", "Knowledge health", HeartPulse, "admin"]]],
   ["Manage", [["/settings", "Models & retrieval", Settings], ["/integrations", "Integrations", KeyRound], ["/connectors", "Connectors", Plug, "admin"], ["/identity", "Identity", Fingerprint, "admin"], ["/governance", "Governance", ShieldAlert, "admin"], ["/admin", "Admin & security", ShieldCheck, "admin"]]],
 ] as const;

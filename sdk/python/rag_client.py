@@ -162,3 +162,27 @@ class RagClient:
             elif e["type"] == "error":
                 raise RagError(500, e.get("content", "the request failed"))
         return a
+
+    def grid(self, doc_ids: list[int], questions: list[str], *, name: str = "", workspace_id: int | None = None, wait: bool = True, timeout: float = 3600) -> dict:
+        """Asks every question of every document, each answered from that document alone. Returns the grid: `rows`, one per
+        document, each with a cell per question (answer, page, quote, verdict; `abstained` when the document does not say).
+        By default waits until every cell is filled; raises RagError if the grid fails or does not finish in time."""
+        g = self._send("POST", "/grids", json={"name": name, "workspace_id": workspace_id, "doc_ids": doc_ids, "columns": questions}).json()
+        end = time.monotonic() + timeout
+        while wait and g["status"] == "running":
+            if time.monotonic() > end:
+                raise RagError(504, f"the grid did not finish in {timeout:.0f} s ({g['done']} of {g['total']} cells)")
+            time.sleep(1)
+            g = self._send("GET", f"/grids/{g['id']}").json()
+        if g["status"] == "failed":
+            raise RagError(502, g["error"])
+        return g
+
+    def watch(self, question: str, *, every_hours: int = 24, workspace_id: int | None = None) -> dict:
+        """Keeps a question current: it is asked again every `every_hours` and a change is recorded when the passages the
+        answer rests on, or its figures, differ. The organization's webhooks receive `watch.changed`."""
+        return self._send("POST", "/watches", json={"question": question, "every_hours": every_hours, "workspace_id": workspace_id}).json()
+
+    def watches(self, workspace_id: int | None = None) -> list[dict]:
+        """This key's standing questions with their current answer, sources and recorded changes."""
+        return self._send("GET", "/watches", params={"workspace_id": workspace_id} if workspace_id else None).json()

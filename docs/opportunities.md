@@ -85,7 +85,28 @@ checked" means the claim rests on a page that was not opened or a licence that w
 | 15 | A retrieval filter for poisoned passages (TrustRAG-style) | Paper abstract only | Not built; the injection benchmark showed the answering model already ignores planted instructions on the sets tried |
 | 16 | Larger guard models (Granite Guardian 8B, Bespoke-MiniCheck 7B) | Model cards | Ruled out: too large to run beside the answering model on a CPU host |
 
-What this round adds: a cut on confidence with a guarantee that was checked on held-out data, a warning when the source
+## Fourth survey, 2 January 2027 (evening)
+
+A short round: two searches on what enterprise retrieval products shipped in 2026, one on grids over documents, one on
+questions that are re-asked. Search summaries were read, not the pages behind them, except where a row says otherwise.
+
+| # | Opportunity | Evidence read | Status |
+|---|---|---|---|
+| 1 | The same questions asked of many documents, a cell per document and question | Search summary of Harvey's review-tables documentation: a row per document, a column per question, each cell with its answer, citations and a verification status. Hebbia's Matrix was searched for and not found | Built (`grids.py`): each cell carries the claim check's verdict and the page |
+| 2 | A question asked again on a schedule, reporting only a change of evidence | Search summary: a third-party script does this for public assistants; nothing found that a knowledge platform ships it, which a single search does not establish | Built (`watches.py`) |
+| 3 | A fair order for the indexing queue across organizations | Own limitation, listed since phase A | Built (`ingest.claim`): least busy organization first |
+| 4 | Agent memory kept as separate networks of facts, experiences and beliefs (Hindsight) | Search summary of a vendor article; its accuracy figure is the vendor's | Not built: conversations keep their history, and nothing here measures what a long-term memory would add |
+| 5 | An agent with search, find, open and summarize tools over existing search (Microsoft's AgenticRAG paper) | Search summary of the abstract | Not built: the agent mode has retrieval, table and calculator tools; no benchmark here separates the two designs |
+| 6 | Several files grouped into one row of a grid (an agreement with its amendments) | Search summary of Harvey's documentation | Not built: a row is one document |
+| 7 | Locking a checked cell so it does not change | Search summary of Harvey's platform page | Not needed: a grid is a snapshot and is never re-run in place |
+| 8 | Permission check of the document list in SQL | Own limitation | Not built: the check intersects two JSON lists, which SQLite and PostgreSQL express differently |
+| 9 | Evaluation runs moved to the worker queue | Own limitation | Not built: jobs are tied to a document; a run still fails when its replica restarts |
+| 10 | Object storage for files, to leave one host | Own limitation | Not built |
+
+What this round adds is two ways of keeping answers rather than reading them once, with the rules that makes necessary
+(`ARCHITECTURE.md`, "Answers that are kept").
+
+What the third round added: a cut on confidence with a guarantee that was checked on held-out data, a warning when the source
 behind a citation could not be checked, citations at the line of a recording, and cited answers while the language model
 is down. Whether other products do these was not researched this round.
 

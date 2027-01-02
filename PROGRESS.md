@@ -1,6 +1,73 @@
 # Progress
 
-State on 2027-01-02; the newest work is Phase G below, then Phase F and Phase E. Phase A is branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`; phase B is branch `feat/advanced-rag`, on top of phase A. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
+State on 2027-01-02; the newest work is Phase H below, then Phase G, Phase F and Phase E. Phase A is branch `feat/production-readiness` (pull request 3), on top of `RAG-PDF` at `a0c3a23`; phase B is branch `feat/advanced-rag`, on top of phase A. Everything below was run on one Windows 11 laptop (20 logical cores, 32 GB RAM, Docker Desktop with 15 GB) and, for the CI jobs, on GitHub's Ubuntu runners. Nothing has run on a server of its own, with a certificate from a public authority, or under load for longer than a few minutes.
+
+## Phase H: answers that are kept
+
+Branch `feat/grid-and-watches`, on top of `RAG-PDF` at `862d106`, 2027-01-02. The short survey behind it is the fourth
+section of `docs/opportunities.md`; the rules both features follow are in `ARCHITECTURE.md`, "Answers that are kept".
+
+**Built**
+
+- **Document grid** (`grids.py`, page `/grid`, `RagClient.grid`): the same questions asked of up to 25 documents, a cell
+  per document and question, answered from that document alone. A cell carries the answer, the page and passage it was
+  taken from and the claim check's verdict; a document that does not say leaves a blank. CSV export, with cells that
+  begin like a formula defused.
+- **Standing questions** (`watches.py`, page `/watches`, `RagClient.watch`): a question asked again every 1 to 720
+  hours as its owner. A check searches and stops when it finds the passages it found last time; otherwise the model
+  answers, and a change is recorded only when the cited passages, the figures in the answer or the presence of an answer
+  differ. `watch.changed` goes to the organization's webhooks with ids and counts.
+- **A fair indexing queue** (`ingest.claim`): the organization with the fewest jobs in progress is served first, then
+  the oldest job.
+- **One answer without a conversation** (`agent.answer_once`): retrieval, the model, the claim check and a trace, with no
+  chat session left behind. Both features are built on it.
+- **The restore check no longer puts its session token on a command line** (`deploy/test/restore_check.sh`): it goes to
+  curl on standard input. Syntax checked and the header form tried against the local stack; the whole check was not re-run.
+
+**Checked with the real model** (dev app, `qwen3:8b`, two leases of three sentences each; one run, not a benchmark)
+
+| What | Result |
+|---|---|
+| Grid, 2 documents by 3 questions | 6 cells in 12 s. Rent and notice period right for both leases, each marked supported; "Who is the landlord's insurer?" left blank for both |
+| Standing question, first answer | "90 days' written notice", 2 s |
+| An unrelated document added, then the lease changed to 120 days | One change recorded: before "90 days", after "120 days", figures changed |
+| Asked again with nothing new | No second change |
+
+**Findings of the independent review of this branch** (a second reviewer read the new code without running it; all fixed
+before the first push, each with a test in `tests/test_grid_watch.py`)
+
+| Finding | Severity | Fix |
+|---|---|---|
+| A standing question's stored answer, sources and history stayed readable after its owner lost access to the document, and through an API key that sees less than the session that made it | High | Every read checks the documents the answer was read from against the caller's permissions today and withholds the answer, its sources and the changes that quote it |
+| On SQLite a deleted grid's or question's id was given to the next one, so background work for the old one could land in the new one, another person's included | High | Ids are never reused (`sqlite_autoincrement`) |
+| A check could store an answer read from a document deleted while the model was writing it | High | The row is taken and the documents looked up again before anything is stored; such an answer is dropped |
+| Deletion cleared only answers that cited the deleted document, not ones that had read it | High | Every document given to the model is recorded with the answer and with each change; deletion matches on that. The knowledge graph is off for standing questions, since its facts come from documents outside that list |
+| "Check now" waited behind a model call: some forty requests could hold every request thread | High | The once-a-minute limit is one conditional update, and a request never waits: it is refused while another check runs |
+| On SQLite a check held the database's write lock while the model answered | High | Committed before the model is asked |
+| On PostgreSQL a deletion could miss cells a grid was writing at that moment, and two deletions could undo each other | Medium | Deletion locks the grids and questions of the workspace before reading them |
+| The one-grid-at-a-time limit and the cap of 20 questions were count-then-insert | Medium | Both serialized; a person's place for a grid is held until its thread has stopped asking |
+| A first check that failed made the next one look like a change | Low | No stored answer yet is a beginning, not a change |
+| The webhook carried the owner's question; audit entries carried it too | Low | Ids and counts only |
+
+Three further mistakes were mine. Two were caught by the tests: an empty cell was "defused" into a quote mark in the CSV,
+and the first test file imported the fixtures a second time, which emptied the PostgreSQL test database mid-run. The
+third was caught by CI: one test undid every patch, the stand-in model included, so it passed on this machine by asking
+the real model and failed in CI, which has none. The new tests now also pass with the model's address unreachable.
+
+**Tests**, all after the review fixes: 286 passed and 6 skipped on SQLite; 291 passed and 1 skipped on PostgreSQL with a
+Qdrant server and Redis. Browser, on the dev app with the real model: the new grid and standing-question test, the
+accessibility check and the keyboard check over every page including the two new ones, 6 of 6. The other browser
+tests were not re-run locally; CI runs all of them against the Docker stack.
+
+**Not done**
+
+- Nothing here was run in the Docker image or behind the proxy.
+- No measurement of grid quality beyond the six cells above: cell answers use the same retrieval, prompt rules and claim
+  check as chat, whose benchmarks are below, restricted to one document.
+- Whether a recorded change is one a person would call a change was not measured on real edits; the rule is
+  deterministic (cited passages, figures, presence of an answer).
+- A grid and an evaluation run still execute in the API replica that started them.
+- With one job thread the indexing queue is oldest first, as before.
 
 ## Phase G: answers that hold up, operations that recover
 
@@ -592,7 +659,7 @@ Throughput under concurrent load, indexing throughput by number of workers and b
 - Model calls run one at a time inside a process.
 - Evaluation runs execute in the API replica that started them; a replica that restarts fails its unfinished runs.
 - Quotas are soft under concurrency: simultaneous requests at the limit can exceed it by a few.
-- Indexing workers are shared by all organizations: one organization uploading many large files delays the others.
+- Indexing workers are shared by all organizations. The queue takes the organization with the fewest jobs in progress first, so a backlog of one does not hold up another's file; with a single job thread (`INGEST_WORKERS=1` and one worker) nothing is in progress when the next job is chosen, and the order is oldest first as before.
 - With several organizations, two of them together can still hold every place for searches and answers of a replica.
 - The document list checks permissions in Python, so it reads every row of the workspace; fine at 5,000 documents, needs moving into SQL well before 100,000.
 - Analytics aggregates in Python and will need SQL roll-ups past roughly 100,000 traces.

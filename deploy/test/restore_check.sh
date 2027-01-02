@@ -46,6 +46,8 @@ echo "database: $DOCS documents, $CHUNKS passages, $USERS accounts"
 [ "$DOCS" -gt 0 ] || fail "the restored database has no documents"
 TOKEN=$(printf '%s' "$PASSWORD" | curl -sS -X POST "$BASE/api/v1/auth/login" --data-urlencode "username=$EMAIL" --data-urlencode "password@-" | field access_token)
 [ -n "$TOKEN" ] || fail "the account from the backup cannot sign in"
+# the token goes to curl on standard input (printf is part of the shell), never on a command line other accounts of the host can list
+authed() { printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -sS -K - "$@"; }
 echo "ok: $EMAIL signs in"
 
 # a passage of the newest readable document of this account's organization, as plain words
@@ -59,13 +61,13 @@ SQL
 DOC=${ROW%%|*}; REST=${ROW#*|}; WS=${REST%%|*}; WORDS=${REST#*|}
 [ -n "$DOC" ] && [ -n "$WORDS" ] || fail "no readable passage in the restored database to search for"
 i=0
-until curl -sS -m 300 -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+until authed -m 300 -H 'Content-Type: application/json' \
         -d "{\"query\": \"$WORDS\", \"workspace_id\": $WS}" "$BASE/api/v1/search/explore" | grep "\"doc_id\": *$DOC[,}]" >/dev/null; do
   i=$((i + 1)); [ "$i" -gt 20 ] && fail "search does not find document $DOC by its own words: the index did not come back with the database"
   sleep 15  # the first search waits for the embedding models to download
 done
 echo "ok: search finds document $DOC by a passage taken from the database"
-BYTES=$(curl -sS -m 120 -o /dev/null -w '%{http_code} %{size_download}' -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/documents/$DOC/file")
+BYTES=$(authed -m 120 -o /dev/null -w '%{http_code} %{size_download}' "$BASE/api/v1/documents/$DOC/file")
 [ "${BYTES%% *}" = 200 ] && [ "${BYTES##* }" -gt 0 ] || fail "the stored file of document $DOC does not open ($BYTES)"
 echo "ok: the stored file of document $DOC opens (${BYTES##* } bytes)"
 echo "RESTORE CHECK PASSED: $DOCS documents, $CHUNKS passages, $USERS accounts"

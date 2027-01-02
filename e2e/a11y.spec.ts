@@ -5,7 +5,7 @@ import { signIn } from "./session";
 // Every page, signed in as an admin, checked by axe against WCAG 2.1 A and AA. What a machine can check (names, roles,
 // labels, contrast, landmarks) and no more: keyboard order and screen-reader sense still need a person.
 const ADMIN = { email: process.env.E2E_EMAIL || "", password: process.env.E2E_PASSWORD || "" };
-const PAGES = ["/", "/knowledge", "/chat", "/research", "/compare", "/search", "/evals", "/analytics", "/traces", "/knowledge-health", "/settings", "/connectors", "/integrations", "/identity", "/governance", "/admin"];
+const PAGES = ["/", "/knowledge", "/chat", "/research", "/compare", "/search", "/grid", "/watches", "/evals", "/analytics", "/traces", "/knowledge-health", "/settings", "/connectors", "/integrations", "/identity", "/governance", "/admin"];
 
 test.skip(!ADMIN.email || !ADMIN.password, "set E2E_EMAIL and E2E_PASSWORD");
 

@@ -33,6 +33,8 @@ The browser only ever talks to the Next.js origin. Next proxies `/api/v1/*` to t
 | `agent.py` | Chat, research, agent (tool loop) and compare flows as NDJSON event streams; calculator and read-only SQL tools |
 | `trust.py` | Claim against passage: passage windows, entailment and contradiction scores, calibration constants per model (fitted on RAGTruth) |
 | `mcp.py` | Model Context Protocol endpoint (`POST /api/v1/mcp`, JSON-RPC over HTTP): `search` and `ask` tools for an API key, through the same code paths as the search explorer and chat |
+| `grids.py` | Document grid (`/api/v1/grids`): the same questions asked of each of a set of documents, a cell per document and question, answered from that document alone with its page, passage and the claim check's verdict. Private to its maker, run as its maker, exported as CSV |
+| `watches.py` | Standing questions (`/api/v1/watches`): a question asked again on a schedule as its owner. A check searches first and asks the model only when the passages found differ; a change is recorded, and `watch.changed` sent, only when the cited passages, the figures or the presence of an answer differ |
 | `graph.py` | Optional entity-relation extraction and graph-assisted retrieval |
 | `webhooks.py` | An organization's endpoints and the outbox of deliveries to them: signing, the pinned public-address check, retries, the delivery loop, the admin routes |
 | `connectors.py` | Sources outside the platform (website, PostgreSQL, Google Drive, OneDrive, SharePoint, Dropbox, Notion, Confluence): listing, incremental sync, permission copy, deletion, encrypted credentials, OAuth sign-in, the sync loop |
@@ -68,7 +70,7 @@ The sync loop runs in every process that runs jobs and takes due connectors one 
 
 ## Webhooks
 
-An admin registers up to 10 HTTPS endpoints per organization and picks events: `document.indexed`, `document.failed`, `document.deleted`, `connector.synced`. The event is written to `webhook_deliveries` **in the same transaction as the change it reports** (an outbox), so an event exists exactly when the change was committed, and a loop in every API and worker process delivers what is due. A delivery is claimed with a conditional `UPDATE` and a two-minute lease, so several replicas do not send it twice in the normal case; a process that dies after sending and before recording does cause a repeat, which is why each delivery carries an id for the receiver to deduplicate on.
+An admin registers up to 10 HTTPS endpoints per organization and picks events: `document.indexed`, `document.failed`, `document.deleted`, `connector.synced`, `knowledge.report`, `watch.changed`. The event is written to `webhook_deliveries` **in the same transaction as the change it reports** (an outbox), so an event exists exactly when the change was committed, and a loop in every API and worker process delivers what is due. A delivery is claimed with a conditional `UPDATE` and a two-minute lease, so several replicas do not send it twice in the normal case; a process that dies after sending and before recording does cause a repeat, which is why each delivery carries an id for the receiver to deduplicate on.
 
 - **Signed**: `X-Rag-Signature: t=<unix time>,v1=<HMAC-SHA256(secret, "<t>.<body>")>`. The secret is shown once and stored encrypted, because it has to be read back to sign. `verify_webhook` in `sdk/python` checks it and the age.
 - **Where it may go**: the address is resolved and checked like any foreign address (no private, loopback or link-local destination), the connection is pinned to the checked address, and a redirect is not followed. The response body is never stored or shown, only the status code.
@@ -207,6 +209,29 @@ Rules these follow:
   evaluation run into the lowest confidence from which at most 5%, 10% or 20% of answers are wrong, with 90% certainty,
   or reports that the run cannot support one. An administrator may set one as the workspace's `min_confidence`; answers
   below it are marked, never hidden.
+
+## Answers that are kept
+
+A chat answer is read once. A grid and a standing question keep answers, so four rules apply to both (`grids.py`,
+`watches.py`, `ingest._forget`):
+
+- **Whose they are.** Each belongs to the person who made it. Nobody else reads it, an admin included: every route
+  answers 404 for someone else's, as for one that does not exist.
+- **What they may contain.** Each answer is produced by `agent.answer_once`, the same retrieval, model call, claim check
+  and trace as a chat answer, under the owner's permissions. A grid runs under the credential that started it. A
+  standing question runs under its owner's permissions on the day of the check, so a person moved out of a department
+  stops receiving answers from its documents, and a disabled account pauses the question.
+- **What is shown later.** A grid shows only the rows of documents its owner can still read.
+- **Deletion.** Deleting a document removes its row from every grid, and empties the answer, the sources and the quoted
+  history of every standing question that rested on it; retention removes grids and recorded changes older than the
+  organization's limit. A grid being filled in while a document is deleted cannot write the row back: each write first
+  takes the grid's row, then reads which documents are left.
+
+A grid cell costs one model call and counts as one query; a grid is capped at 25 documents and 8 questions, and a
+person fills in one grid at a time. A standing question costs a search per check and a model call only when the search
+finds different passages; a person keeps at most 20, checked at most hourly. Both run in the process that received the
+request (grids) or in whichever process's housekeeping claims the check first (standing questions); a grid whose
+process restarts is marked interrupted after 90 seconds, with the cells it had filled.
 
 ## Decisions and their limits
 

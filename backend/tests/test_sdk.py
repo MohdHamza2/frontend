@@ -27,6 +27,14 @@ def test_client_uploads_searches_asks_and_deletes(client, admin, key):
     assert follow.session_id == answer.session_id
     events = [e["type"] for e in rag.ask_stream("How often is pump SP-77 inspected?")]
     assert events[0] == "session" and events[-1] == "final" and "content" in events
+    grid = rag.grid([doc["document_id"]], ["How often is pump SP-77 inspected?"])
+    assert grid["status"] == "done" and "45 days" in grid["rows"][0]["cells"][0]["answer"]
+    kept = rag.watch("How often is pump SP-77 inspected?", every_hours=12)
+    assert kept["every_hours"] == 12 and kept["id"] in [w["id"] for w in rag.watches()]
+    with pytest.raises(RagError) as e:
+        rag.grid([10**9], ["How often is pump SP-77 inspected?"])
+    assert e.value.status == 422
+    client.delete(f"/api/v1/watches/{kept['id']}", headers={"Authorization": f"Bearer {key}"})
     rag.delete(doc["document_id"])
     assert not any(d["filename"] == "sdk_pump.txt" for d in rag.documents())
 

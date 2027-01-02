@@ -9,6 +9,7 @@ const LABELS: Record<string, string> = {
   "document.failed": "A document could not be indexed",
   "document.deleted": "A document was deleted",
   "connector.synced": "A connector finished a sync",
+  "watch.changed": "The answer to someone's standing question changed (which question, never what it says)",
 };
 
 /** Admins only: the endpoints of the organization's own systems, and how the last deliveries to each went. */

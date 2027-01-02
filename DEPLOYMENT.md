@@ -239,6 +239,13 @@ Three reports read across every workspace and document, so they are for signed-i
   documents past a date they state, and answers whose source has since changed. A workspace gets one on a schedule
   (`HEALTH_REPORT_HOURS`, default weekly) when the organization has a webhook on `knowledge.report`; the webhook carries counts,
   never text. Every finding is a lead for a person; see `backend/benchmarks/RESULTS_HEALTH.md` for how much it misses.
+- **Document grid** (`/grid`): up to 25 documents and 8 questions, one model call per cell, each counted as a query. A
+  person fills in one grid at a time; it runs in the API replica that received it, so a replica that restarts leaves the
+  grid marked interrupted with the cells it had. Grids are private to their maker; the last 30 per person are kept.
+- **Standing questions** (`/watches`): up to 20 per person, checked hourly at the most. A check is a search; the model
+  is asked only when the search finds different passages. Checks run in the housekeeping of every process (API
+  replicas and workers), one process per check. `watch.changed` goes to the organization's webhooks with ids and
+  counts only.
 - **Tune retrieval** (Evaluation studio): tries 12 retrieval settings on an evaluation set of at least 20 questions and recommends a
   change only if it holds up on the half of the questions it was not chosen on. It applies nothing. It runs one query per question
   per setting, all counted against the daily quota.

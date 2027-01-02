@@ -34,7 +34,7 @@ from .security import Ctx, audit, rate_limit, require
 
 log = logging.getLogger("rag.webhooks")
 router = APIRouter(prefix="/admin/webhooks", tags=["webhooks"])
-EVENTS = ("document.indexed", "document.failed", "document.deleted", "connector.synced", "knowledge.report")
+EVENTS = ("document.indexed", "document.failed", "document.deleted", "connector.synced", "knowledge.report", "watch.changed")
 PAUSES = [60, 300, 1800, 7200, 21600]  # seconds before the second to sixth try; after the sixth the delivery is given up
 MAX_HOOKS, KEEP_DAYS = 10, 30
 DEADLINE, LEASE = 20, timedelta(minutes=2)  # seconds one request may take in all; how long a claim holds (longer than the deadline)
