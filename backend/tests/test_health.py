@@ -90,5 +90,21 @@ def test_the_entailment_model_finds_a_disagreement_that_is_not_about_a_figure(ad
     monkeypatch.setattr(providers, "nli", lambda pairs, model="", max_len=512: [(0.0, 0.99 if ("open to" in p and "closed to" in h) or ("closed to" in p and "open to" in h) else 0.01) for p, h in pairs])
     con = next(x for x in _report(admin)["conflicts"] if {x["a"]["doc_id"], x["b"]["doc_id"]} == {a, b})
     assert con["how"] == "read by the entailment model" and con["score"] == 0.99 and {"open to" in con["a_text"], "open to" in con["b_text"]} == {True, False}  # "open to": the titles say "opening"
+    # likely but not certain: the language model is asked, and only its "same thing, cannot both be true" reports the pair
+    monkeypatch.setattr(providers, "nli", lambda pairs, model="", max_len=512: [(0.0, 0.7 if ("open to" in p and "closed to" in h) or ("closed to" in p and "open to" in h) else 0.01) for p, h in pairs])
+    reply, prompts = {"same": True, "contradict": False}, []
+    monkeypatch.setattr(providers, "chat_json", lambda messages, model="", max_tokens=0, usage=None, timeout=None: prompts.append(messages[0]["content"]) or reply)
+    data = _report(admin)
+    assert not any({x["a"]["doc_id"], x["b"]["doc_id"]} == {a, b} for x in data["conflicts"]) and data["scanned"]["pairs_asked"] >= 1
+    assert "open to customers on Sundays" in prompts[0] and "closed to customers on Sundays" in prompts[0]
+    reply["contradict"] = True
+    con = next(x for x in _report(admin)["conflicts"] if {x["a"]["doc_id"], x["b"]["doc_id"]} == {a, b})
+    assert con["how"] == "read by the entailment model, confirmed by the language model" and con["score"] == 0.7
+    monkeypatch.setattr(settings, "health_confirm_pairs", 1)  # the reports above have used this hour's allowance for the workspace
+    data = _report(admin)
+    assert data["scanned"]["pairs_asked"] == 0 and not any({x["a"]["doc_id"], x["b"]["doc_id"]} == {a, b} for x in data["conflicts"])
+    monkeypatch.setattr(settings, "health_confirm_pairs", 40)
+    monkeypatch.setattr(settings, "health_confirm_floor", 0)  # switched off: as before
+    assert not any({x["a"]["doc_id"], x["b"]["doc_id"]} == {a, b} for x in _report(admin)["conflicts"])
     monkeypatch.setattr(providers, "nli", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("could not fetch the model")))
     assert isinstance(_report(admin)["conflicts"], list)  # a model that cannot load leaves the rest of the report standing

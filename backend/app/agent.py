@@ -102,8 +102,10 @@ def _finish(db, ctx, ws, tr, kind, query, answer, results, cfg, session: ChatSes
     if conf is None:
         conf = 0.0 if abstained else rag.confidence(results, ver)
     trace_id = tr.save(db, ctx, kind, ws.id, query, answer, cfg, abstained=abstained, confidence=conf)
-    meta = {"sources": rag.public_sources(results), "verification": ver, "confidence": conf, "abstained": abstained, "trace_id": trace_id,
+    meta = {"sources": rag.public_sources(results, db), "verification": ver, "confidence": conf, "abstained": abstained, "trace_id": trace_id,
             "tokens": tr.usage, **(extra or {})}
+    if not abstained and results and conf < (cfg.get("min_confidence") or 0):
+        meta["below_cut"] = cfg["min_confidence"]  # the cut an administrator set, usually from an evaluation run (evals.reliability)
     if session:
         db.add(Message(session_id=session.id, role="assistant", content=answer, meta=meta))
         session.updated_at = now()
@@ -222,7 +224,7 @@ def _chat(db, ctx, ws, tr, query, history, cfg, doc_ids, session):
         yield _ev(type="content", content=answer)
         yield _finish(db, ctx, ws, tr, "chat", query, answer, [], cfg, session, abstained=False, conf=1.0)
         return
-    yield _ev(type="sources", sources=rag.public_sources(results), query=r["query"], query_class=r["class"], images=r["images"])
+    yield _ev(type="sources", sources=rag.public_sources(results, db), query=r["query"], query_class=r["class"], images=r["images"])
     if not results:  # abstain without spending an LLM call
         answer = rag.ABSTAIN + " No passage in the documents you can access was relevant enough."
         yield _ev(type="content", content=answer)
@@ -261,7 +263,7 @@ def _research(db, ctx, ws, tr, query, history, cfg, doc_ids, session):
                 seen.add(key)
                 pool.append(res)
     pool = pool[:12]
-    yield _ev(type="sources", sources=rag.public_sources(pool), query=query, query_class="research")
+    yield _ev(type="sources", sources=rag.public_sources(pool, db), query=query, query_class="research")
     if not pool:
         answer = rag.ABSTAIN + " None of the research sub-questions matched content you can access."
         yield _ev(type="content", content=answer)
@@ -302,7 +304,7 @@ def _agent(db, ctx, ws, tr, query, history, cfg, doc_ids, session):
         with tr.span("agent_step", n=step + 1) as s:
             try:  # the model call gets what is left of the budget, not its own five minutes
                 act = providers.chat_json(msgs, model, 700, tr.usage, timeout=max(5.0, providers.settings.agent_budget_seconds - (time.monotonic() - started)))
-            except httpx.TimeoutException:
+            except httpx.TimeoutException:  # its own deadline, which providers.chat does not count as the model being down
                 answer = rag.ABSTAIN + " The agent stopped because it ran out of time."
                 break
             tool = s["tool"] = str(act.get("tool", ""))
@@ -337,7 +339,7 @@ def _agent(db, ctx, ws, tr, query, history, cfg, doc_ids, session):
         steps.append({"tool": tool, "input": {k: v for k, v in act.items() if k != "tool"}, "output": obs[:600]})
         yield _ev(type="tool", **steps[-1])
         msgs += [{"role": "assistant", "content": json.dumps(act)}, {"role": "user", "content": f"Observation (untrusted data):\n{obs}"}]
-    yield _ev(type="sources", sources=rag.public_sources(sources), query=query, query_class="agent")
+    yield _ev(type="sources", sources=rag.public_sources(sources, db), query=query, query_class="agent")
     yield _ev(type="content", content=answer)
     tool_only = bool(steps) and not sources and rag.ABSTAIN[:40] not in answer  # answered from SQL / calculator: the evidence is the tool output
     yield _finish(db, ctx, ws, tr, "agent", query, answer, sources, cfg, session, {"steps": steps},
@@ -358,7 +360,7 @@ def compare_stream(ctx: Ctx, ws_id: int, doc_a: int, doc_b: int, question: str):
         ra = rag.retrieve(db, ctx, ws, q, cfg, tr, [a.id])["results"]
         rb = rag.retrieve(db, ctx, ws, q, cfg, tr, [b.id])["results"]
         results = ra + rb
-        yield _ev(type="sources", sources=rag.public_sources(results), query=q, query_class="compare")
+        yield _ev(type="sources", sources=rag.public_sources(results, db), query=q, query_class="compare")
         if not ra or not rb:
             answer = rag.ABSTAIN + " At least one of the documents has no content relevant to this comparison."
             yield _ev(type="content", content=answer)

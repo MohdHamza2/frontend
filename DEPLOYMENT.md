@@ -194,6 +194,19 @@ two real errors in three are flagged, so it is a prompt to check, not a verdict:
 and are rarely wrong; 0.9 finds twice as many and was mostly wrong on a corpus of separate documents about related things.
 A report on a large workspace uses its whole time budget (`HEALTH_BUDGET_S`, 300 s):
 `backend/benchmarks/RESULTS_CONTRADICTION.md`.
+Pairs scoring from `HEALTH_CONFIRM_FLOOR` (0.5) up to `HEALTH_CONTRADICTION` are put to the language model, at most
+`HEALTH_CONFIRM_PAIRS` (40) a report, and reported only if it confirms them. On public data that doubles what is found
+(8% to 17% of VitaminC) for three more false alarms in 600. Set `HEALTH_CONFIRM_FLOOR=0.98` to switch it off, for example
+when the language model is slow or billed per call.
+
+**When the language model is down.** Plain questions are still answered, by quoting the best passages with their
+citations under a notice; research, comparison and agent modes report that they cannot run. Calls to the model pause for
+30 seconds after a failure. Watch `llm_unreachable_total` on `/metrics`; nothing needs restarting when the model returns.
+
+**A reliability cut.** After an evaluation run with expected answers, the Evaluation Studio shows the confidence from
+which at most 5%, 10% or 20% of that run's answers are wrong (90% certainty), or says the run cannot support one: it needs
+a few dozen marked answers. Enter a cut as "Reliability cut" under Settings to have answers below it marked. It holds for
+questions like those in the run; derive it again when the documents or the questions change.
 
 ## MCP endpoint for agents
 
@@ -297,7 +310,13 @@ Measured figures are in *Capacity* below.
 ```bash
 ENV_FILE=prod.env deploy/backup.sh                       # into backups/<date>-<time>
 ENV_FILE=prod.env deploy/restore.sh backups/20261223-023000
+ENV_FILE=prod.env EMAIL=... PASSWORD=... deploy/test/restore_check.sh backups/20261223-023000   # proves a backup restores, without touching the live stack
 ```
+
+`restore_check.sh` restores the backup into a throwaway stack under another project name and port (`ragrestore`, 3191),
+signs in with an account from the backup, compares counts, finds a document by a passage taken from the restored database,
+opens its stored file, and removes the throwaway stack and its volumes (`KEEP=1` keeps it). Run it after the nightly
+backup: a backup that has never been restored is a hope, not a backup.
 
 A backup is three files that belong together, plus a marker: `db.dump` (PostgreSQL, custom format), `qdrant.tgz` (vector index), `files.tgz` (stored originals and table files) and `complete`, written last. The proxy, UI, API, workers and vector store are stopped for the copy so the three parts agree; on a small data set that is about half a minute. Store the env file with the backup: a restore needs the same `JWT_SECRET`, `POSTGRES_PASSWORD` and `STORAGE_ENCRYPTION_KEY`.
 
@@ -464,6 +483,7 @@ Each line names the script that checks it; all were run on Docker Desktop for Wi
 | TLS by ACME, redirect, headers, protocol versions, cookie flags | `deploy/test/tls_check.sh` |
 | Client address behind one proxy and behind two | `deploy/test/proxy_check.sh` |
 | Backup, pruning, damaged backup refused, restore, sessions and keys revoked, a second run refused while one is running | `deploy/test/backup_drill.sh` |
+| That a given backup of the live stack restores and answers, without touching the live stack | `deploy/test/restore_check.sh` (2 January 2027: the stack's 86 MB backup, 5,115 documents, 22,628 passages, 382 accounts; answering 34 s after the restore began) |
 | Restore of a real data set | The stack's own backup (76 MB: 5,113 documents, 22,621 chunks, 314 accounts) restored into an empty stack under another project name: healthy 34 s after the restore began, row counts equal, sign-in and search over the restored index work, `smoke.sh` passes on it |
 | Keyboard use: skip link, a title per page, every control on 14 pages reachable with Tab and visibly focused, an answer announced to screen readers | `e2e/keyboard.spec.ts` (automated; no person has used it with a screen reader) |
 | An MCP client end to end | The official `mcp` Python client 2.4.1 against the dev API: handshake, tool list, `search`, `ask`, a closed workspace refused. By hand, not in CI; `tests/test_mcp.py` covers the protocol and permissions |

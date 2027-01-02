@@ -3,6 +3,7 @@ import threading
 import time
 from datetime import timedelta
 
+import httpx
 import pytest
 
 from app import health, providers, rag
@@ -17,9 +18,9 @@ def no_model(monkeypatch):
     monkeypatch.setattr(providers, "chat_stream", REAL_STREAM)
     monkeypatch.setattr(providers, "chat", REAL_CHAT)
     monkeypatch.setattr(settings, "llm_base_url", "http://127.0.0.1:9/v1")  # nothing listens on the discard port
-    providers._llm_down_until = 0.0
+    providers._llm_down_until.clear()
     yield
-    providers._llm_down_until = 0.0
+    providers._llm_down_until.clear()
 
 
 def test_without_the_model_a_question_gets_the_passages_themselves(admin, no_model):
@@ -53,12 +54,12 @@ def test_a_gateway_error_counts_as_unreachable_and_an_answer_cut_short_is_an_err
 
     monkeypatch.setattr(providers, "chat_stream", REAL_STREAM)
     monkeypatch.setattr(httpx, "stream", lambda *a, **k: Gone())
-    providers._llm_down_until = 0.0
+    providers._llm_down_until.clear()
     try:
         with pytest.raises(providers.LLMDown):
             list(providers.chat_stream([{"role": "user", "content": "x"}]))
-        assert providers._llm_down_until > time.monotonic()
-        providers._llm_down_until = 0.0
+        assert providers._llm_down_until[providers.settings.llm_model] > time.monotonic()
+        providers._llm_down_until.clear()
 
         class Cut(Gone):
             status_code = 200
@@ -73,7 +74,7 @@ def test_a_gateway_error_counts_as_unreachable_and_an_answer_cut_short_is_an_err
                 got.append(d)
         assert got == ["Employees get"]
     finally:
-        providers._llm_down_until = 0.0
+        providers._llm_down_until.clear()
 
 
 def test_a_report_whose_process_died_is_noticed_and_can_be_run_again(admin, monkeypatch):
@@ -114,3 +115,52 @@ def test_a_report_whose_process_died_is_noticed_and_can_be_run_again(admin, monk
             break
         time.sleep(0.05)
     assert admin.get("/knowledge/health").json()["latest"]["status"] == "done"
+
+
+def test_one_slow_call_or_one_model_does_not_pause_the_others(monkeypatch):
+    def slow(*a, **k):
+        raise httpx.ReadTimeout("took too long")
+    monkeypatch.setattr(providers, "chat", REAL_CHAT)
+    monkeypatch.setattr(httpx, "post", slow)
+    providers._llm_down_until.clear()
+    try:
+        with pytest.raises(httpx.TimeoutException):  # the caller's own deadline: slow, not down
+            providers.chat([{"role": "user", "content": "x"}], timeout=5)
+        assert not providers._llm_down_until
+        with pytest.raises(providers.LLMDown):  # the platform's own deadline: down
+            providers.chat([{"role": "user", "content": "x"}], model="their-own-model")
+        with pytest.raises(providers.LLMDown):  # and said at once the second time
+            providers.chat([{"role": "user", "content": "x"}], model="their-own-model")
+        assert list(providers._llm_down_until) == ["their-own-model"]
+        providers._llm_guard("")  # everyone else's model is still asked
+    finally:
+        providers._llm_down_until.clear()
+
+
+def test_a_beat_does_not_write_over_a_finished_report(admin, monkeypatch):
+    from app.db import HealthReport, SessionLocal
+    ws = admin.get("/workspaces").json()[0]["id"]
+    with SessionLocal() as db:
+        rep = HealthReport(org_id=1, workspace_id=ws, status="running", data={"scanned": {}})
+        db.add(rep)
+        db.commit()
+        rid = rep.id
+    real, done = health.now, threading.Event()
+
+    def finish_in_between():  # the report is finished after the beat has read it and before it writes
+        with SessionLocal() as db:
+            r = db.get(HealthReport, rid)
+            r.status, r.data = "done", {"summary": {"conflicts": 0}, "scanned": {}}
+            db.commit()
+        done.set()
+        return real()
+
+    monkeypatch.setattr(health, "now", finish_in_between)
+    monkeypatch.setattr(health, "BEAT_S", 0.01)
+    health._beat(rid, done)
+    with SessionLocal() as db:
+        r = db.get(HealthReport, rid)
+        assert r.status == "done" and r.data["summary"] == {"conflicts": 0} and "beat" not in r.data
+        db.delete(r)
+        db.commit()
+

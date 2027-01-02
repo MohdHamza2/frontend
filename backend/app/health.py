@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import or_
+from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 
 from . import providers, rag, temporal, trust, vectorstore, webhooks
@@ -21,6 +21,7 @@ from .security import Ctx, audit, signed_in_admin
 log = logging.getLogger("health")
 BEAT_S = 20  # a report being worked out says so this often
 STALE_S = 90  # with no word for this long it is taken to have died with its process (a restart, a crash) and can be run again
+MAX_RUN_S = 3600  # a report still "running" after this is hung, whatever its process says
 router = APIRouter(prefix="/knowledge/health", tags=["knowledge health"])
 EVENT = "knowledge.report"
 
@@ -84,10 +85,10 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
     test did not settle are also put to the language model. Returns (findings, passages looked at, passages that state a figure)."""
     docs = {d.id: d for d in db.query(Document).filter_by(org_id=ws.org_id, workspace_id=ws.id, status="ready").order_by(Document.created.desc()).limit(settings.health_max_documents)}
     if len(docs) < 2:
-        return [], 0, 0, (0, None)
+        return [], 0, 0, (0, None, 0)
     model = settings.nli_model  # with an entailment model every passage is compared, those that state a figure first
     rows = db.query(Chunk).filter(Chunk.doc_id.in_(docs), Chunk.kind.in_(("text", "table")), Chunk.suspicious.is_(False)).limit(20000).all()
-    chunks = {c.id: c for c in sorted(rows, key=lambda c: not _NUM.search(c.text)) if model or _NUM.search(c.text)}
+    chunks = {c.id: c for c in sorted(rows, key=lambda c: not _NUM.search(trust.unmarked(c.text))) if model or _NUM.search(trust.unmarked(c.text))}
     flt = vectorstore.build_filter(ws.org_id, ws.id, None, list(docs))
     found, seen, unsettled, looked = [], set(), [], 0
     t0 = time.monotonic()
@@ -101,7 +102,7 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
             if not o or pair in seen or docs[o.doc_id].filename == docs[c.doc_id].filename or h["score"] < settings.health_same_topic:
                 continue
             seen.add(pair)
-            hits = disagreements(c.text, o.text)
+            hits = disagreements(trust.unmarked(c.text), trust.unmarked(o.text))  # a time mark is a figure, but not one two recordings can disagree about
             for d in hits[:3]:
                 key = (d["a_text"], d["b_text"])
                 if key not in seen and key[::-1] not in seen:
@@ -113,21 +114,35 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
                 unsettled.append((h["score"], c, o))
     # The sentence test above is cheap and has now seen every passage. What time is left goes to the entailment model, most
     # similar pairs first. Reading as it went, the model used the whole budget on the first 2% of a 5,000-document workspace.
-    on_topic, read, rest = len(unsettled) if model else None, 0, []
+    on_topic, read, rest, asked = len(unsettled) if model else None, 0, [], 0
+    # the model calls below are not counted as queries, so they have their own limit: so many per workspace and hour,
+    # however many reports are started
+    lately = db.query(HealthReport).filter(HealthReport.workspace_id == ws.id, HealthReport.created > now() - timedelta(hours=1)).all()
+    allowance = settings.health_confirm_pairs - sum(int((r.data or {}).get("scanned", {}).get("pairs_asked") or 0) for r in lately)
+    llm = rag.ws_config(ws).get("llm_model") or ""
     order = sorted(unsettled, key=lambda x: -x[0]) if model else []
     for n, (score, c, o) in enumerate(order):
         if time.monotonic() - t0 > settings.health_budget_s:
             rest += order[n:]
             break
         try:
-            k = trust.contradiction(c.text, o.text, model)
+            k = trust.contradiction(trust.unmarked(c.text), trust.unmarked(o.text), model)
         except Exception as e:  # a model that cannot load: the sentence test and the deep pass still stand
             log.warning("entailment check skipped: %s: %s", type(e).__name__, e)
             rest += order[n:]
             break
         read += 1
-        if k["score"] >= settings.health_contradiction:
-            found.append({"a_text": k["a_text"][:400], "b_text": k["b_text"][:400], "a_values": [], "b_values": [], "how": "read by the entailment model",
+        sure = k["score"] >= settings.health_contradiction
+        # likely but not certain: the language model reads the two statements and decides, while its allowance lasts
+        if not sure and settings.health_confirm_floor and k["score"] >= settings.health_confirm_floor and asked < allowance:
+            asked += 1
+            said = trust.confirm(k["a_text"], k["b_text"], llm, usage)
+            if said is None:
+                allowance = 0  # the model cannot be reached: no more questions in this report
+            sure = bool(said)
+        if sure:
+            found.append({"a_text": k["a_text"][:400], "b_text": k["b_text"][:400], "a_values": [], "b_values": [],
+                          "how": "read by the entailment model" if k["score"] >= settings.health_contradiction else "read by the entailment model, confirmed by the language model",
                           "score": k["score"], "similarity": round(score, 3),
                           "a": {"doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "page": c.page},
                           "b": {"doc_id": o.doc_id, "filename": docs[o.doc_id].filename, "page": o.page}})
@@ -148,7 +163,7 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
                                   "how": "read by the language model", "similarity": round(score, 3),
                                   "a": {"doc_id": first.doc_id, "filename": docs[first.doc_id].filename, "page": first.page},
                                   "b": {"doc_id": second.doc_id, "filename": docs[second.doc_id].filename, "page": second.page}})
-    return found[:200], looked, len(chunks), (read, on_topic)
+    return found[:200], looked, len(chunks), (read, on_topic, asked)
 
 
 # ------------------------------------------------------------------ text that says it has expired
@@ -237,10 +252,10 @@ def duplicates(db: Session, ws: Workspace) -> list[dict]:
 # ------------------------------------------------------------------ the report
 def build(db: Session, ws: Workspace, deep: bool = False) -> dict:
     t0, usage = time.perf_counter(), {}
-    found, looked, with_figures, (read, on_topic) = conflicts(db, ws, deep, usage)
+    found, looked, with_figures, (read, on_topic, asked) = conflicts(db, ws, deep, usage)
     data = {"gaps": gaps(db, ws), "conflicts": found, "expired": expired(db, ws), "outdated_answers": outdated_answers(db, ws), "duplicates": duplicates(db, ws),
             "scanned": {"documents": db.query(Document).filter_by(workspace_id=ws.id, status="ready").count(), "passages_compared": looked, "passages_with_figures": min(with_figures, settings.health_max_passages), "deep": deep,
-                        "pairs_read": read, "pairs_on_topic": on_topic}}  # by the entailment model; None when it is off
+                        "pairs_read": read, "pairs_on_topic": on_topic, "pairs_asked": asked}}  # by the entailment model; None when it is off
     data["summary"] = {k: len(data[k]) for k in ("gaps", "conflicts", "expired", "outdated_answers", "duplicates")}
     data["took_ms"] = round((time.perf_counter() - t0) * 1000)
     return data
@@ -261,14 +276,20 @@ def _reap(db: Session, workspace_id: int | None = None):
 
 
 def _beat(report_id: int, done: threading.Event):
-    while not done.wait(BEAT_S):
+    t0 = time.monotonic()
+    # a beat says the process is alive, not that the report is getting anywhere: after MAX_RUN_S it stops, and the report is reaped
+    while not done.wait(BEAT_S) and time.monotonic() - t0 < MAX_RUN_S:
         try:
             with SessionLocal() as db:
                 rep = db.get(HealthReport, report_id)
                 if not rep or rep.status != "running":
                     return
-                rep.data = {**(rep.data or {}), "beat": now().isoformat()}
+                # one guarded statement: a report that finished between the read above and this write keeps its result
+                wrote = db.execute(update(HealthReport).where(HealthReport.id == report_id, HealthReport.status == "running")
+                                   .values(data={**(rep.data or {}), "beat": now().isoformat()})).rowcount
                 db.commit()
+                if not wrote:
+                    return
         except Exception as e:  # a missed beat is not worth losing the report for
             log.warning("health report %s: beat not written: %s", report_id, e)
 

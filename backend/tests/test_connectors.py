@@ -156,6 +156,35 @@ def test_website_sync_is_incremental_and_follows_deletions(admin, fake, loopback
     assert not docs_of(cid)
 
 
+def test_an_answer_says_when_its_source_could_not_be_checked(admin, fake, loopback):
+    from datetime import timedelta
+    from app.db import now
+    ok = [True]
+    fake.routes["GET /robots.txt"] = lambda *a: (404, {}, b"")
+    fake.routes["GET (/.*)"] = lambda q, b, h, path: page("Lock keeper rota", "The lock keeper on duty at Saltmarsh lock in week nine is Odile Ferran.") if ok[0] else (500, {}, b"down")
+    cid = make(admin, "website", {"url": fake.url + "/", "max_pages": 1}, interval_minutes=60)
+    assert connectors.run(cid)
+    settle()
+    src = lambda: next(s for s in admin.ask("Who is the lock keeper on duty at Saltmarsh lock in week nine?")["sources"] if "Lock keeper" in s["filename"] or "Odile" in s["text"])  # noqa: E731
+    first = src()
+    assert first["checked"] and "stale" not in first
+    assert all("checked" not in s for s in admin.ask("How many days of annual leave do employees get?")["sources"])  # an uploaded file has no source to be behind
+    ok[0] = False
+    assert connectors.run(cid) and stats(cid)[0] == "error"
+    failed = src()
+    assert failed["stale"] == "sync_failed" and failed["checked"] == first["checked"]  # still the time of the sync that worked
+    with SessionLocal() as db:  # the source answers again, but no sync has worked for over three intervals
+        c = db.get(Connector, cid)
+        c.status, c.stats = "idle", {**c.stats, "ok_at": (now() - timedelta(hours=4)).isoformat()}
+        db.commit()
+    assert src()["stale"] == "overdue"
+    with SessionLocal() as db:  # a source read only on request has no schedule to be behind
+        db.get(Connector, cid).interval_minutes = 0
+        db.commit()
+    assert "stale" not in src()
+    admin.delete(f"/connectors/{cid}")
+
+
 def test_a_source_that_goes_quiet_does_not_empty_the_workspace(admin, fake, loopback):
     names = [f"/n{i}" for i in range(12)]
     site = {"/": page("Notices", "Index of notices.", names), **{n: page(f"Notice {n}", f"Notice number {n} about dredging lane {n}.") for n in names}}

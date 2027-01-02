@@ -60,3 +60,32 @@ Twelve further opportunities from a search of current papers, open-source projec
 | 10 | Contextual retrieval or late chunking | Anthropic's and Jina's write-ups | Not built |
 | 11 | An embedding adapter trained on feedback | Published adapter recipes | Not built; needs months of feedback |
 | 12 | Key frames of a video read as pictures | PyAV decodes key frames only | Built; scene test fixed after a real slide video showed one frame for three slides |
+
+## Third survey, 2 January 2027
+
+Sixteen candidates from a further search (papers, model cards, dataset cards and repositories), with what was done. "Not
+checked" means the claim rests on a page that was not opened or a licence that was not read.
+
+| # | Opportunity | Evidence read | Status |
+|---|---|---|---|
+| 1 | Citations at the line of a recording, not the passage | Own measurement: citations were a median 19 s early | Built: a time mark on every line; median 0.8 s (`RESULTS_AUDIO.md`) |
+| 2 | A threshold with a statistical guarantee (Learn-then-Test, as in MAPIE's risk control) | Angelopoulos et al. 2021; MAPIE documentation | Built as `trust.risk_cut` (own small implementation, no new dependency); held on RAGTruth's test split (`RESULTS_CLAIMS.md`) |
+| 3 | Token-level hallucination detection (LettuceDetect, ModernBERT) | Model cards; Hugging Face search for an ONNX export (none) | Not adopted: needs PyTorch in the image, and its published F1 is on RAGTruth, which it is trained on |
+| 4 | A second reader for borderline contradictions, and harder public data | CONFLICTS (Cattan et al. 2025, Apache-2.0, licence read) | Built and measured (`RESULTS_CONTRADICTION.md`): doubles VitaminC recall, adds little on CONFLICTS |
+| 5 | A lease or heartbeat on long background reports | The 45-minute block seen when rebuilding the stack | Built (`health._reap`) |
+| 6 | Repairing the speaker count by reassigning small clusters | Own measurement on VoxConverse | Built (`parsing.fold`): 59 to 39 speakers found for 22 real on a held-out shard (`RESULTS_SPEAKERS.md`) |
+| 7 | Answer-time freshness of cited connector documents | Own gap: an answer cited a synced copy with no sign of its age. Not looked for in the products | Built in its cheap form: the last sync that worked, and a warning when it failed or is overdue. A live probe of the source per citation is not built |
+| 8 | Answering without the language model | Own gap: a stopped model meant no answers. Not looked for in the products | Built: extractive answer with citations (`rag.extractive`) |
+| 9 | Live search in connected systems under the asking user's own token | Connector code: one administrator's token per connector; Notion and Confluence listings carry no permissions | Not built: it needs per-user account linking, which is the real work |
+| 10 | Other entailment models (FactCG-DeBERTa, HHEM-2.1-Open) | Model cards | Not measured this round; HHEM's licence terms not checked |
+| 11 | Contradiction-aware retrieval (SparseCL and similar) | Paper abstracts only | Not built; would replace "most similar pairs first" in the health report |
+| 12 | A "sufficient context" gate before answering | Paper abstract only | Not built; the abstention threshold and the claim check cover part of it |
+| 13 | Streaming diarization (Sortformer) | Model card | Not built; no ONNX path checked |
+| 14 | An MCP client, to search other MCP servers | The platform's own MCP server exists | Not built; same permission problem as 9 |
+| 15 | A retrieval filter for poisoned passages (TrustRAG-style) | Paper abstract only | Not built; the injection benchmark showed the answering model already ignores planted instructions on the sets tried |
+| 16 | Larger guard models (Granite Guardian 8B, Bespoke-MiniCheck 7B) | Model cards | Ruled out: too large to run beside the answering model on a CPU host |
+
+What this round adds: a cut on confidence with a guarantee that was checked on held-out data, a warning when the source
+behind a citation could not be checked, citations at the line of a recording, and cited answers while the language model
+is down. Whether other products do these was not researched this round.
+

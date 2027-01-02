@@ -124,6 +124,17 @@ export default function Evals() {
           <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-x-6 gap-y-1 text-xs mb-5">
             {METRICS.filter(([k]) => typeof detail.metrics[k] === "number").map(([k, label]) => <div key={k} className="flex justify-between border-b border-neutral-800/60 py-1"><span className="text-neutral-500">{label}</span><span className="tabular-nums text-neutral-200">{num(detail.metrics[k])}</span></div>)}
           </div>
+          {detail.metrics.reliability && (
+            <div className="mb-5 text-xs text-neutral-400 space-y-1">
+              <div className="text-neutral-200">Reliability cut, from the {detail.metrics.reliability.answers_marked} answers of this run that could be marked right or wrong ({detail.metrics.reliability.wrong} wrong)</div>
+              {Object.entries(detail.metrics.reliability.cuts as J).map(([t, c]) => (
+                <div key={t}>
+                  At most {Math.round(+t * 100)}% wrong: {c ? <>rely on answers with confidence from <span className="text-neutral-200 tabular-nums">{c.cut}</span> up ({Math.round(c.share_accepted * 100)}% of answers; {c.wrong} of {c.accepted} wrong here)</> : "cannot be promised from this run: too few marked answers, or confidence does not separate right from wrong well enough"}
+                </div>
+              ))}
+              <div className="text-neutral-500">Each holds with 90% certainty for questions like these. To mark answers below a cut, enter it as the reliability cut under Settings.</div>
+            </div>
+          )}
           {detail.metrics.by_type && <div className="mb-5"><Table head={["Question type", "N", "Recall@5", "MRR", "Abstention acc."]}
             rows={Object.entries(detail.metrics.by_type as J).map(([t, m]) => [t, m.n, num(m["recall@5"]), num(m.mrr), num(m.abstention_accuracy)])} /></div>}
           <Table head={["Question", "Type", "Recall@5", "RR", "Outcome", "Top result", "Answer"]}

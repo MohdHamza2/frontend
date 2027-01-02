@@ -11,6 +11,9 @@ in runs of ten spread evenly across the 2,620 of the split, so about ten speaker
   CITATION TIME    the utterances joined into one long recording with a second of silence between them, and ingested
                    the way an upload is. For each utterance: the passage that contains its words, and how far that
                    passage's cited time is from where the utterance really starts.
+  TIME MARKS       the same recording with a time mark in front of every line of speech, and with one every ten seconds:
+                   how far the mark that app.trust.said_at picks for an utterance is from where it really starts, and
+                   whether the marks change which passage the embedding model finds for the utterance's words.
   SPEED            seconds of audio transcribed per second, on this machine.
 """
 import argparse
@@ -82,6 +85,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=100)
     ap.add_argument("--model", default="")
+    ap.add_argument("--marks-only", action="store_true", help="skip the word error rate and speed of single utterances")
     a = ap.parse_args()
     from app import parsing
     from app.config import settings
@@ -93,6 +97,9 @@ def main():
     wrong = total = 0
     audio_s, t0, clips = 0.0, time.perf_counter(), []
     for ref, blob in data:
+        if a.marks_only:
+            clips.append(parsing.decode_audio(blob, 3600))
+            continue
         segs, info = parsing.transcribe(blob)
         r = words(ref)
         wrong += errors(r, words(" ".join(s[2] for s in segs)))
@@ -101,8 +108,9 @@ def main():
         clips.append(parsing.decode_audio(blob, 3600))
     took = time.perf_counter() - t0
     print(f"model {settings.transcribe_model}, {len(data)} utterances, {audio_s / 60:.1f} minutes of audio")
-    print(f"WORD ERROR RATE: {wrong}/{total} = {wrong / total:.2%}")
-    print(f"SPEED: {audio_s / took:.1f} seconds of audio per second ({took:.0f} s for {audio_s:.0f} s)")
+    if not a.marks_only:
+        print(f"WORD ERROR RATE: {wrong}/{total} = {wrong / total:.2%}")
+        print(f"SPEED: {audio_s / took:.1f} seconds of audio per second ({took:.0f} s for {audio_s:.0f} s)")
 
     starts, parts, at = [], [], 0.0
     for c in clips:
@@ -114,8 +122,29 @@ def main():
         w.setnchannels(1), w.setsampwidth(2), w.setframerate(16000)
         w.writeframes((np.concatenate(parts) * 32767).astype("<i2").tobytes())
     t0 = time.perf_counter()
-    out = parsing.parse(buf.getvalue(), "wav")
+    segs, meta = parsing.transcribe(buf.getvalue())
     took = time.perf_counter() - t0
+    real, parsing.transcribe = parsing.transcribe, lambda blob: (segs, dict(meta))  # one transcription, laid out three ways
+    from app import providers, trust
+    refs = np.array(providers.embed_dense([ref for ref, _ in data]))
+    print("\nTIME MARKS (seconds from the cited moment to where the utterance starts; found by search = the passage holding the utterance is the nearest to its words)")
+    for label, every in (("no marks inside a passage (before)", 10 ** 9), ("a mark every 10 s", 10), ("a mark on every line (used)", 0)):
+        parsing.MARK_S = every
+        els = parsing.parse(buf.getvalue(), "wav").elements
+        vecs = np.array(providers.embed_dense([e.text for e in els]))
+        off, top = [], 0
+        for n, ((ref, _), start) in enumerate(zip(data, starts)):
+            r = set(words(ref))
+            best = max(range(len(els)), key=lambda i: len(r & set(words(trust.unmarked(els[i].text)))))
+            if len(r & set(words(trust.unmarked(els[best].text)))) / len(r) < 0.6:
+                continue
+            at = trust.said_at(els[best].text, ref, trust.unmarked(els[best].text))
+            off.append(start - at)
+            top += int(np.argmax(vecs @ refs[n])) == best
+        late = sorted(abs(d) for d in off)
+        print(f"  {label}: median {statistics.median(late):.1f}, 9 in 10 within {late[int(len(late) * 0.9)]:.0f}, largest {late[-1]:.0f}; found by search {top}/{len(off)}")
+    parsing.transcribe, parsing.MARK_S = real, 10 ** 9
+    out = parsing.parse(buf.getvalue(), "wav")
     passages = [(sum(int(x) * m for x, m in zip(e.section[3:].split(":"), (3600, 60, 1))), set(words(e.text))) for e in out.elements]
     off, found = [], 0
     for (ref, _), start in zip(data, starts):

@@ -51,6 +51,33 @@ The constants were fitted on RAGTruth, whose answers come from older models on n
 of wrong claims in a deployment will differ, which shifts the probabilities. The Evaluation Studio reports
 `claim_support` on a workspace's own questions; that is the check that counts.
 
+## A cut with a stated guarantee
+
+A calibrated probability says how likely a claim is to be wrong on average. It does not say where to draw the line so
+that no more than a chosen share of what passes is wrong. `trust.risk_cut` does: Learn-then-Test (Angelopoulos et al.
+2021) with fixed-sequence testing and an exact binomial test. Given scored items marked right or wrong, it returns the
+lowest score from which items can be accepted while, with 90% certainty over the sample, at most the target share of
+the accepted ones are wrong, or nothing when the sample cannot support that.
+
+Fitted on the RAGTruth train split (2,597 claims, 275 hallucinated) and then checked on the test split it never saw
+(2,455 claims, 195 hallucinated), `python benchmarks/claims_eval.py --n 120 --methods modern`:
+
+| At most this share wrong | Cut on "supported" | Claims that pass (train) | Claims that pass (test) | Share wrong among them (test) |
+|---|---|---|---|---|
+| 5% | 0.911 | 60% | 62% | 2.4% |
+| 10% | 0.693 | 94% | 95% | 6.8% |
+| 15% | 0.584 | 99% | 99% | 7.8% |
+
+Every cut kept its promise on the held-out split. 7.9% of all test claims are hallucinated, so the 10% and 15% rows pass
+nearly everything; the 5% row is the one that does work, passing three claims in five with a third of the base error.
+
+In the product the same function runs on an evaluation run: answers the run could mark right or wrong (by the judge, else
+by the expected text; an answer to an unanswerable question counts as wrong) give cuts on the answer's confidence for 5%,
+10% and 20%, shown in the Evaluation Studio. An administrator can enter one as the workspace's reliability cut
+(`min_confidence`), and answers below it are marked. The guarantee holds for questions like those in the run and says
+nothing once the documents or the questions change. No cut was derived on a real workspace: that needs a set of that
+workspace's own questions with expected answers.
+
 ## Models compared (40 answers a task: 849 test sentences, 64 hallucinated)
 
 | Method | AUROC | Time per sentence (contended) | Size |

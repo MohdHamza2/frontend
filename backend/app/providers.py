@@ -232,17 +232,18 @@ class LLMDown(RuntimeError):
 
 
 LLM_PAUSE = 30  # seconds. After a failed call the next callers are told at once, instead of each waiting out its own timeout
-_llm_down_until = 0.0
+_llm_down_until: dict[str, float] = {}  # per model: a workspace's own model being down must not pause everyone else's
 
 
-def _llm_guard():
-    if time.monotonic() < _llm_down_until:
+def _llm_guard(model: str):
+    if time.monotonic() < _llm_down_until.get(model or settings.llm_model, 0.0):
         raise LLMDown("the language model was unreachable a moment ago")
 
 
-def _llm_failed(why) -> LLMDown:
-    global _llm_down_until
-    _llm_down_until = time.monotonic() + LLM_PAUSE
+def _llm_failed(why, model: str) -> LLMDown:
+    if len(_llm_down_until) > 200:  # model names come from administrators; this only keeps a mistake from growing without end
+        _llm_down_until.clear()
+    _llm_down_until[model or settings.llm_model] = time.monotonic() + LLM_PAUSE
     telemetry.LLM_DOWN.inc()
     return LLMDown(f"{type(why).__name__}: {why}"[:200] if isinstance(why, Exception) else str(why))
 
@@ -250,15 +251,19 @@ def _llm_failed(why) -> LLMDown:
 def chat(messages: list[dict], model: str = "", as_json: bool = False, max_tokens: int = 1024, temperature: float = 0.1, usage: dict | None = None,
          timeout: float | None = None) -> str:
     """Blocking completion. Adds token counts into `usage` ({'in','out'}) when given."""
-    _llm_guard()
+    _llm_guard(model)
     with telemetry.timed(telemetry.LLM, "chat"):
         try:
             r = httpx.post(f"{settings.llm_base_url}/chat/completions", json=_payload(messages, model, as_json, max_tokens, temperature, False),
                            headers=_headers(), timeout=timeout or settings.llm_timeout)
-        except httpx.TransportError as e:  # refused, reset or timed out
-            raise _llm_failed(e) from e
+        except httpx.TimeoutException as e:
+            if timeout:  # the caller's own, shorter deadline ran out: that says the call was slow, not that the model is down
+                raise
+            raise _llm_failed(e, model) from e
+        except httpx.TransportError as e:  # refused or reset
+            raise _llm_failed(e, model) from e
         if r.status_code in (502, 503, 504):
-            raise _llm_failed(f"the model's gateway answered HTTP {r.status_code}")
+            raise _llm_failed(f"the model's gateway answered HTTP {r.status_code}", model)
         r.raise_for_status()
         data = r.json()
     text = _THINK.sub("", data["choices"][0]["message"].get("content") or "").strip()
@@ -269,13 +274,13 @@ def chat(messages: list[dict], model: str = "", as_json: bool = False, max_token
 def chat_stream(messages: list[dict], model: str = "", max_tokens: int = 1024, temperature: float = 0.1, usage: dict | None = None):
     """Yields content deltas."""
     out, reported = [], None
-    _llm_guard()
+    _llm_guard(model)
     with telemetry.timed(telemetry.LLM, "stream"):
         try:
             with httpx.stream("POST", f"{settings.llm_base_url}/chat/completions", json=_payload(messages, model, False, max_tokens, temperature, True),
                               headers=_headers(), timeout=settings.llm_timeout) as r:
                 if r.status_code in (502, 503, 504):
-                    raise _llm_failed(f"the model's gateway answered HTTP {r.status_code}")
+                    raise _llm_failed(f"the model's gateway answered HTTP {r.status_code}", model)
                 if r.status_code >= 400:
                     r.read()
                     raise RuntimeError(f"LLM provider error {r.status_code}: {r.text[:300]}")
@@ -289,7 +294,7 @@ def chat_stream(messages: list[dict], model: str = "", max_tokens: int = 1024, t
                         out.append(delta)
                         yield delta
         except httpx.TransportError as e:  # refused, reset or timed out, before the first word or in the middle
-            raise _llm_failed(e) from e
+            raise _llm_failed(e, model) from e
     _count(usage, reported, messages, "".join(out))
 
 

@@ -83,3 +83,52 @@ Reading it:
   result. 248 pairs of one corpus are also a small sample.
 - The health report now runs its exact sentence test over every passage first and gives the model the time that is left,
   most similar pairs first. Reading as it went, the model had used the whole budget on 88 of 5,000 passages.
+
+## A second reader for the pairs in between, and a third data set (2 January 2027)
+
+The 0.98 threshold leaves out pairs the entailment model scores between 0.5 and 0.98: 80 of VitaminC's 300 real
+contradictions sit there, with 29 of the 600 pairs that are not contradictions. The health report now puts those pairs to
+the language model (`trust.confirm`: "are these about the same subject, and can both be true?") and reports only the ones
+it confirms. Pairs at 0.98 or more are still reported without asking.
+
+`python benchmarks/contradiction_cascade.py 300 120 <flagged pairs>`, language model `qwen3:8b`, same VitaminC and
+WikiContradict pairs as above. The language model was asked about 228 pairs and answered every time.
+
+| Pairs reported | VitaminC found / 300 | VitaminC false alarms / 600 | Precision | WikiContradict found / 129 | Unrelated pairs / 129 | Stack's old false alarms / 19 |
+|---|---|---|---|---|---|---|
+| Entailment at least 0.98 (before) | 25 | 2 | 93% | 14 | 0 | 0 |
+| + language model decides 0.9 to 0.98 | 34 | 4 | 89% | 14 | 0 | 0 |
+| + language model decides 0.7 to 0.98 | 45 | 4 | 92% | 14 | 0 | 0 |
+| **+ language model decides 0.5 to 0.98 (used)** | **50** | **5** | **91%** | **14** | **0** | **0** |
+| Language model must agree with everything from 0.5 | 33 | 3 | 92% | 4 | 0 | 0 |
+
+The third set is CONFLICTS (Cattan et al. 2025, Apache-2.0): 458 real questions, each with the web pages a search engine
+returned and an expert label saying whether those pages conflict. It is closer to a knowledge base than the other two: the
+pages are about one question but were written separately. 120 questions, the first five pages of each, every pair of pages
+compared; a question counts as flagged when any pair is reported. 56 of the 120 are labelled as a conflict.
+
+| Questions flagged | Conflict (56) | No conflict or complementary (64) | Precision | Recall |
+|---|---|---|---|---|
+| Entailment at least 0.98 (before) | 1 | 2 | 33% | 2% |
+| **+ language model decides 0.5 to 0.98 (used)** | **4** | **2** | **67%** | **7%** |
+| Language model must agree with everything from 0.5 | 3 | 0 | 100% | 5% |
+| Research mode's conflict finder (language model reads the five pages together) | 29 | 38 | 43% | 52% |
+
+Reading it:
+
+- **On VitaminC the second reader doubles what is found (8% to 17%) for three more false alarms in 600.** That is the
+  measured gain. On WikiContradict it adds nothing: the model turned down all the in-between pairs there.
+- **On pages written separately about one question, pairwise reading finds very little**: 4 of 56 conflicts. Most of
+  those conflicts are differences of opinion or of date spread over whole pages, not two sentences that cannot both be
+  true. The counts are too small to rank the rows (3, 6 and 3 questions flagged).
+- **Letting the language model overrule the entailment model is not worth it**: it keeps 4 of WikiContradict's 14.
+- **Research mode's finder is the opposite trade**: it catches half the conflicts and is wrong more often than right,
+  flagging 26 of 39 questions whose pages do not conflict. It is shown to the reader as something to check, next to the
+  sources; it was left as it is.
+- **A clean health report still does not mean there are no contradictions.** The floor of 0.5 was chosen from the VitaminC
+  rows above, so they are not a held-out result for it. `HEALTH_CONFIRM_FLOOR=0.98` switches the second reader off;
+  `HEALTH_CONFIRM_PAIRS` (40) caps how many pairs a report asks about. Not measured: the time the extra questions add to a
+  report, and any language model other than `qwen3:8b`.
+- Before the entailment model reads a pair, the same-subject test now runs first and drops the pairs it would have
+  discarded anyway. The result is identical; on the saved readings it spares 22% to 50% of the model calls on these sets
+  and all of them on unrelated pairs.

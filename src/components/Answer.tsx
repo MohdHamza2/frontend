@@ -71,6 +71,7 @@ function SourceCard({ s, open, onToggle }: { s: J; open: boolean; onToggle: () =
         <span className="truncate text-neutral-200">{s.filename}</span>
         {s.page > 0 && <span className="text-neutral-500 shrink-0">p.{s.page}</span>}
         {s.kind !== "text" && <Badge>{s.kind}</Badge>}
+        {s.stale && <Badge tone="amber"><AlertTriangle className="w-3 h-3" />{s.stale === "sync_failed" ? "Last sync with its source failed" : "Sync with its source is overdue"}{s.checked ? `: copy of ${new Date(s.checked).toLocaleDateString()}` : ""}</Badge>}
         {typeof s.score === "number" && <span className="ml-auto tabular-nums text-neutral-500 shrink-0">{s.score.toFixed(3)}</span>}
       </button>
       {open && (
@@ -131,6 +132,11 @@ function ClaimCheck({ ver, onCite }: { ver: J; onCite: (n: number) => void }) {
             </div>
             <div className="text-neutral-300">{c.text}</div>
             {c.verdict === "supported" && c.quote && <div className="text-neutral-500 border-l border-neutral-700 pl-2">{c.quote}</div>}
+            {c.verdict === "supported" && c.at != null && c.at_doc != null && (
+              <Link href={`/documents/${c.at_doc}?t=${c.at}`} className="text-indigo-400 hover:underline">
+                Said at {Math.floor(c.at / 3600)}:{String(Math.floor(c.at / 60) % 60).padStart(2, "0")}:{String(c.at % 60).padStart(2, "0")}: listen from there
+              </Link>
+            )}
             {c.against && <div className="text-red-300/90 border-l border-red-500/40 pl-2">Source {src(c.against)} says: {c.against_quote}</div>}
             {c.elsewhere && <div className="text-amber-200/90 border-l border-amber-500/40 pl-2">Not in the source it cites, but source {src(c.elsewhere)} says: {c.elsewhere_quote}</div>}
             {c.verdict === "unverified" && !c.elsewhere && !c.against && <div className="text-neutral-500">No retrieved passage states this{c.cites?.length ? "" : "; it also cites no source"}.</div>}
@@ -188,6 +194,7 @@ export function Answer({ turn }: { turn: Turn }) {
 
       {m.trace_id && (
         <div className="flex flex-wrap items-center gap-2 pt-1">
+          {m.below_cut != null && <Badge tone="red"><AlertTriangle className="w-3 h-3" />Below this workspace&apos;s reliability cut ({Math.round(m.below_cut * 100)}%): check it before relying on it</Badge>}
           {m.degraded && <Badge tone="amber"><AlertTriangle className="w-3 h-3" />Language model unreachable: passages quoted as found</Badge>}
           {m.abstained ? <Badge tone="amber"><ShieldQuestion className="w-3 h-3" />Abstained: insufficient evidence</Badge>
             : <Badge tone={m.confidence >= 0.6 ? "green" : m.confidence >= 0.3 ? "amber" : "red"}>Confidence {(m.confidence * 100).toFixed(0)}%</Badge>}

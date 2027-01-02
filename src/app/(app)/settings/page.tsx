@@ -85,6 +85,7 @@ function Settings() {
           {numField("top_k", "Top K", { min: 1, max: 20 })}
           {numField("candidate_k", "Candidates per search", { min: 5, max: 100 })}
           {numField("min_score", "Min rerank score", { min: 0, max: 1, step: 0.001 })}
+          {numField("min_confidence", "Reliability cut (0 = off)", { min: 0, max: 1, step: 0.01 })}
           <Field label="Chunking strategy"><Select disabled={!admin} value={cfg.chunk_strategy} onChange={(e) => setCfg({ ...cfg, chunk_strategy: e.target.value })}>{["auto", "recursive", "semantic", "section", "page", "fixed"].map((s) => <option key={s}>{s}</option>)}</Select></Field>
           {numField("chunk_size", "Chunk size (chars)", { min: 100, max: 8000 })}
           {numField("chunk_overlap", "Chunk overlap", { min: 0, max: 2000 })}
