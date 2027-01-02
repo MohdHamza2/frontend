@@ -69,7 +69,7 @@ passages the caller could already read; the health scan stays inside one organiz
 
 ### Found by rebuilding the Docker stack (2 January 2027, branch `fix/pyav-19`)
 
-Phase F had not been run in the Docker image. Running it there on 5,115 documents found four problems, all fixed:
+Phase F had not been run in the Docker image. Running it there on 5,115 documents found four problems, and CI on the fix branch found a fifth. All five are fixed:
 
 | Problem | Cause | Fix and check |
 |---|---|---|
@@ -77,6 +77,7 @@ Phase F had not been run in the Docker image. Running it there on 5,115 document
 | Search 3 to 5 times slower while a health report ran (0.65 s to 2.4 to 5 s) | The entailment model shared one lock with the search models | Its own lock. Measured again during a report: search 0.7 to 1.2 s |
 | A health report compared 88 of 5,000 passages | The model read pairs as it went and used the whole time budget | The exact test runs over everything first; the model gets the time left, most similar pairs first. Now 5,000 of 5,000, plus 229 pairs read |
 | The contradictions it reported on this corpus were wrong (separate studies on one topic) | The public sets only pair texts about the same thing | A same-subject condition and a score threshold of 0.98. Recall on the public sets fell from about 26% to about 10%; precision on VitaminC rose from 79% to 93%; a report on the stack now reports none from the model |
+| The claim check and contradiction tests failed in CI on the fix branch | CI installed tokenizers 1.0.1, which removed the padding and truncation methods the entailment code called; the local environment and the image had 0.23.3 | The tokenizer is built from its JSON settings and compiled where the new version needs it. Same token counts and model scores on 0.23.3 and 1.0.1; all six CI jobs pass |
 
 Verified in the image after the fixes: the claim check (model downloaded in 39 s), speaker labels on a real recording, three
 pictures from a slide video with an answer cited to 0:00:16, and the official MCP client.
