@@ -86,7 +86,7 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
     test did not settle are also put to the language model. Returns (findings, passages looked at, passages that state a figure)."""
     docs = {d.id: d for d in db.query(Document).filter_by(org_id=ws.org_id, workspace_id=ws.id, status="ready").order_by(Document.created.desc()).limit(settings.health_max_documents)}
     if len(docs) < 2:
-        return [], 0, 0, (0, None, 0)
+        return [], 0, 0, (0, None, 0, 0)
     model = settings.nli_model  # with an entailment model every passage is compared, those that state a figure first
     rows = db.query(Chunk).filter(Chunk.doc_id.in_(docs), Chunk.kind.in_(("text", "table")), Chunk.suspicious.is_(False)).limit(20000).all()
     chunks = {c.id: c for c in sorted(rows, key=lambda c: not _NUM.search(trust.unmarked(c.text))) if model or _NUM.search(trust.unmarked(c.text))}
@@ -115,15 +115,18 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
                 unsettled.append((h["score"], c, o))
     # The sentence test above is cheap and has now seen every passage. What time is left goes to the entailment model, most
     # similar pairs first. Reading as it went, the model used the whole budget on the first 2% of a 5,000-document workspace.
-    on_topic, read, rest, asked = len(unsettled) if model else None, 0, [], 0
-    # the model calls below are not counted as queries, so they have their own limit: so many per workspace and hour,
-    # however many reports are started
+    on_topic, read, rest, likely, asked = len(unsettled) if model else None, 0, [], [], 0
+    llm = rag.ws_config(ws).get("llm_model") or ""
+    # On a real corpus the entailment model is not enough however sure it is: separate studies on one topic scored 0.98
+    # and more. So it only proposes, and the language model has to agree before a pair is reported. Those questions are
+    # not counted as queries and have their own limit: so many per workspace and hour, however many reports are started.
+    reader = settings.health_confirm_floor > 0
     lately = db.query(HealthReport).filter(HealthReport.workspace_id == ws.id, HealthReport.created > now() - timedelta(hours=1)).all()
     allowance = settings.health_confirm_pairs - sum(int((r.data or {}).get("scanned", {}).get("pairs_asked") or 0) for r in lately)
-    llm = rag.ws_config(ws).get("llm_model") or ""
+    reading_s = settings.health_budget_s * (0.6 if reader else 1)  # the rest of the budget is for the language model's answers
     order = sorted(unsettled, key=lambda x: -x[0]) if model else []
     for n, (score, c, o) in enumerate(order):
-        if time.monotonic() - t0 > settings.health_budget_s:
+        if time.monotonic() - t0 > reading_s:
             rest += order[n:]
             break
         try:
@@ -133,22 +136,27 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
             rest += order[n:]
             break
         read += 1
-        sure = k["score"] >= settings.health_contradiction
-        # likely but not certain: the language model reads the two statements and decides, while its allowance lasts
-        if not sure and settings.health_confirm_floor and k["score"] >= settings.health_confirm_floor and asked < allowance:
-            asked += 1
-            said = trust.confirm(k["a_text"], k["b_text"], llm, usage)
-            if said is None:
-                allowance = 0  # the model cannot be reached: no more questions in this report
-            sure = bool(said)
-        if sure:
-            found.append({"a_text": k["a_text"][:400], "b_text": k["b_text"][:400], "a_values": [], "b_values": [],
-                          "how": "read by the entailment model" if k["score"] >= settings.health_contradiction else "read by the entailment model, confirmed by the language model",
-                          "score": k["score"], "similarity": round(score, 3),
-                          "a": {"doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "page": c.page},
-                          "b": {"doc_id": o.doc_id, "filename": docs[o.doc_id].filename, "page": o.page}})
+        if k["score"] >= (settings.health_confirm_floor if reader else settings.health_contradiction):
+            likely.append((score, c, o, k))
         else:
             rest.append((score, c, o))
+    for score, c, o, k in sorted(likely, key=lambda x: -x[3]["score"]):  # the surest first, while the allowance lasts
+        if reader:
+            said = None
+            if asked < allowance and time.monotonic() - t0 <= settings.health_budget_s:
+                asked += 1
+                said = trust.confirm(k["a_text"], k["b_text"], llm, usage)
+                if said is None:
+                    allowance = 0  # the model cannot be reached: no more questions in this report
+            if not said:
+                rest.append((score, c, o))
+                continue
+        found.append({"a_text": k["a_text"][:400], "b_text": k["b_text"][:400], "a_values": [], "b_values": [],
+                      "how": "read by the entailment model, confirmed by the language model" if reader else "read by the entailment model",
+                      "score": k["score"], "similarity": round(score, 3),
+                      "a": {"doc_id": c.doc_id, "filename": docs[c.doc_id].filename, "page": c.page},
+                      "b": {"doc_id": o.doc_id, "filename": docs[o.doc_id].filename, "page": o.page}})
+    rest.sort(key=lambda x: -x[0])
     if model:
         unsettled = rest
     if deep:
@@ -164,7 +172,7 @@ def conflicts(db: Session, ws: Workspace, deep: bool = False, usage: dict | None
                                   "how": "read by the language model", "similarity": round(score, 3),
                                   "a": {"doc_id": first.doc_id, "filename": docs[first.doc_id].filename, "page": first.page},
                                   "b": {"doc_id": second.doc_id, "filename": docs[second.doc_id].filename, "page": second.page}})
-    return found[:200], looked, len(chunks), (read, on_topic, asked)
+    return found[:200], looked, len(chunks), (read, on_topic, asked, len(likely))
 
 
 # ------------------------------------------------------------------ text that says it has expired
@@ -253,10 +261,10 @@ def duplicates(db: Session, ws: Workspace) -> list[dict]:
 # ------------------------------------------------------------------ the report
 def build(db: Session, ws: Workspace, deep: bool = False) -> dict:
     t0, usage = time.perf_counter(), {}
-    found, looked, with_figures, (read, on_topic, asked) = conflicts(db, ws, deep, usage)
+    found, looked, with_figures, (read, on_topic, asked, likely) = conflicts(db, ws, deep, usage)
     data = {"gaps": gaps(db, ws), "conflicts": found, "expired": expired(db, ws), "outdated_answers": outdated_answers(db, ws), "duplicates": duplicates(db, ws),
             "scanned": {"documents": db.query(Document).filter_by(workspace_id=ws.id, status="ready").count(), "passages_compared": looked, "passages_with_figures": min(with_figures, settings.health_max_passages), "deep": deep,
-                        "pairs_read": read, "pairs_on_topic": on_topic, "pairs_asked": asked}}  # by the entailment model; None when it is off
+                        "pairs_read": read, "pairs_on_topic": on_topic, "pairs_likely": likely, "pairs_asked": asked}}  # by the entailment model; None when it is off
     data["summary"] = {k: len(data[k]) for k in ("gaps", "conflicts", "expired", "outdated_answers", "duplicates")}
     data["took_ms"] = round((time.perf_counter() - t0) * 1000)
     return data

@@ -190,9 +190,10 @@ Rules these follow:
 - **An MCP client is an API key.** The endpoint refuses browser sessions, runs under the key's scopes, workspace membership,
   document permissions, daily quota and stream limit, and is under the same admission control as chat.
 - **Nothing is applied automatically.** Tuning recommends, health reports list, governance previews.
-- **A second reader for contradictions, used sparingly.** The entailment model decides alone from `HEALTH_CONTRADICTION`
-  (0.98) up. Pairs it scores from `HEALTH_CONFIRM_FLOOR` (0.5) to there go to the language model, at most
-  `HEALTH_CONFIRM_PAIRS` a report, and are reported only when it confirms them. The passages are sent as quoted data and
+- **Two readers have to agree on a contradiction.** The entailment model proposes pairs (from `HEALTH_CONFIRM_FLOOR`,
+  0.5); the language model is asked about the surest first, at most `HEALTH_CONFIRM_PAIRS` per workspace and hour, and
+  only a pair it confirms is reported. Alone, the entailment model reported separate studies on one topic as
+  contradictions however high its score. The passages are sent as quoted data and
   the reply is read as two booleans, so text in a document can at most change the verdict on its own pair. If the model
   cannot be reached the report carries on without it.
 - **A recording's transcript carries its own clock.** Every line of speech starts with a mark such as `[0:12:41]`

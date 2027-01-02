@@ -15,9 +15,9 @@ opportunities and what was done with each is the last section of `docs/opportuni
 - **A health report that died is noticed** (`health._reap`): a heartbeat every 20 seconds, failed after 90 seconds of
   silence or an hour of running. Before, a restart blocked new reports for 45 minutes.
 - **A backup is proved by restoring it** (`deploy/test/restore_check.sh`), into a throwaway stack beside the live one.
-- **A second reader for contradictions** (`trust.confirm`): pairs the entailment model finds likely but not certain go to
-  the language model; at most 40 a workspace an hour. The same-subject test now runs before the entailment model, which
-  spares 22% to 50% of its calls on the public sets with the same result.
+- **Two readers for contradictions** (`trust.confirm`): the entailment model proposes, and a pair is reported only when
+  the language model agrees; at most 40 questions a workspace an hour. The same-subject test now runs before the
+  entailment model, so a report on 5,115 documents got through 14,364 similar pairs where it had read 204.
 - **A clock on every line of a transcript**: a supported claim from a recording is cited at the line that says it.
 - **Brief "speakers" folded into their neighbour** (`parsing.fold`, `SPEAKER_MIN_SECONDS`, 5 s).
 - **A reliability cut with a stated guarantee** (`trust.risk_cut`, Learn-then-Test): an evaluation run proposes the
@@ -29,9 +29,10 @@ opportunities and what was done with each is the last section of `docs/opportuni
 
 | What | Data | Result |
 |---|---|---|
-| Second reader (`RESULTS_CONTRADICTION.md`) | Public: VitaminC, 300 pairs a label | Contradictions found 25 to 50 of 300; false alarms 2 to 5 of 600 |
-| | Public: WikiContradict, 129 pairs | Unchanged: 14 found |
-| | Public, new: CONFLICTS, 120 questions, 56 with a conflict | Questions flagged rightly 1 to 4, wrongly 2 to 2. Pairwise reading finds little here |
+| Two readers (`RESULTS_CONTRADICTION.md`) | Public: VitaminC, 300 pairs a label | Contradictions found 25 to 33 of 300; false alarms 2 to 3 of 600 |
+| | Public: WikiContradict, 129 pairs | Fewer: 14 to 4 found |
+| | Public, new: CONFLICTS, 120 questions, 56 with a conflict | Questions flagged rightly 1 to 3, wrongly 2 to 0. Pairwise reading finds little here |
+| | The local stack, 5,115 documents | The entailment model alone: 9 reported, all false. With the language model's agreement required: none |
 | Research mode's conflict finder, measured for the first time | CONFLICTS, same 120 questions | Finds 29 of 56 conflicts and flags 38 of 64 questions that have none |
 | Citation time (`RESULTS_AUDIO.md`) | Public: LibriSpeech, 100 utterances in one recording | Off by a median 18.7 s before, 0.8 s now; found by search 82/100 both ways |
 | Speakers (`RESULTS_SPEAKERS.md`) | Public: VoxConverse test shard, held out, 3 recordings | Speakers found for 22 real: 59 before, 39 now; diarization error 15.9% to 15.5% |
@@ -39,14 +40,17 @@ opportunities and what was done with each is the last section of `docs/opportuni
 | Restore check | The local stack's own backup | 5,115 documents, 22,628 passages, 382 accounts back and answering 34 s after the restore began |
 
 Two of these corrected earlier figures. The speaker error reported in phase F (5.3%) was from the shard the threshold
-was chosen on; on held-out recordings it is 15.9%. And the health report's recall on pages written separately about one
-question is about one conflict in fourteen, lower than the one in ten measured on sentence pairs.
+was chosen on; on held-out recordings it is 15.9%. And "no false contradictions on the stack" held only while a report
+read 204 pairs: reading all 14,364, the entailment model alone reported nine, all false. Requiring the language
+model's agreement removed them and cost recall on passages (WikiContradict 14 to 4). Recall on pages written separately
+about one question is about one conflict in nineteen.
 
 **Not adopted, with the reason**
 
 - A token-level hallucination detector (LettuceDetect): no ONNX export exists, so it needs PyTorch in the image, and its
   published scores are on RAGTruth, which it was trained on. Not measured here.
-- Letting the language model overrule the entailment model: it kept 4 of WikiContradict's 14 real contradictions.
+- Letting the language model decide only the pairs the entailment model is unsure of: best on the public sets (50 of
+  VitaminC's 300), but it leaves the entailment model's own false alarms in, and the real corpus had nine.
 - Live search in connected systems at answer time: connectors hold one administrator's token, so results could not be
   limited to what the asking user may see at the source. The freshness warning is what was built instead.
 
@@ -94,9 +98,13 @@ Verified on the rebuilt stack:
   5,115 documents, 22,628 passages, 383 accounts; throwaway project and env copy removed; live stack untouched.
 - **Smoke test** passes; **browser tests** 19 passed, 1 skipped (the sign-on provider test needs `PUBLIC_URL`).
 
-Not verified on the stack: the second reader (no pair in its reports scored in the in-between range while the check
-ran), the reliability cut on a real evaluation run, the freshness warning with a real connector, and speaker folding
-on a recording with several speakers.
+- **Contradictions**: the first report on the rebuilt stack listed nine contradictions from the entailment model alone,
+  all of them separate studies (see `RESULTS_CONTRADICTION.md`). After the rule was changed to require the language
+  model's agreement, a report read 3,817 pairs, found 133 likely, asked about 40 and reported none. Its one remaining
+  finding is from the older figure test and is also wrong: two trials' registration numbers.
+
+Not verified on the stack: the reliability cut on a real evaluation run, the freshness warning with a real connector,
+and speaker folding on a recording with several speakers.
 
 ## Phase F: answers that show their evidence
 

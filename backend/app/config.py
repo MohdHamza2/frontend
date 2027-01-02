@@ -79,9 +79,9 @@ class Settings(BaseSettings):
     health_same_topic: float = 0.6  # similarity above which two passages are compared sentence by sentence
     health_same_question: float = 0.82  # similarity above which two refused questions count as the same question
     nli_same_subject: float = 0.5  # share of the shorter text's content words the other must contain before a contradiction counts
-    health_contradiction: float = 0.98  # entailment-model probability from which two passages are reported as disagreeing; 0.9 finds twice as many and was mostly wrong on a real corpus
-    health_confirm_floor: float = 0.5  # pairs the entailment model scores from here up to health_contradiction are put to the language model, which decides (0 turns it off)
-    health_confirm_pairs: int = 40  # at most this many such questions to the language model in one report
+    health_confirm_floor: float = 0.5  # pairs the entailment model scores from here up are put to the language model, surest first, and reported only if it agrees (0: no second reader)
+    health_confirm_pairs: int = 40  # at most this many such questions to the language model per workspace and hour
+    health_contradiction: float = 0.98  # only without the second reader: the entailment-model score from which a pair is reported. On a real corpus of 5,000 documents that alone reported separate studies as contradictions
     health_deep_pairs: int = 20  # passage pairs put to the language model in a deep report
     health_budget_s: int = 300  # seconds a report may spend comparing passages; it then reports how far it got
     clip_text_model: str = "Qdrant/clip-ViT-B-32-text"

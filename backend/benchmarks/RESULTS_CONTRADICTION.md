@@ -87,9 +87,10 @@ Reading it:
 ## A second reader for the pairs in between, and a third data set (2 January 2027)
 
 The 0.98 threshold leaves out pairs the entailment model scores between 0.5 and 0.98: 80 of VitaminC's 300 real
-contradictions sit there, with 29 of the 600 pairs that are not contradictions. The health report now puts those pairs to
-the language model (`trust.confirm`: "are these about the same subject, and can both be true?") and reports only the ones
-it confirms. Pairs at 0.98 or more are still reported without asking.
+contradictions sit there, with 29 of the 600 pairs that are not contradictions. A second reader was added for them: the
+language model (`trust.confirm`: "are these about the same subject, and can both be true?"). Two ways of using it were
+measured: it decides only the in-between pairs, or it has to agree with every pair from 0.5 up. The first looked better
+on the public sets; the second is the one used, for the reason in the last section.
 
 `python benchmarks/contradiction_cascade.py 300 120 <flagged pairs>`, language model `qwen3:8b`, same VitaminC and
 WikiContradict pairs as above. The language model was asked about 228 pairs and answered every time.
@@ -99,8 +100,8 @@ WikiContradict pairs as above. The language model was asked about 228 pairs and 
 | Entailment at least 0.98 (before) | 25 | 2 | 93% | 14 | 0 | 0 |
 | + language model decides 0.9 to 0.98 | 34 | 4 | 89% | 14 | 0 | 0 |
 | + language model decides 0.7 to 0.98 | 45 | 4 | 92% | 14 | 0 | 0 |
-| **+ language model decides 0.5 to 0.98 (used)** | **50** | **5** | **91%** | **14** | **0** | **0** |
-| Language model must agree with everything from 0.5 | 33 | 3 | 92% | 4 | 0 | 0 |
+| + language model decides 0.5 to 0.98 | 50 | 5 | 91% | 14 | 0 | 0 |
+| **Language model must agree with everything from 0.5 (used)** | **33** | **3** | **92%** | **4** | **0** | **0** |
 
 The third set is CONFLICTS (Cattan et al. 2025, Apache-2.0): 458 real questions, each with the web pages a search engine
 returned and an expert label saying whether those pages conflict. It is closer to a knowledge base than the other two: the
@@ -110,25 +111,52 @@ compared; a question counts as flagged when any pair is reported. 56 of the 120 
 | Questions flagged | Conflict (56) | No conflict or complementary (64) | Precision | Recall |
 |---|---|---|---|---|
 | Entailment at least 0.98 (before) | 1 | 2 | 33% | 2% |
-| **+ language model decides 0.5 to 0.98 (used)** | **4** | **2** | **67%** | **7%** |
-| Language model must agree with everything from 0.5 | 3 | 0 | 100% | 5% |
+| + language model decides 0.5 to 0.98 | 4 | 2 | 67% | 7% |
+| **Language model must agree with everything from 0.5 (used)** | **3** | **0** | **100%** | **5%** |
 | Research mode's conflict finder (language model reads the five pages together) | 29 | 38 | 43% | 52% |
 
 Reading it:
 
-- **On VitaminC the second reader doubles what is found (8% to 17%) for three more false alarms in 600.** That is the
-  measured gain. On WikiContradict it adds nothing: the model turned down all the in-between pairs there.
+- **On VitaminC, letting the second reader decide the in-between pairs doubles what is found (8% to 17%) for three more
+  false alarms in 600.** On WikiContradict it adds nothing: the model turned down all the in-between pairs there.
 - **On pages written separately about one question, pairwise reading finds very little**: 4 of 56 conflicts. Most of
   those conflicts are differences of opinion or of date spread over whole pages, not two sentences that cannot both be
   true. The counts are too small to rank the rows (3, 6 and 3 questions flagged).
-- **Letting the language model overrule the entailment model is not worth it**: it keeps 4 of WikiContradict's 14.
+- **Requiring the language model's agreement costs recall on passages**: it keeps 4 of WikiContradict's 14, and finds
+  33 on VitaminC where the first way finds 50. On these sets alone it would not have been chosen.
 - **Research mode's finder is the opposite trade**: it catches half the conflicts and is wrong more often than right,
   flagging 26 of 39 questions whose pages do not conflict. It is shown to the reader as something to check, next to the
   sources; it was left as it is.
 - **A clean health report still does not mean there are no contradictions.** The floor of 0.5 was chosen from the VitaminC
-  rows above, so they are not a held-out result for it. `HEALTH_CONFIRM_FLOOR=0.98` switches the second reader off;
-  `HEALTH_CONFIRM_PAIRS` (40) caps how many pairs a report asks about. Not measured: the time the extra questions add to a
-  report, and any language model other than `qwen3:8b`.
+  rows above, so they are not a held-out result for it. Not measured: any language model other than `qwen3:8b`.
 - Before the entailment model reads a pair, the same-subject test now runs first and drops the pairs it would have
   discarded anyway. The result is identical; on the saved readings it spares 22% to 50% of the model calls on these sets
   and all of them on unrelated pairs.
+
+## What the real corpus showed again, and the rule used now
+
+The report reads many more pairs than it did: with the same-subject test in front, a report on the test stack (5,115
+documents, abstracts of separate medical studies) got through all 14,364 similar pairs in its five minutes, where it
+had read 204. With "the entailment model decides from 0.98, the language model decides below", that report listed **9
+contradictions read by the entailment model alone, scores 0.980 to 0.993, and every one was two different studies**: a
+breast-cancer cohort against an endometrial-cancer cohort, "no serious adverse events" in one trial against another
+trial's adverse events. The 204 most similar pairs had simply not contained such a pair; 14,364 did. The language
+model, asked about 40 in-between pairs in the same report, confirmed none.
+
+So the threshold that gave "none on the stack" above was an accident of how few pairs were read, and the rule changed:
+**the entailment model only proposes (from 0.5), and a pair is reported only when the language model agrees**, surest
+pairs first, at most 40 questions a workspace an hour (`HEALTH_CONFIRM_PAIRS`). The same stack then: 3,817 pairs read in
+the 60% of the budget kept for reading, 133 likely, 40 put to the language model, **none confirmed, none reported**.
+
+What that rule costs and buys, from the tables above: 92% precision on VitaminC with 11% of its contradictions found
+(8% before this round), 4 of 129 on WikiContradict (14 before), 3 questions flagged on CONFLICTS and all 3 right (3
+flagged and 1 right before). Precision went up everywhere it could be measured; recall went up on sentence pairs and
+down on passages. This round did not find a way to raise both on a corpus of separate documents.
+
+- `HEALTH_CONFIRM_FLOOR=0` switches the second reader off; the entailment model then reports alone from
+  `HEALTH_CONTRADICTION` (0.98), which on a corpus like this one reports false contradictions.
+- When the language model cannot be reached, nothing is reported from this path in that report.
+- Likely pairs beyond the hour's 40 are not reported; the report says how many looked likely and how many were asked.
+- One run on one corpus. The stack's corpus probably holds no real contradiction, so this shows the false alarms are
+  gone, not that a real one would be kept.
+

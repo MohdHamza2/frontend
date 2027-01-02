@@ -189,15 +189,16 @@ Every answer's claims are read against the cited passages by an entailment model
 
 A claim under `NLI_SUPPORT` (0.85) is shown as "Not confirmed". On public data one such flag in five is a real error and
 two real errors in three are flagged, so it is a prompt to check, not a verdict: `backend/benchmarks/RESULTS_CLAIMS.md`.
-`HEALTH_CONTRADICTION` (0.98) is the score from which two passages are reported as contradicting each other, and
-`NLI_SAME_SUBJECT` (0.5) the share of words they must have in common. The defaults find about one real contradiction in ten
-and are rarely wrong; 0.9 finds twice as many and was mostly wrong on a corpus of separate documents about related things.
+For contradictions in words, the entailment model proposes pairs (score from `HEALTH_CONFIRM_FLOOR`, 0.5, with
+`NLI_SAME_SUBJECT`, 0.5, of their words in common) and the language model has to agree before one is reported. That finds
+about one real contradiction in ten and is rarely wrong. The entailment model alone, however high its score, reported
+separate studies on one topic as contradictions on a corpus of 5,000 documents.
 A report on a large workspace uses its whole time budget (`HEALTH_BUDGET_S`, 300 s):
 `backend/benchmarks/RESULTS_CONTRADICTION.md`.
-Pairs scoring from `HEALTH_CONFIRM_FLOOR` (0.5) up to `HEALTH_CONTRADICTION` are put to the language model, at most
-`HEALTH_CONFIRM_PAIRS` (40) a report, and reported only if it confirms them. On public data that doubles what is found
-(8% to 17% of VitaminC) for three more false alarms in 600. Set `HEALTH_CONFIRM_FLOOR=0.98` to switch it off, for example
-when the language model is slow or billed per call.
+The language model is asked about the surest pairs first, at most `HEALTH_CONFIRM_PAIRS` (40) per workspace and hour;
+the report says how many pairs looked likely and how many were asked. `HEALTH_CONFIRM_FLOOR=0` switches the second
+reader off, for example when the language model is billed per call; the entailment model then reports alone from
+`HEALTH_CONTRADICTION` (0.98), with the false alarms described above.
 
 **When the language model is down.** Plain questions are still answered, by quoting the best passages with their
 citations under a notice; research, comparison and agent modes report that they cannot run. Calls to the model pause for
