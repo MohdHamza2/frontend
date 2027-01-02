@@ -49,8 +49,10 @@ before the first push, each with a test in `tests/test_grid_watch.py`)
 | A first check that failed made the next one look like a change | Low | No stored answer yet is a beginning, not a change |
 | The webhook carried the owner's question; audit entries carried it too | Low | Ids and counts only |
 
-Two further mistakes were mine and caught by the tests: an empty cell was "defused" into a quote mark in the CSV, and the
-first test file imported the fixtures a second time, which emptied the PostgreSQL test database mid-run.
+Three further mistakes were mine. Two were caught by the tests: an empty cell was "defused" into a quote mark in the CSV,
+and the first test file imported the fixtures a second time, which emptied the PostgreSQL test database mid-run. The
+third was caught by CI: one test undid every patch, the stand-in model included, so it passed on this machine by asking
+the real model and failed in CI, which has none. The new tests now also pass with the model's address unreachable.
 
 **Tests**, all after the review fixes: 286 passed and 6 skipped on SQLite; 291 passed and 1 skipped on PostgreSQL with a
 Qdrant server and Redis. Browser, on the dev app with the real model: the new grid and standing-question test, the

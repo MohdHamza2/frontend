@@ -258,10 +258,11 @@ def test_a_first_check_that_failed_is_not_a_change_and_ids_are_not_reused(admin,
     def down(*a, **k):
         raise providers.LLMDown("no model")
 
+    stand_in = providers.chat  # the suite's stand-in model; undoing every patch would take it away too and reach for a real one
     monkeypatch.setattr(providers, "chat", down)
     w = _watch(admin, "What is the payment term of the vendor agreement?")
     assert w["error"] and w["answer"] == "" and w["changes"] == []
-    monkeypatch.undo()
+    monkeypatch.setattr(providers, "chat", stand_in)
     got = _recheck(admin, w["id"])
     assert got["changed"] is False and got["changes"] == [] and got["answer"] and not got["error"]
     assert admin.delete(f"/watches/{w['id']}").status_code == 200
