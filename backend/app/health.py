@@ -12,6 +12,7 @@ import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from . import providers, rag, temporal, trust, vectorstore, webhooks
 from .config import settings
@@ -313,8 +314,16 @@ def _run(report_id: int, deep: bool):
             log.exception("knowledge health report %s failed", report_id)
             db.rollback()
             rep = db.get(HealthReport, report_id)
-            rep.status, rep.error = "failed", str(e)[:500]
-        db.commit()
+            if rep:
+                rep.status, rep.error = "failed", str(e)[:500]
+        try:
+            db.commit()
+        except StaleDataError:  # deleting a document removes its workspace's reports, this one included: nothing to keep
+            db.rollback()
+            log.info("knowledge health report %s was removed while it was being worked out", report_id)
+            return
+        if not rep:
+            return
         old = [r.id for r in db.query(HealthReport.id).filter_by(workspace_id=rep.workspace_id).order_by(HealthReport.id.desc()).offset(20)]
         if old:
             db.query(HealthReport).filter(HealthReport.id.in_(old)).delete(synchronize_session=False)

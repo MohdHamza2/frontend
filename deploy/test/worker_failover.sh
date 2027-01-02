@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Kills the worker that is indexing a document and checks that another worker finishes the job.
+# Cuts off and kills the worker that is indexing a document and checks that another worker finishes the job.
 # Run against a stack with at least two workers:  BASE=... EMAIL=... PASSWORD=... COMPOSE="docker compose ..." deploy/test/worker_failover.sh
 set -eu
 BASE=${BASE:-http://localhost:3000}
@@ -24,8 +24,11 @@ while [ -z "$FIRST" ]; do
   [ -n "$FIRST" ] || sleep 0.5
 done
 CID=${FIRST%-*}  # worker name is <container host name>-<pid>
+# Cut it off the network first: a host that loses power sends no goodbye, so the database has to notice the dead session
+# by itself (TCP keepalive, set by the application on every connection) before its row locks are released.
+for net in $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$CID"); do docker network disconnect -f "$net" "$CID"; done
 docker kill "$CID" >/dev/null
-echo "killed worker $FIRST while it was indexing"
+echo "cut off and killed worker $FIRST while it was indexing"
 
 i=0
 while :; do

@@ -71,6 +71,33 @@ An independent review of the branch (static; it ran nothing) reported twelve fin
 
 Not fixed: two reports started in the same instant for one workspace can both run (present before this branch).
 
+### Found by running the branch in the Docker stack (2 January 2027)
+
+The stack (PostgreSQL, Qdrant server, Redis, 5,115 documents) was rebuilt from the branch and the new behaviour was
+exercised on it. Two faults showed that no test had, both older than this branch:
+
+| What happened | Cause | Fix |
+|---|---|---|
+| The job of a killed worker was never taken over: `worker_failover.sh` failed after 8 minutes, and 11 minutes after the kill the job was still held | The dead worker's database session stayed open on the server with a transaction that had locked the job row, so the other worker's claim skipped that row. Nothing told PostgreSQL the client was gone; the kernel's default is to ask after two hours. Ending that session by hand let the other worker take the job 6 seconds later | Every connection now sets TCP keepalive on the server side (30 s idle, 3 probes 10 s apart), so a vanished client's session and locks go after about a minute. The drill now cuts the worker off the network before killing it, which is what a power loss looks like; it passed in 157 s |
+| A health report's thread ended with `StaleDataError` | Deleting a document removes its workspace's reports, including one being worked out | The report ends quietly; tested |
+
+Verified on the rebuilt stack:
+
+- **Model outage**: with the model server stopped, a question was answered in 6 s by quoted passages with citations
+  (`degraded: model_unavailable`, citation correctness 1.0, trace saved); the second call was refused by the breaker
+  without a second count in `llm_unreachable_total`; with the server back, written answers returned after the 30 s pause.
+- **Interrupted report**: a report was started and the API container restarted under it. 75 s later the report was
+  marked failed with "Interrupted when the server restarted" and a new one started at once.
+- **Time marks**: a recording indexed before the branch was re-indexed in 49 s; a question about a line marked 0:01:05,
+  in the passage that starts at 0:00:47, got a claim marked supported and cited at 65 s.
+- **Restore check**, with the fixed script (no worker): the stack's newest backup restored and answering in 50 s,
+  5,115 documents, 22,628 passages, 383 accounts; throwaway project and env copy removed; live stack untouched.
+- **Smoke test** passes; **browser tests** 19 passed, 1 skipped (the sign-on provider test needs `PUBLIC_URL`).
+
+Not verified on the stack: the second reader (no pair in its reports scored in the in-between range while the check
+ran), the reliability cut on a real evaluation run, the freshness warning with a real connector, and speaker folding
+on a recording with several speakers.
+
 ## Phase F: answers that show their evidence
 
 Branch `feat/trust-engine`, on top of `RAG-PDF` at `394a00d`, 2026-12-30. The survey of twelve further opportunities and

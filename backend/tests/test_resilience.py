@@ -1,4 +1,5 @@
 """What the platform does when a part of it is missing: the language model, or the process that was working out a report."""
+import os
 import threading
 import time
 from datetime import timedelta
@@ -163,4 +164,31 @@ def test_a_beat_does_not_write_over_a_finished_report(admin, monkeypatch):
         assert r.status == "done" and r.data["summary"] == {"conflicts": 0} and "beat" not in r.data
         db.delete(r)
         db.commit()
+
+
+def test_a_report_removed_while_it_is_worked_out_ends_quietly(admin, monkeypatch):
+    ws = admin.get("/workspaces").json()[0]["id"]
+    with SessionLocal() as db:
+        rep = HealthReport(org_id=1, workspace_id=ws, status="running", data={"scanned": {}})
+        db.add(rep)
+        db.commit()
+        rid = rep.id
+
+    def build(db, ws, deep=False):  # a document of the workspace is deleted meanwhile, which removes its reports
+        with SessionLocal() as other:
+            other.query(HealthReport).filter_by(id=rid).delete()
+            other.commit()
+        return {"summary": {}, "scanned": {}}
+
+    monkeypatch.setattr(health, "build", build)
+    health.run(rid)  # used to end the thread with StaleDataError
+    with SessionLocal() as db:
+        assert db.get(HealthReport, rid) is None
+
+
+@pytest.mark.skipif(not os.environ.get("TEST_DATABASE_URL"), reason="needs PostgreSQL")
+def test_the_database_is_told_to_notice_a_client_that_vanished():
+    from sqlalchemy import text
+    with SessionLocal() as db:  # a dead worker's session, and its row locks, go after about a minute instead of two hours
+        assert [db.execute(text(f"show tcp_keepalives_{k}")).scalar() for k in ("idle", "interval", "count")] == ["30", "10", "3"]
 
