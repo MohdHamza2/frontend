@@ -314,6 +314,46 @@ class HealthReport(Base):
     created: Mapped[datetime] = ts()
 
 
+class Grid(Base):
+    """The same questions asked of each of a set of documents (app/grids.py). Private to the person who made it."""
+    __tablename__ = "grids"
+    __table_args__ = {"sqlite_autoincrement": True}  # an id is never given out twice: a grid deleted while it is filled in must not be mistaken for the next one
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    name: Mapped[str] = mapped_column(String(200), default="")
+    columns: Mapped[list] = mapped_column(JSON, default=list)  # the questions
+    doc_ids: Mapped[list] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(12), default="running")  # running|done|failed
+    data: Mapped[dict] = mapped_column(JSON, default=dict)  # {"cells": {doc id: [cell per question]}, "beat": when it last said it was alive}
+    error: Mapped[str] = mapped_column(Text, default="")
+    created: Mapped[datetime] = ts()
+
+
+class Watch(Base):
+    """A standing question (app/watches.py): asked again on a schedule, as its owner, and a change is kept when the
+    passages it rests on are no longer the same."""
+    __tablename__ = "watches"
+    __table_args__ = {"sqlite_autoincrement": True}  # as for grids: a check in progress writes to its own id
+    id: Mapped[int] = pk()
+    org_id: Mapped[int] = org_fk()
+    workspace_id: Mapped[int] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
+    via: Mapped[str] = mapped_column(String(20), default="session")  # how its owner was signed in when it was made (an API key never sees as an admin)
+    question: Mapped[str] = mapped_column(Text)
+    every_hours: Mapped[int] = mapped_column(Integer, default=24)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    next_run: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+    last_run: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)  # changes after this are new to the owner
+    fingerprint: Mapped[str] = mapped_column(String(64), default="")  # of the passages the last answer rested on
+    answer: Mapped[str] = mapped_column(Text, default="")
+    data: Mapped[dict] = mapped_column(JSON, default=dict)  # {"sources": [...], "confidence": .., "abstained": .., "changes": [newest first]}
+    error: Mapped[str] = mapped_column(Text, default="")
+    created: Mapped[datetime] = ts()
+
+
 class EvalDataset(Base):
     __tablename__ = "eval_datasets"
     id: Mapped[int] = pk()

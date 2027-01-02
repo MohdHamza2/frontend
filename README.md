@@ -19,6 +19,8 @@ See `ARCHITECTURE.md` for how it works, `PROJECT_AUDIT.md` for where it started,
 | History | A replaced version of a file stays searchable for questions "as of" a date, and the document page shows what changed between versions, with the figures that moved |
 | Knowledge health | For admins: questions nobody could answer, documents that state the same thing with different figures or contradict each other in words, documents past a date they state, answers whose source has since changed; on a schedule to a webhook |
 | Governance | For admins: card numbers, bank accounts, IDs and credentials found at indexing, ranked by how many people can read them; what one person can open; who gains and loses access before a permission change |
+| Document grid | The same questions asked of up to 25 documents at once: a row per document, a column per question, each cell answered from that document alone with the page it came from and whether the check found it supported; a blank where the document does not say. CSV export |
+| Standing questions | A question kept current: asked again on a schedule as you, with a change recorded (and `watch.changed` sent to the organization's webhooks) only when the passages the answer rests on, or its figures, differ |
 | Self-tuning | Retrieval settings tried on an evaluation set and recommended only when they hold up on held-out questions; an evaluation set made from the answers people marked as good |
 | Inspection | Per-page preview next to the extracted chunks, parser warnings, table list, version history |
 | Retrieval | Dense + BM25 hybrid with RRF, cross-encoder reranking, dynamic top-K, query rewrite / expansion / decomposition / HyDE, parent-child chunks, optional knowledge graph with one or two steps |

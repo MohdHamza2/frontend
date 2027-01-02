@@ -275,10 +275,11 @@ def _alive(rep: HealthReport) -> bool:
     return now() - (datetime.fromisoformat(last) if last else temporal.utc(rep.created)) < timedelta(seconds=STALE_S)
 
 
-def _reap(db: Session, workspace_id: int | None = None):
-    """Reports marked as running that nobody is working out any more: their process was restarted or died."""
-    q = db.query(HealthReport).filter(HealthReport.status == "running")
-    for rep in q.filter(HealthReport.workspace_id == workspace_id) if workspace_id else q:
+def _reap(db: Session, workspace_id: int | None = None, model=HealthReport):
+    """Reports marked as running that nobody is working out any more: their process was restarted or died. `model` is any
+    table that keeps its status, its error and a beat in `data` the same way (a grid does)."""
+    q = db.query(model).filter(model.status == "running")
+    for rep in q.filter(model.workspace_id == workspace_id) if workspace_id else q:
         if not _alive(rep):
             rep.status, rep.error = "failed", "Interrupted when the server restarted. Run it again."
     db.commit()

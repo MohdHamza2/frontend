@@ -18,13 +18,13 @@ import uuid
 from datetime import timedelta
 from pathlib import Path
 
-from sqlalchemy import and_, exists, or_, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.orm import Session, aliased
 
 from . import providers, telemetry, temporal, vectorstore, sensitive
 from .chunking import chunk
 from .config import DEFAULT_RETRIEVAL, settings
-from .db import (ChatSession, Chunk, Connector, Document, EvalDataset, EvalRun, Feedback, Job, Message, Org, SessionLocal, Trace, Triple, Workspace,
+from .db import (ChatSession, Chunk, Connector, Document, EvalDataset, EvalRun, Feedback, Grid, Job, Message, Org, SessionLocal, Trace, Triple, Watch, Workspace,
                  HealthReport, now, only_one)
 from .parsing import VISUAL_ONLY, parse
 from .security import looks_like_injection
@@ -134,6 +134,27 @@ def _redact_quotes(db: Session, doc: Document):
                       **({"conflicts": [c for c in m.meta["conflicts"] if c.get("a") not in gone and c.get("b") not in gone]} if m.meta.get("conflicts") else {})}
 
 
+def _forget(db: Session, doc: Document):
+    """Grids and standing questions keep answers taken from documents. The row of a deleted document leaves every grid,
+    and a standing question whose answer was read from it, cited or not, loses that answer and is asked afresh at its
+    next turn. The rows are locked first: a grid or a check that is writing at this moment finishes before they are read,
+    and one that writes afterwards finds the document gone."""
+    for g in db.query(Grid).filter_by(workspace_id=doc.workspace_id).order_by(Grid.id).with_for_update().populate_existing():
+        if doc.id in (g.doc_ids or []):
+            g.doc_ids = [i for i in g.doc_ids if i != doc.id]
+            g.data = {**(g.data or {}), "cells": {k: v for k, v in ((g.data or {}).get("cells") or {}).items() if k != str(doc.id)}}
+    other = lambda xs: [x for x in xs or [] if x.get("doc_id") != doc.id]  # noqa: E731
+    for w in db.query(Watch).filter_by(workspace_id=doc.workspace_id).order_by(Watch.id).with_for_update().populate_existing():
+        d = w.data or {}
+        hit = doc.id in (d.get("read") or []) or any(s.get("doc_id") == doc.id for s in d.get("sources") or [])
+        changes = [{**c, "before": GONE, "after": GONE, "docs": [i for i in c["docs"] if i != doc.id], "added": other(c.get("added")), "removed": other(c.get("removed"))}
+                   if doc.id in (c.get("docs") or []) else c for c in d.get("changes") or []]
+        if hit:
+            w.answer, w.fingerprint, d = GONE, "", {**d, "sources": [], "read": [], "cited": "", "figures": []}
+        if hit or changes != (d.get("changes") or []):
+            w.data = {**d, "changes": changes}
+
+
 def _tell(db: Session, doc: Document, event: str):
     """Queue the event for the organization's webhooks; it is committed together with what it reports."""
     from . import webhooks  # imports the API module, which imports this one
@@ -155,6 +176,7 @@ def purge_document(db: Session, doc: Document):
     """Complete deletion: vectors, chunks, graph triples, structured tables, jobs, quoted passages in chat history, stored original, row."""
     drop_index(db, doc.id)
     _redact_quotes(db, doc)
+    _forget(db, doc)
     db.query(HealthReport).filter_by(workspace_id=doc.workspace_id).delete()  # its reports quote sentences of its documents; the next one is made without this one
     _tell(db, doc, "document.deleted")
     db.query(Job).filter_by(doc_id=doc.id).delete()
@@ -169,6 +191,8 @@ def purge_workspace(db: Session, ws: Workspace):
     for doc in db.query(Document).filter_by(workspace_id=ws.id).all():
         purge_document(db, doc)
     db.query(Connector).filter_by(workspace_id=ws.id).delete()
+    db.query(Grid).filter_by(workspace_id=ws.id).delete()
+    db.query(Watch).filter_by(workspace_id=ws.id).delete()
     sids = [s.id for s in db.query(ChatSession.id).filter_by(workspace_id=ws.id)]
     tids = [t.id for t in db.query(Trace.id).filter_by(workspace_id=ws.id)]
     dids = [d.id for d in db.query(EvalDataset.id).filter_by(workspace_id=ws.id)]
@@ -328,10 +352,16 @@ def _free(t):
 
 
 def claim(db: Session, worker: str = WORKER) -> str | None:
-    """Take the oldest runnable job: queued, or running under a lease that ran out. The conditional UPDATE decides the owner,
-    on SQLite as on PostgreSQL; SKIP LOCKED only keeps PostgreSQL workers from queueing up behind the same row."""
+    """Take a runnable job: queued, or running under a lease that ran out. The organization with the fewest jobs being
+    worked on goes first and the oldest job within it, so one organization's thousand files do not hold up another's one.
+    The conditional UPDATE decides the owner, on SQLite as on PostgreSQL; SKIP LOCKED only keeps PostgreSQL workers from
+    queueing up behind the same row."""
     t = now()
-    jid = db.scalar(select(Job.id).where(_free(t)).order_by(Job.created).limit(1).with_for_update(skip_locked=True))
+    j, d = aliased(Job), aliased(Document)
+    busy = (select(func.count()).select_from(j).join(d, d.id == j.doc_id)
+            .where(d.org_id == Document.org_id, j.status == "running", j.locked_until >= t).correlate(Document).scalar_subquery())
+    jid = db.scalar(select(Job.id).join(Document, Document.id == Job.doc_id).where(_free(t)).order_by(busy, Job.created).limit(1)
+                    .with_for_update(skip_locked=True, of=Job))
     won = jid and db.execute(update(Job).where(Job.id == jid, _free(t)).values(
         status="running", locked_by=worker, locked_until=t + timedelta(seconds=settings.job_lease_seconds))).rowcount
     db.commit()
@@ -432,6 +462,11 @@ def purge_expired():
                 log.info("retention: purging doc %s (%s)", doc.id, doc.filename)
                 purge_document(db, doc)
             # conversations and traces hold answers derived from those documents: the same clock applies
+            db.query(Grid).filter(Grid.org_id == org.id, Grid.created < cutoff).delete(synchronize_session=False)  # answers from those documents
+            for w in db.query(Watch).filter_by(org_id=org.id):
+                kept = [c for c in (w.data or {}).get("changes") or [] if c["at"] >= cutoff.isoformat()]
+                if len(kept) != len((w.data or {}).get("changes") or []):
+                    w.data = {**w.data, "changes": kept}
             sids = [s.id for s in db.query(ChatSession.id).filter(ChatSession.org_id == org.id, ChatSession.updated_at < cutoff)]
             tids = [t.id for t in db.query(Trace.id).filter(Trace.org_id == org.id, Trace.created < cutoff)]
             for model, col, ids in ((Message, Message.session_id, sids), (ChatSession, ChatSession.id, sids), (Feedback, Feedback.trace_id, tids), (Trace, Trace.id, tids)):
@@ -449,6 +484,8 @@ def start_housekeeping():
         while True:
             try:
                 evals.fail_interrupted(startup=False)
+                from . import watches  # reaches the API module, which imports this one
+                watches.run_due()
                 if n % 360 == 0:  # every six hours
                     with only_one(741101) as mine:
                         if mine:
